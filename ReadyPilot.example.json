@@ -1,0 +1,44 @@
+{
+  "repository": "OWNER/REPO",
+  "localRepository": "C:/dev/OWNER/REPO",
+  "baseBranch": null,
+  "stateDirectory": ".readypilot",
+  "labels": {
+    "ready": "ready",
+    "inProgress": "in-progress",
+    "inReview": "in-review",
+    "failed": "failed"
+  },
+  "codex": {
+    "executable": "codex",
+    "profile": null,
+    "implementation": {
+      "model": null,
+      "reasoningEffort": "medium"
+    },
+    "fallback": {
+      "model": null,
+      "reasoningEffort": "high"
+    },
+    "review": {
+      "model": null,
+      "reasoningEffort": "high"
+    },
+    "maxFallbackAttempts": 1
+  },
+  "verification": [
+    {
+      "executable": "dotnet",
+      "arguments": [
+        "build"
+      ]
+    },
+    {
+      "executable": "dotnet",
+      "arguments": [
+        "test",
+        "--no-build"
+      ]
+    }
+  ]
+}
