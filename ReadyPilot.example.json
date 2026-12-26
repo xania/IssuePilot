@@ -1,13 +1,11 @@
 {
-  "repository": "OWNER/REPO",
-  "localRepository": "C:/dev/OWNER/REPO",
   "baseBranch": null,
   "stateDirectory": ".readypilot",
   "labels": {
     "ready": "ready",
     "inProgress": "in-progress",
-    "inReview": "in-review",
-    "failed": "failed"
+    "review": "review",
+    "error": "error"
   },
   "codex": {
     "executable": "codex",
@@ -25,20 +23,5 @@
       "reasoningEffort": "high"
     },
     "maxFallbackAttempts": 1
-  },
-  "verification": [
-    {
-      "executable": "dotnet",
-      "arguments": [
-        "build"
-      ]
-    },
-    {
-      "executable": "dotnet",
-      "arguments": [
-        "test",
-        "--no-build"
-      ]
-    }
-  ]
+  }
 }
