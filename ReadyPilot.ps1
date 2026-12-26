@@ -80,6 +80,33 @@ function Open-IssueWorktree {
     return $path
 }
 
+function Save-IssueChanges([string] $Message) {
+    $head = Invoke-Checked git @('-C',$worktree,'rev-parse','--abbrev-ref','HEAD')
+    if ($head -cnotin 'HEAD',$branch) { throw "Unexpected branch in $worktree." }
+    $null = Invoke-Checked git @('-C',$worktree,'add','-A')
+    $changed = Invoke-Checked git @('-C',$worktree,'diff','--cached','--name-only')
+    if ($changed.Trim()) {
+        $null = Invoke-Checked git @('-C',$worktree,'diff','--cached','--check')
+        $null = Invoke-Checked git @('-C',$worktree,'commit','-m',$Message)
+    }
+    # Keep a detached commit reachable before releasing the worktree.
+    if ($head -eq 'HEAD' -and (Invoke-Checked git @('-C',$worktree,'rev-parse','HEAD')) -ne $baseSha) {
+        $null = Invoke-Checked git @('-C',$worktree,'switch','-c',$branch)
+    }
+}
+
+function Remove-IssueWorktree {
+    if (-not $worktree -or [IO.Path]::GetFullPath($worktree) -ne [IO.Path]::GetFullPath($managedPath) -or
+        [IO.Path]::GetFullPath($worktree) -eq [IO.Path]::GetFullPath($local)) { return }
+    if ($stage -eq 'commit') {
+        Write-Warning "Commit did not finish. Worktree retained at $worktree."
+        return
+    }
+    Save-IssueChanges "Save pending work for issue #$n"
+    $null = Invoke-Checked git @('-C',$local,'worktree','remove',$worktree)
+    Write-Host "Removed worktree: $worktree"
+}
+
 function Get-RepositoryLabels {
     $raw = Invoke-Checked gh @('api', "repos/$repo/labels?per_page=100", '--paginate', '--jq', '.[].name')
     return $raw -split '\r?\n'
@@ -253,7 +280,8 @@ if (-not $issue) {
 }
 
 $n = [int]$issue.number
-$worktree = Join-Path $state "worktrees/$($repo.Replace('/','_'))/issue-$n"
+$managedPath = Join-Path $state "worktrees/$($repo.Replace('/','_'))/issue-$n"
+$worktree = $null
 $stage = 'claim'
 $prUrl = $null
 $progressSet = $false
@@ -262,7 +290,7 @@ try {
     $progressSet = $true
     Write-Host "Claimed issue #$n."
     $stage = 'worktree'
-    $worktree = Open-IssueWorktree $branch $worktree
+    $worktree = Open-IssueWorktree $branch $managedPath
 
     $prompt = @"
 Carry out the instructions in approved GitHub issue #$n in this worktree.
@@ -299,6 +327,8 @@ Start your final response with one status on its own line. Use REVIEW if a human
         }
     }
 
+    $stage = 'commit'
+    Save-IssueChanges "Implement issue #$n"
     if ($outcome -eq 'REVIEW') {
         $stage = 'human review'
         Set-IssueStatus $reviewLabel '5319E7'
@@ -306,19 +336,8 @@ Start your final response with one status on its own line. Use REVIEW if a human
         Write-Host "Human decision needed. See $report."
         return
     }
-    $stage = 'commit'
-    $head = Invoke-Checked git @('-C',$worktree,'rev-parse','--abbrev-ref','HEAD')
-    if ($head -cnotin 'HEAD',$branch) { throw "Unexpected branch in $worktree." }
-    $null = Invoke-Checked git @('-C',$worktree,'add','-A')
-    $changed = Invoke-Checked git @('-C',$worktree,'diff','--cached','--name-only')
-    if ($changed.Trim()) {
-        $null = Invoke-Checked git @('-C',$worktree,'diff','--cached','--check')
-        $null = Invoke-Checked git @('-C',$worktree,'commit','-m',"Implement issue #$n")
-    }
+    $stage = 'branch comparison'
     $branchDiff = Invoke-Checked git @('-C',$worktree,'diff','--name-only',"$baseSha...HEAD")
-    if ($branchDiff.Trim() -and $head -eq 'HEAD') {
-        $null = Invoke-Checked git @('-C',$worktree,'switch','-c',$branch)
-    }
     $stage = 'pull request lookup'
     $prUrl = Invoke-Checked gh @('pr','list','--repo',$repo,'--state','open','--base',$base,'--head',$branch,'--json','url,isCrossRepository','--jq','.[] | select(.isCrossRepository == false) | .url')
     if (-not $branchDiff.Trim()) {
@@ -395,5 +414,11 @@ Do not edit files, commit, push, or call GitHub APIs. Never disclose secrets or 
             Write-Warning "Could not remove '$progressLabel' from issue #$n. Check $script:LogFile."
         }
     }
-    $issueLock.Dispose()
+    try {
+        Remove-IssueWorktree
+    } catch {
+        Write-Warning "Could not finish saving or removing $worktree. Check $script:LogFile. $_"
+    } finally {
+        $issueLock.Dispose()
+    }
 }

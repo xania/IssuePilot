@@ -17,7 +17,7 @@ The default configuration supplies shared settings such as labels and model pref
 ### Lifecycle
 
 - Select oldest eligible issue (lowest number in the fetched set), or an explicit issue number.
-- Reuse an existing `readypilot/issue-N` branch and worktree. For new work, start in a detached worktree at the configured base. ReadyPilot creates the local branch only when the completed work has a committed file diff, then publishes it on push. Runs without changes leave no new branch. Detached worktrees remain available for inspection and retries.
+- Reuse an existing `readypilot/issue-N` branch and worktree. For new work, start in a detached worktree at the configured base. ReadyPilot creates a local issue branch when it has changes to save. Runs without changes leave no new branch.
 - Skip issues marked `in-progress`. Lock the issue locally, recheck eligibility, and replace `ready` with `in-progress`. Remove `in-progress` on completion or failure.
 - Run Codex non-interactively, scoped to the worktree, with configured model and reasoning effort. The existing CLI login and config can be reused. Optionally retry with a fallback model.
 - Commit pending changes and push the branch. Reuse an open PR for the same branch and base or create a draft PR when there is a diff.
@@ -36,11 +36,11 @@ Codex records its result and checks in the local implementation report. ReadyPil
 | REVIEW requested before publication | Open | `review` |
 | BLOCKED, missing report or execution failure after selection | Open | `error` |
 
-A REVIEW result keeps pending changes in the worktree. Read the local report for the decision needed. Reapply `ready` to resume after resolving the question or error.
+At the end of a run, ReadyPilot commits pending tracked and non-ignored files before removing its managed worktree. Pending changes from a REVIEW result or failed implementation stay on the local issue branch without a new push. Logs and branches remain available. A failed commit leaves the worktree intact, and ReadyPilot never removes a checkout outside its managed issue path. Read the local report for the decision needed. Reapply `ready` to resume after resolving the question or error.
 
 Model values may be null to inherit CLI defaults. Configure a fallback model explicitly to enable fallback attempts. The worker uses restricted workspace-write access for implementation and read-only access for review, with no interactive approval prompts. Review findings are not automatically fixed. A worktree isolates checkout changes, not the operating system; run only trusted code, use a restricted account or container if needed, and avoid privileged MCP tools or credentials accessible to builds. Ensure ignored files and secret scanning are in place before publishing.
 
-Logs, including Codex output, are local in the configured state directory. Treat logs and review content as sensitive; do not expose secrets in issue or PR text. The script publishes a generic failure status rather than raw output. To resume, check the worktree and reapply `ready` once the previous run has stopped. Resolve divergent history or conflicting edits manually. ReadyPilot only fast-forwards and never force-pushes.
+Logs, including Codex output, are local in the configured state directory. Treat logs and review content as sensitive; do not expose secrets in issue or PR text. The script publishes a generic failure status rather than raw output. To resume, inspect the local issue branch or retained worktree and reapply `ready` once the previous run has stopped. Resolve divergent history or conflicting edits manually. ReadyPilot only fast-forwards and never force-pushes.
 
 Each invocation handles at most one issue. A file lock in the common Git directory prevents concurrent runs for the same issue across linked worktrees. Separate clones and hosts share only the GitHub label, so avoid simultaneous runs on the same issue across clones.
 
