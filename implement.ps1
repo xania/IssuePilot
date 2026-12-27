@@ -1,7 +1,7 @@
 #requires -Version 7.0
 [CmdletBinding()]
 param(
-    [string] $ConfigPath = (Join-Path $PSScriptRoot 'ReadyPilot.local.json'),
+    [string] $ConfigPath = (Join-Path $PSScriptRoot 'implement.local.json'),
     [ValidateRange(0, 2147483647)] [int] $IssueNumber = 0,
     [switch] $DryRun
 )
@@ -151,7 +151,7 @@ function Get-Issue {
 function Test-Eligible {
     param($Issue)
     $names = @($Issue.labels | ForEach-Object { $_.name })
-    return $Issue.state -eq 'OPEN' -and $names -contains $readyLabel -and $names -notcontains $progressLabel
+    return $Issue.state -eq 'OPEN' -and $names -contains $implementLabel -and $names -notcontains $progressLabel
 }
 
 function Invoke-Codex {
@@ -171,11 +171,11 @@ function Invoke-Codex {
 $ConfigPath = (Resolve-Path -LiteralPath $ConfigPath).Path
 $configDir = Split-Path -Parent $ConfigPath
 $cfg = Get-Content -Raw -LiteralPath $ConfigPath | ConvertFrom-Json
-$readyLabel = [string]$cfg.labels.ready
+$implementLabel = [string]$cfg.labels.implement
 $progressLabel = if ($cfg.labels.PSObject.Properties['inProgress']) { [string]$cfg.labels.inProgress } else { 'in-progress' }
 $reviewLabel = if ($cfg.labels.PSObject.Properties['review']) { [string]$cfg.labels.review } else { 'review' }
 $errorLabel = if ($cfg.labels.PSObject.Properties['error']) { [string]$cfg.labels.error } else { 'error' }
-$statusLabels = @($readyLabel,$progressLabel,$reviewLabel,$errorLabel)
+$statusLabels = @($implementLabel,$progressLabel,$reviewLabel,$errorLabel)
 if (@($statusLabels | Sort-Object -Unique).Count -ne 4 -or
     @($statusLabels | Where-Object { [string]::IsNullOrWhiteSpace($_) -or $_ -match ',' }).Count) {
     throw 'Use distinct nonempty status labels without commas.'
@@ -184,7 +184,7 @@ if ([int]$cfg.codex.maxFallbackAttempts -lt 0 -or [int]$cfg.codex.maxFallbackAtt
 foreach ($exe in @('git','gh',[string]$cfg.codex.executable)) { $null = Get-Command $exe -ErrorAction Stop }
 function Get-GitHubRepository([string] $Url) {
     if ($Url -notmatch '^(?:https://github\.com/|git@github\.com:|ssh://git@github\.com/)([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+?)(?:\.git)?/?$') {
-        throw 'ReadyPilot requires a GitHub.com origin using HTTPS or SSH.'
+        throw 'implement requires a GitHub.com origin using HTTPS or SSH.'
     }
     return $Matches[1]
 }
@@ -197,7 +197,7 @@ if ($pinned) {
     $local = (Resolve-Path -LiteralPath ([IO.Path]::GetFullPath([string]$cfg.localRepository,$configDir))).Path
 } else {
     $local = git rev-parse --show-toplevel 2>$null
-    if ($LASTEXITCODE -ne 0 -or -not $local) { throw 'Run ReadyPilot inside a Git working tree.' }
+    if ($LASTEXITCODE -ne 0 -or -not $local) { throw 'Run implement inside a Git working tree.' }
 }
 $origin = git -C $local remote get-url origin 2>$null
 if ($LASTEXITCODE -ne 0) { throw 'This checkout has no origin remote.' }
@@ -212,7 +212,7 @@ $runDir = Join-Path $state "runs/$runId"
 $null = New-Item -ItemType Directory -Path $runDir -Force
 $script:LogFile = Join-Path $runDir 'run.log'
 $null = New-Item -ItemType File -Path $script:LogFile
-Write-Host "ReadyPilot run $runId; log: $script:LogFile"
+Write-Host "implement run $runId; log: $script:LogFile"
 
 $metadata = (Invoke-Checked gh @('repo','view',$repo,'--json','defaultBranchRef')) | ConvertFrom-Json
 $base = if ($cfg.baseBranch) { [string]$cfg.baseBranch } else { [string]$metadata.defaultBranchRef.name }
@@ -222,16 +222,16 @@ $null = Invoke-Checked git @('check-ref-format','--branch',$base)
 if (-not $DryRun) {
     $pushUrls = @(git -C $local remote get-url --push --all origin)
     if ($LASTEXITCODE -ne 0 -or $pushUrls.Count -ne 1 -or (Get-GitHubRepository $pushUrls[0]) -ne $repo) {
-        throw 'ReadyPilot requires a single push destination matching origin.'
+        throw 'implement requires a single push destination matching origin.'
     }
-    Initialize-Label $readyLabel '0E8A16'
+    Initialize-Label $implementLabel '0E8A16'
 }
 
 if ($IssueNumber) {
     $candidate = Get-Issue $IssueNumber
     $candidates = @($candidate | Where-Object { Test-Eligible $_ })
 } else {
-    $raw = Invoke-Checked gh @('issue','list','--repo',$repo,'--state','open','--label',$readyLabel,'--limit','100','--json','number,title,labels')
+    $raw = Invoke-Checked gh @('issue','list','--repo',$repo,'--state','open','--label',$implementLabel,'--limit','100','--json','number,title,labels')
     $candidates = @(($raw | ConvertFrom-Json) | Sort-Object number)
 }
 
@@ -275,7 +275,7 @@ foreach ($candidate in $candidates) {
 }
 
 if (-not $issue) {
-    Write-Host 'No unclaimed ready issue.'
+    Write-Host 'No eligible issue with the implement label.'
     return
 }
 
@@ -357,7 +357,7 @@ Start your final response with one status on its own line. Use REVIEW if a human
     $stage = 'pull request'
     $bodyFile = Join-Path $runDir 'pr.md'
     @"
-Automated implementation by ReadyPilot.
+Automated implementation by implement.
 
 Related to #$n
 
@@ -396,7 +396,7 @@ Do not edit files, commit, push, or call GitHub APIs. Never disclose secrets or 
         Write-Warning "Could not set '$errorLabel' on issue #$n. Check $script:LogFile."
     }
     try {
-        $failureText = "ReadyPilot stopped during $stage. Run ID: $runId. Local logs and any pending work retained for inspection."
+        $failureText = "implement stopped during $stage. Run ID: $runId. Local logs and any pending work retained for inspection."
         if ($prUrl) {
             $null = Invoke-Checked gh @('pr','comment',$prUrl,'--repo',$repo,'--body',$failureText)
         } else {
@@ -405,7 +405,7 @@ Do not edit files, commit, push, or call GitHub APIs. Never disclose secrets or 
     } catch {
         Add-Content -LiteralPath $script:LogFile -Value 'Unable to publish failure status; check GitHub manually.'
     }
-    throw "ReadyPilot stopped during $stage. See $script:LogFile. Any pending work is retained."
+    throw "implement stopped during $stage. See $script:LogFile. Any pending work is retained."
 } finally {
     if ($progressSet) {
         try {

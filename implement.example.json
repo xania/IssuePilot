@@ -2,7 +2,7 @@
   "baseBranch": null,
   "stateDirectory": ".readypilot",
   "labels": {
-    "ready": "ready",
+    "implement": "implement",
     "inProgress": "in-progress",
     "review": "review",
     "error": "error"
