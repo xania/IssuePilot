@@ -84,6 +84,8 @@ $queue = [Collections.Generic.Queue[object]]::new()
 $completed = $failed = $signals = 0
 $nextScan = [datetime]::MinValue
 $refresh = [datetime]::MinValue
+$deferred = $false
+$lastPause = $null
 $interactive = !$DryRun -and ![Console]::IsInputRedirected -and ![Console]::IsOutputRedirected
 if ($interactive) {
     $previous = [Console]::TreatControlCAsInput
@@ -97,6 +99,7 @@ try {
                 if ($keyInfo.KeyChar -eq [char]3) {
                     $signals++
                     $queue.Clear()
+                    $deferred = $false
                     if ($signals -eq 1) { Write-Host 'Draining active agents. Press Ctrl+C again to cancel.' }
                     else { Set-Content $cancel 'stop'; Write-Host 'Cancellation requested.' }
                 }
@@ -108,14 +111,26 @@ try {
             try {
                 Receive-Job $entry.Job -ErrorAction Stop | Out-Host
                 if ($entry.Job.State -ne 'Completed') { throw $entry.Job.State }
-                $completed++
+                if (Test-Path -LiteralPath (Join-Path $entry.Dir 'paused')) { $deferred = $true }
+                else { $completed++ }
             } catch { $failed++; Write-Warning "$id failed: $_" }
             Remove-Job $entry.Job
             $active.Remove($id)
         }
-        if (!$signals -and [datetime]::UtcNow -ge $nextScan) {
+        $pause = if (!$DryRun -and !$signals) { Get-BlockingUsagePause }
+        if ($pause) {
+            $deferred = $true
+            $notice = if (Test-UsageProbe $pause) { 'Waiting for the single quota recovery probe.' }
+                else { "Codex paused until $([DateTimeOffset]::FromUnixTimeSeconds($pause.resumeAt).ToLocalTime().ToString('f'))." }
+            if ($notice -ne $lastPause) { Write-Host $notice; $lastPause = $notice }
+        } elseif ($lastPause) {
+            Write-Host 'Codex quota pause elapsed; resuming pending work.'
+            $lastPause = $null
+        }
+        if (!$signals -and !$pause -and ($deferred -or [datetime]::UtcNow -ge $nextScan)) {
             try {
                 $items = @(Get-Queue | Sort-Object Priority,Created,Key)
+                $deferred = $false
                 $queue.Clear()
                 foreach ($item in $items) {
                     $queue.Enqueue($item)
@@ -126,7 +141,8 @@ try {
             $nextScan = if ($Watch) { [datetime]::UtcNow.AddSeconds($cfg.pollSeconds) } else { [datetime]::MaxValue }
             if ($DryRun) { break }
         }
-        while (!$signals -and $queue.Count -and $active.Count -lt $cfg.maxAgents) {
+        while (!$signals -and !$pause -and $queue.Count -and $active.Count -lt $cfg.maxAgents) {
+            if (Get-BlockingUsagePause) { $deferred = $true; break }
             $item = $queue.Dequeue()
             $dir = Join-Path $run "$($item.Key)-$([guid]::NewGuid().ToString('N'))"
             $job = Start-Job -ScriptBlock { param($scriptFile) & $scriptFile @args } -ArgumentList "$PSScriptRoot/worker.ps1",$ConfigPath,$item.Repo,$item.Number,$checkout,$dir,$cancel
@@ -147,8 +163,8 @@ try {
             }
             $refresh = [datetime]::UtcNow.AddSeconds(1)
         }
-        if ($active.Count -or ($Watch -and !$signals)) { Start-Sleep -Milliseconds 200 }
-    } while ($active.Count -or $queue.Count -or ($Watch -and !$signals))
+        if ($active.Count -or (!$signals -and ($deferred -or $Watch))) { Start-Sleep -Milliseconds 200 }
+    } while ($active.Count -or (!$signals -and ($queue.Count -or $deferred -or $Watch)))
 } finally {
     if ($interactive) { [Console]::TreatControlCAsInput = $previous }
     Write-Progress -Activity IssuePilot -Completed

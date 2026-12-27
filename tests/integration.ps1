@@ -94,6 +94,95 @@ try {
         Remove-Item -LiteralPath $file -ErrorAction SilentlyContinue
         $held.Dispose()
     }
+    # Quota must not invoke the configured fallback or mark a job failed.
+    $cfg.codex.fallback.model = 'fixture-fallback'
+    $cfg | ConvertTo-Json -Depth 8 | Set-Content "$dir/config.json"
+    'implement' | Set-Content "$dir/9"
+    Invoke-Scan 9
+    $calls = @(Get-Content "$dir/codex9")
+    if ($calls.Count -ne 3 -or $calls[0] -notlike 'implementation *' -or $calls[1] -notlike 'implementation *' -or $calls[2] -notlike 'review *') { throw "Unexpected quota retries: $calls" }
+    if ([long]($calls[1] -split ' ')[1] -lt [long](Get-Content "$dir/limited9")) { throw 'Implementation ran before reset' }
+    if ((Get-Content "$dir/9") -ne 'agent-approved' -or (Test-Path "$dir/comments9")) { throw 'Quota pause was treated as issue failure' }
+    if ((& $env:REAL_GIT -C "$dir/remote" show readypilot/issue-9:paused.txt) -ne 'pending work') { throw 'Discarded paused implementation' }
+    'implement' | Set-Content "$dir/10"
+    Invoke-Scan 10
+    $calls = @(Get-Content "$dir/codex10")
+    if ($calls.Count -ne 3 -or $calls[0] -notlike 'implementation *' -or $calls[1] -notlike 'review *' -or $calls[2] -notlike 'review *') { throw "Review resumed incorrectly: $calls" }
+    if ([long]($calls[2] -split ' ')[1] -lt [long](Get-Content "$dir/limited10")) { throw 'Review ran before reset' }
+    if ((Get-Content "$dir/10") -ne 'agent-approved' -or (Test-Path "$dir/comments10")) { throw 'Review quota pause treated as failure' }
+    if (Test-Path $usagePauseFile) { throw 'Recovery probe did not release the gate' }
+    # A fresh dispatcher must obey a persisted pause; DryRun is non-mutating.
+    'implement' | Set-Content "$dir/11"
+    $reset = [DateTimeOffset]::UtcNow.ToUnixTimeSeconds() + 5
+    Set-UsagePause $reset
+    Invoke-Scan 11 -Preview
+    if ((Get-Content "$dir/11") -ne 'implement' -or (Test-Path "$dir/codex11") -or !(Test-Path $usagePauseFile)) { throw 'DryRun modified paused state' }
+    Invoke-Scan 11
+    $first = @(Get-Content "$dir/codex11")[0]
+    if ([long]($first -split ' ')[1] -lt $reset -or (Get-Content "$dir/11") -ne 'agent-approved') { throw 'Persisted pause not honored' }
+    # Gate serialization: once eligible only one live probe can reserve it.
+    $lock = Enter-UsageLock
+    try {
+        Write-UsagePause @{resumeAt=0;probe=$null;probePid=0;probeStarted=0}
+        $probe = Reserve-UsageProbe
+        $blocked = $false
+        try { Reserve-UsageProbe } catch { $blocked = Test-UsagePauseError $_ }
+        if (!$probe -or !$blocked) { throw 'Duplicate quota probe allowed' }
+    } finally { $lock.Dispose() }
+    Complete-UsageProbe $probe
+    # A later pause is not cleared by an old in-flight probe.
+    $lock = Enter-UsageLock
+    try {
+        Write-UsagePause @{resumeAt=0;probe=$null;probePid=0;probeStarted=0}
+        $probe = Reserve-UsageProbe
+    } finally { $lock.Dispose() }
+    Set-UsagePause ([DateTimeOffset]::UtcNow.ToUnixTimeSeconds()+60)
+    Complete-UsageProbe $probe
+    if (!(Get-BlockingUsagePause)) { throw 'Newer reset was cleared by old probe' }
+    Remove-Item -LiteralPath $usagePauseFile
+    # Nonterminal text and unrelated errors must not trigger account pause.
+    $jsonl = "$dir/diagnostic.jsonl"
+    $stderr = "$dir/diagnostic.stderr"
+    '{"type":"item.completed","item":{"text":"usage_limit_reached"}}','{"type":"turn.failed","error":{"message":"context window exceeded"}}' | Set-Content $jsonl
+    'HTTP 429 temporary rate limit' | Set-Content $stderr
+    if (Get-UsageLimit $jsonl $stderr) { throw 'Unrelated failure recognized as usage exhaustion' }
+    '{"type":"turn.failed","error":{"message":"{\"type\":\"usage_limit_reached\",\"resets_at\":2000000000}"}}' | Set-Content $jsonl
+    $limit = Get-UsageLimit $jsonl $stderr
+    if (!$limit -or $limit.resumeAt -ne 2000000001) { throw 'Wrapped quota timestamp not detected' }
+    $date = [datetime]::Now.AddDays(1)
+    $culture = [Globalization.CultureInfo]::GetCultureInfo('en-US')
+    $display = $date.ToString('MMM d',$culture)+'th, '+$date.ToString('yyyy h:mm tt',$culture)
+    "ERROR: You've hit your usage limit. Try again at $display." | Set-Content $stderr
+    '' | Set-Content $jsonl
+    $limit = Get-UsageLimit $jsonl $stderr
+    $rounded = $date.AddTicks(-($date.Ticks % [TimeSpan]::TicksPerMinute))
+    $expected = ([DateTimeOffset]$rounded).ToUnixTimeSeconds()+61
+    if (!$limit -or $limit.resumeAt -ne $expected) { throw 'Formatted quota retry time not detected' }
+    # Independent dispatchers share the same gate, including already running
+    # agents. A known quota pause interrupts the other agent and preserves edits.
+    'implement' | Set-Content "$dir/12"
+    'implement' | Set-Content "$dir/13"
+    $scriptPath = (Resolve-Path "$PSScriptRoot/../implement.ps1").Path
+    $jobs = @(foreach ($number in 12,13) {
+        Start-Job -ScriptBlock { param($path,$config,$number,$directory) Set-Location $directory; & $path -ConfigPath $config -Repo fixture/project -IssueNumber $number } -ArgumentList $scriptPath,"$dir/config.json",$number,$dir
+    })
+    try {
+        $finished = @($jobs | Wait-Job -Timeout 90)
+        if ($finished.Count -ne 2) { throw 'Parallel pause/resume timed out' }
+        foreach ($job in $jobs) {
+            Receive-Job $job -ErrorAction Stop | Out-Host
+            if ($job.State -ne 'Completed') { throw 'Parallel dispatcher failed' }
+        }
+    } finally { $jobs | Remove-Job -Force }
+    if (Test-Path "$dir/uninterrupted12") { throw 'Active agent continued through another worker quota pause' }
+    foreach ($number in 12,13) {
+        $calls = @(Get-Content "$dir/codex$number")
+        if ($calls.Count -ne 3 -or [long]($calls[1] -split ' ')[1] -lt [long](Get-Content "$dir/parallel-reset") -or (Get-Content "$dir/$number") -ne 'agent-approved') { throw "Parallel resume failed: $number $calls" }
+    }
+    if ((& $env:REAL_GIT -C "$dir/remote" show readypilot/issue-12:partial.txt) -ne 'pending parallel work') { throw 'Lost active worker edits' }
+    'implement' | Set-Content "$dir/14"
+    & "$PSScriptRoot/../implement.ps1" -ConfigPath "$dir/config.json" -Repo fixture/project -IssueNumber 14
+    if ($LASTEXITCODE -ne 1 -or (Get-Content "$dir/14") -ne 'error' -or (Test-Path $usagePauseFile)) { throw 'Ordinary nonzero exit was incorrectly paused' }
     'PASS'
 } finally { Pop-Location }
 if ($dir.StartsWith((Join-Path ([IO.Path]::GetTempPath()) 'issuepilot-')) -and (Resolve-Path -LiteralPath $dir).Path -eq $dir) {

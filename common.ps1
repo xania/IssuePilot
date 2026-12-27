@@ -38,6 +38,134 @@ function Enter-Lock($Key) {
         if (($_.Exception.HResult -band 0xffff) -notin 11,32,33) { throw }
     }
 }
+# A single quota gate per local user, shared by dispatchers and workers.
+$usagePauseFile = Join-Path $locks 'codex-usage-pause.json'
+function Enter-UsageLock {
+    $handle = $null
+    while (!$handle) {
+        $handle = Enter-Lock 'codex-usage'
+        if (!$handle) { Start-Sleep -Milliseconds 50 }
+    }
+    return $handle
+}
+function Read-UsagePause {
+    if (Test-Path -LiteralPath $usagePauseFile) {
+        return (Get-Content -LiteralPath $usagePauseFile -Raw | ConvertFrom-Json)
+    }
+}
+function Write-UsagePause($Record) {
+    # Call under Enter-UsageLock; readers see only a complete record.
+    $temp = "$usagePauseFile.$PID.$([guid]::NewGuid().ToString('N')).tmp"
+    try {
+        $Record | ConvertTo-Json -Compress | Set-Content -LiteralPath $temp -Encoding utf8
+        [IO.File]::Move($temp,$usagePauseFile,$true)
+    } finally { Remove-Item -LiteralPath $temp -ErrorAction SilentlyContinue }
+}
+function Test-UsageProbe($Record) {
+    if (!$Record -or !$Record.probe) { return $false }
+    $process = Get-Process -Id $Record.probePid -ErrorAction SilentlyContinue
+    return ($process -and $process.StartTime.ToUniversalTime().Ticks -eq $Record.probeStarted)
+}
+function Test-UsagePause($Record) {
+    return ($Record -and ($Record.resumeAt -gt [DateTimeOffset]::UtcNow.ToUnixTimeSeconds() -or (Test-UsageProbe $Record)))
+}
+function Get-BlockingUsagePause {
+    $lock = Enter-UsageLock
+    try {
+        $record = Read-UsagePause
+        if (Test-UsagePause $record) { return $record }
+    } finally { $lock.Dispose() }
+}
+function New-UsagePauseError {
+    $exception = [InvalidOperationException]::new('Codex usage paused; retry after quota reset.')
+    $exception.Data['IssuePilotUsagePause'] = $true
+    return $exception
+}
+function Test-UsagePauseError($ErrorRecord) {
+    return [bool]$ErrorRecord.Exception.Data['IssuePilotUsagePause']
+}
+function Reserve-UsageProbe {
+    # Caller holds usage lock through process launch. After expiry exactly one
+    # worker probes recovery; other workers defer until it finishes.
+    $record = Read-UsagePause
+    if (Test-UsagePause $record) { throw (New-UsagePauseError) }
+    if ($record) {
+        $record.probe = [guid]::NewGuid().ToString('N')
+        $record.probePid = $PID
+        $record.probeStarted = (Get-Process -Id $PID).StartTime.ToUniversalTime().Ticks
+        Write-UsagePause $record
+        return $record.probe
+    }
+}
+function Complete-UsageProbe($Probe) {
+    if (!$Probe) { return }
+    $lock = Enter-UsageLock
+    try {
+        $record = Read-UsagePause
+        # Another worker may have reported a newer exhaustion meanwhile.
+        if ($record -and $record.probe -eq $Probe) { Remove-Item -LiteralPath $usagePauseFile }
+    } finally { $lock.Dispose() }
+}
+function Set-UsagePause([long]$ResumeAt) {
+    $lock = Enter-UsageLock
+    try {
+        $record = Read-UsagePause
+        if ($record -and $record.resumeAt -gt $ResumeAt) { $ResumeAt = $record.resumeAt }
+        Write-UsagePause @{resumeAt=$ResumeAt;probe=$null;probePid=0;probeStarted=0}
+    } finally { $lock.Dispose() }
+    Write-Host "Codex quota exhausted; paused until $([DateTimeOffset]::FromUnixTimeSeconds($ResumeAt).ToLocalTime().ToString('f'))."
+}
+function Get-UsageLimit($Jsonl,$Stderr) {
+    # Only inspect terminal error events/diagnostics, never agent messages or
+    # tool-call output from JSONL. Exit code alone cannot distinguish quota.
+    $diagnostics = @(foreach ($line in Get-Content -LiteralPath $Jsonl -ErrorAction SilentlyContinue) {
+        try { $event = $line | ConvertFrom-Json -ErrorAction Stop } catch { continue }
+        if ($event -is [pscustomobject] -and $event.PSObject.Properties['type'] -and $event.type -in 'error','turn.failed') { $line }
+    })
+    $diagnostics += @(Get-Content -LiteralPath $Stderr -ErrorAction SilentlyContinue)
+    $text = $diagnostics -join "`n"
+    # Codex can return the structured error or wrap it in an error message.
+    # Ordinary 429s, context-window errors and generic failures are not quota.
+    if ($text -notmatch '(?i)\busage_limit_reached\b|you(?:''|\u2019|\\u0027)ve hit your usage limit|the usage limit has been reached') { return }
+    $now = [DateTimeOffset]::UtcNow.ToUnixTimeSeconds()
+    $resume = 0L
+    foreach ($match in [regex]::Matches($text,'(?i)resets_at[\\"\s:]+(\d{9,11})')) {
+        $value = [long]$match.Groups[1].Value
+        if ($value -gt $now) { $resume = [Math]::Max($resume,$value) }
+    }
+    foreach ($match in [regex]::Matches($text,'(?i)resets_in_seconds[\\"\s:]+(\d{1,9})')) {
+        $resume = [Math]::Max($resume,($now+[long]$match.Groups[1].Value))
+    }
+    # The noninteractive CLI sometimes exposes only a formatted local time.
+    # Its protocol formats today's reset as h:mm tt, future dates as
+    # MMM d{ordinal}, yyyy h:mm tt (English, in the host's local timezone).
+    if ($resume -le $now) {
+        $culture = [Globalization.CultureInfo]::GetCultureInfo('en-US')
+        $pattern = '(?i)try again at\s+((?:[a-z]{3}\s+\d{1,2}(?:st|nd|rd|th),\s+\d{4}\s+)?\d{1,2}:\d{2}\s+(?:AM|PM))'
+        foreach ($match in [regex]::Matches($text,$pattern)) {
+            $display = $match.Groups[1].Value -replace '(?<=\d)(?:st|nd|rd|th)(?=,)',''
+            $format = 'MMM d, yyyy h:mm tt'
+            if ($display -notmatch ',') {
+                $display = [DateTime]::Now.ToString('MMM d, yyyy ',$culture) + $display
+            }
+            $local = [datetime]::MinValue
+            if ([datetime]::TryParseExact($display,$format,$culture,[Globalization.DateTimeStyles]::None,[ref]$local)) {
+                $zone = [TimeZoneInfo]::Local
+                if ($zone.IsInvalidTime($local)) { continue }
+                $offsets = if ($zone.IsAmbiguousTime($local)) { $zone.GetAmbiguousTimeOffsets($local) } else { $zone.GetUtcOffset($local) }
+                foreach ($offset in $offsets) {
+                    # The CLI truncates seconds; wait until the next minute.
+                    $value = [DateTimeOffset]::new($local,$offset).ToUnixTimeSeconds()+60
+                    if ($value -gt $now) { $resume = [Math]::Max($resume,$value) }
+                }
+            }
+        }
+    }
+    # No trustworthy timestamp: wait conservatively before a single probe.
+    if ($resume -le $now) { $resume = $now + 900 }
+    return @{resumeAt=$resume+1}
+}
+
 function Get-OpenPR($Name,$Number) {
     $fields = 'number,url,headRefOid,headRefName,baseRefName,isCrossRepository,state'
     $prs = @( (Invoke-Checked gh @('pr','list','-R',$Name,'--state','open','--head',"readypilot/issue-$Number",'--json',$fields) | ConvertFrom-Json) | Where-Object { -not $_.isCrossRepository })

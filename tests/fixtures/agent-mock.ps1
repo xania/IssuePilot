@@ -2,6 +2,52 @@ $file = $args[[array]::IndexOf($args,'-o')+1]
 $prompt = $input -join ' '
 if ($prompt -notmatch 'issue #(\d+)') {exit 2}
 $id = $Matches[1]
+# Exercise the real dispatcher/worker error path without contacting Codex.
+if ($id -in '9','10','11') {
+    $phase = if ($args -contains 'read-only') { 'review' } else { 'implementation' }
+    $now = [DateTimeOffset]::UtcNow.ToUnixTimeSeconds()
+    "$phase $now" | Add-Content "$env:FIXTURE/codex$id"
+    if (($id -eq '9' -and $phase -eq 'implementation') -or ($id -eq '10' -and $phase -eq 'review')) {
+        $marker = "$env:FIXTURE/limited$id"
+        if (!(Test-Path $marker)) {
+            $reset = $now + 5
+            $reset | Set-Content $marker
+            if ($phase -eq 'implementation') { 'pending work' | Set-Content 'paused.txt' }
+            @{type='error';error=@{type='usage_limit_reached';resets_at=$reset}} | ConvertTo-Json -Compress
+            exit 1
+        }
+        if ($now -lt [long](Get-Content $marker)) { throw 'Codex called before reset' }
+        if ($phase -eq 'implementation' -and !(Test-Path 'paused.txt')) { throw 'Pending edits lost' }
+    }
+}
+if ($id -in '12','13','14') {
+    $phase = if ($args -contains 'read-only') { 'review' } else { 'implementation' }
+    $now = [DateTimeOffset]::UtcNow.ToUnixTimeSeconds()
+    "$phase $now" | Add-Content "$env:FIXTURE/codex$id"
+    if ($id -eq '14') {
+        @{type='turn.failed';error=@{message='context window exceeded'}} | ConvertTo-Json -Compress
+        exit 1
+    }
+    $marker = "$env:FIXTURE/started$id"
+    if ($phase -eq 'implementation' -and !(Test-Path $marker)) {
+        $now | Set-Content $marker
+        if ($id -eq '12') {
+            'pending parallel work' | Set-Content 'partial.txt'
+            Start-Sleep -Seconds 30
+            'must be interrupted' | Set-Content "$env:FIXTURE/uninterrupted12"
+        } else {
+            $deadline = [datetime]::UtcNow.AddSeconds(15)
+            while (!(Test-Path "$env:FIXTURE/started12")) {
+                if ([datetime]::UtcNow -gt $deadline) { throw 'Parallel fixture did not start' }
+                Start-Sleep -Milliseconds 100
+            }
+            $reset = [DateTimeOffset]::UtcNow.ToUnixTimeSeconds()+6
+            $reset | Set-Content "$env:FIXTURE/parallel-reset"
+            @{type='error';error=@{type='usage_limit_reached';resets_at=$reset}} | ConvertTo-Json -Compress
+            exit 1
+        }
+    }
+}
 if ($id -eq '8') {
     'pending work' | Set-Content 'unpublished.txt'
     'BLOCKED' | Set-Content $file

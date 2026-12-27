@@ -38,18 +38,35 @@ function Invoke-Codex($Settings,$PromptText,$Sandbox,$OutputFile) {
     $info.RedirectStandardOutput = $info.RedirectStandardError = $true
     foreach ($arg in @('-NoProfile','-File',"$PSScriptRoot/agent.ps1",$request)) { $info.ArgumentList.Add($arg) }
     $agentMarker = Join-Path $locks "$key.agent"
-    $proc = $null
+    $proc = $probe = $null
+    $exitCode = 0
     $stdout = [IO.File]::Create("$OutputFile.jsonl")
     $stderr = [IO.File]::Create("$OutputFile.stderr")
     try {
-        $proc = [Diagnostics.Process]::Start($info)
+        $gate = Enter-UsageLock
+        try {
+            Test-Cancellation
+            $probe = Reserve-UsageProbe
+            $proc = [Diagnostics.Process]::Start($info)
+        } finally { $gate.Dispose() }
         @{pid=$proc.Id;started=$proc.StartTime.ToUniversalTime().Ticks} | ConvertTo-Json | Set-Content $agentMarker
         $outCopy = $proc.StandardOutput.BaseStream.CopyToAsync($stdout)
         $errCopy = $proc.StandardError.BaseStream.CopyToAsync($stderr)
-        while (!$proc.WaitForExit(250)) { Test-Cancellation }
+        while (!$proc.WaitForExit(250)) {
+            Test-Cancellation
+            $pause = Get-BlockingUsagePause
+            if ($pause -and (!$probe -or $pause.probe -ne $probe)) {
+                # Another worker exhausted the shared allowance. Stop this
+                # in-flight agent cooperatively through the existing cleanup.
+                throw (New-UsagePauseError)
+            }
+        }
         $outCopy.Wait()
         $errCopy.Wait()
-        if ($proc.ExitCode) { throw "Codex exited with code $($proc.ExitCode). See $OutputFile.stderr" }
+        $exitCode = $proc.ExitCode
+    } catch {
+        Complete-UsageProbe $probe
+        throw
     } finally {
         if ($proc -and !$proc.HasExited) { $proc.Kill($true); $proc.WaitForExit() }
         $stdout.Dispose()
@@ -57,6 +74,16 @@ function Invoke-Codex($Settings,$PromptText,$Sandbox,$OutputFile) {
         if ($proc) { $proc.Dispose() }
         Remove-Item -LiteralPath $agentMarker -ErrorAction SilentlyContinue
     }
+    if ($exitCode) {
+        $quota = Get-UsageLimit "$OutputFile.jsonl" "$OutputFile.stderr"
+        if ($quota) {
+            Set-UsagePause $quota.resumeAt
+            throw (New-UsagePauseError)
+        }
+        Complete-UsageProbe $probe
+        throw "Codex exited with code $exitCode. See $OutputFile.stderr"
+    }
+    Complete-UsageProbe $probe
 }
 
 function Request-Human($reason) {
@@ -147,6 +174,7 @@ $issueLock = Enter-Lock $key
 if (!$issueLock) { Write-Host "$repo#$n is already active."; return }
 try {
     Test-Cancellation
+    if (Get-BlockingUsagePause) { throw (New-UsagePauseError) }
     $issue = Invoke-Checked gh @('api',"repos/$repo/issues/$n") | ConvertFrom-Json
     $kind = Get-JobKind $issue $repo
     if (!$kind) { return }
@@ -231,6 +259,13 @@ try {
     Invoke-Review
 } catch {
     $failure = $_
+    if (Test-UsagePauseError $failure) {
+        $stage = 'paused'
+        $stage | Set-Content (Join-Path $runDir 'stage')
+        Set-Content -LiteralPath (Join-Path $runDir 'paused') -Value 'codex-usage'
+        Write-Host "$repo#$n deferred: Codex quota pause."
+        return
+    }
     Add-Content -LiteralPath $script:LogFile -Value "$stage failed: $failure"
     if ($claimed) {
         try { Set-IssueStatus $labels.error 'B60205' } catch { Write-Warning "Status update failed: $_" }
