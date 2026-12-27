@@ -64,6 +64,44 @@ function Request-Human($reason) {
     $null = Invoke-Checked gh @('issue','comment',"$n",'-R',$repo,'--body',$reason)
 }
 
+function Set-ClosedPRStatus($Pull) {
+    if ($Pull.state -ne 'CLOSED' -or (Get-Issue $n).state -ne 'OPEN') { return }
+    $Pull.number | Set-Content (Join-Path $locks "$key.pr")
+    Request-Human "PR $($Pull.url) was closed without merging. Reopen it for another review or decide how to proceed."
+    $Pull.number | Set-Content (Join-Path $locks "$key.closed-pr")
+}
+
+function Test-ClosingLink($Pull) {
+    $links = (Invoke-Checked gh @('issue','view',"$n",'-R',$repo,'--json','closedByPullRequestsReferences') | ConvertFrom-Json).closedByPullRequestsReferences
+    foreach ($link in $links) {
+        if ($link.url -eq $Pull.url) { return $true }
+    }
+    return $false
+}
+
+function Confirm-ClosingLink($Pull) {
+    $Pull.number | Set-Content (Join-Path $locks "$key.pr")
+    if (Test-ClosingLink $Pull) { return $true }
+    $current = Invoke-Checked gh @('pr','view',$Pull.url,'--json','body,state,number,url') | ConvertFrom-Json
+    if ($current.state -ne 'OPEN') {
+        Set-ClosedPRStatus $current
+        return $false
+    }
+    $pattern = "(?i)\b(?:close[sd]?|fix(?:es|ed)?|resolve[sd]?):?\s+(?:$([regex]::Escape($repo)))?#$n\b"
+    if ($current.body -notmatch $pattern) {
+        $file = Join-Path $runDir 'pr-body.md'
+        $body = if ($current.body) { "$($current.body)`n`nCloses #$n" } else { "Closes #$n" }
+        Set-Content -LiteralPath $file -Value $body -NoNewline -Encoding utf8
+        $null = Invoke-Checked gh @('pr','edit',$Pull.url,'--body-file',$file)
+    }
+    foreach ($delay in 1,2) {
+        Start-Sleep -Seconds $delay
+        if (Test-ClosingLink $Pull) { return $true }
+    }
+    Request-Human "Cannot verify that $($Pull.url) closes #$n. Check the closing reference and default branch, then request agent review."
+    return $false
+}
+
 function Invoke-Review {
     Test-Cancellation
     if (!$pr) { Request-Human 'No matching open pull request found. Please link the PR and reapply the agent review label.'; return }
@@ -89,8 +127,8 @@ Follow with a concise public Markdown review including evidence, file locations 
         if ($verdict -cnotin 'APPROVED','CHANGES_REQUESTED','HUMAN_REVIEW') { throw 'Invalid review result.' }
         Add-Content -LiteralPath $file -Value "Reviewed commit: $sha"
         $null = Invoke-Checked gh @('pr','comment',$pr.url,'--body-file',$file)
-        $latest = Invoke-Checked gh @('pr','view',$pr.url,'--json','headRefOid,state') | ConvertFrom-Json
-        if ($latest.state -ne 'OPEN') { Request-Human 'The pull request closed during review. Please check the issue.'; return }
+        $latest = Invoke-Checked gh @('pr','view',$pr.url,'--json','headRefOid,state,number,url') | ConvertFrom-Json
+        if ($latest.state -ne 'OPEN') { Set-ClosedPRStatus $latest; return }
         if ($latest.headRefOid -ne $sha) { Write-Host 'PR changed during review. Requeued.'; return }
         switch ($verdict) {
             'APPROVED' {
@@ -111,16 +149,30 @@ try {
     Test-Cancellation
     $issue = Invoke-Checked gh @('api',"repos/$repo/issues/$n") | ConvertFrom-Json
     $kind = Get-JobKind $issue $repo
-    if (!$kind -or (Test-Blocked $issue $repo)) { return }
+    if (!$kind) { return }
+    if ($kind -eq 'closed') {
+        $closed = Get-TrackedPR $repo $n
+        if ($closed) { Set-ClosedPRStatus $closed }
+        return
+    }
+    if (Test-Blocked $issue $repo) { return }
+    $reason = Join-Path $locks "$key.closed-pr"
     $claimed = $true
     if ($kind -ne 'review') {
         @{pid=$PID;started=(Get-Process -Id $PID).StartTime.ToUniversalTime().Ticks} | ConvertTo-Json | Set-Content $marker
         Set-IssueStatus $labels.inProgress '1D76DB'
     } else {
-        Set-IssueStatus $labels.review '5319E7'
-        $pr = Get-OpenPR $repo $n
+        if ($labels.human -in $issue.labels.name -and (Test-Path $reason)) {
+            $id = [int](Get-Content $reason -Raw)
+            $pr = Invoke-Checked gh @('pr','view',"$id",'-R',$repo,'--json','number,url,state,headRefOid,baseRefName') | ConvertFrom-Json
+            if ($pr.state -ne 'OPEN') { return }
+        } else {
+            $pr = Get-OpenPR $repo $n
+        }
+        if ($labels.review -notin $issue.labels.name) { Set-IssueStatus $labels.review '5319E7' }
         if (!$pr) { Request-Human 'No matching open PR. Please link one and reapply the agent review label.'; return }
     }
+    if (Test-Path $reason) { Remove-Item -LiteralPath $reason }
     $stage = 'preparing'
     $stage | Set-Content (Join-Path $runDir 'stage')
     $base = if ($cfg.baseBranch) { $cfg.baseBranch } else {
@@ -156,7 +208,7 @@ try {
                 $published = Invoke-Checked git @('-C',$worktree,'rev-parse','HEAD')
             }
             if (!$pr -or $pr.isCrossRepository -or $pr.headRefName -ne $branch) {
-                $url = Invoke-Checked gh @('pr','create','-R',$repo,'--base',$base,'--head',$branch,'--draft','--title',"Issue #$($n): $($issue.title)",'--body',"Related to #$n. Draft for human review.")
+                $url = Invoke-Checked gh @('pr','create','-R',$repo,'--base',$base,'--head',$branch,'--draft','--title',"Issue #$($n): $($issue.title)",'--body',"Closes #$n`n`nDraft for human review.")
                 $pr = Invoke-Checked gh @('pr','view',$url,'--json','number,url,headRefOid,baseRefName') | ConvertFrom-Json
             } else {
                 $pr = Get-OpenPR $repo $n
@@ -167,6 +219,14 @@ try {
         $worktree = $null
         Remove-PublishedBranch
     }
+    $stage = 'link verification'
+    try { $linked = Confirm-ClosingLink $pr }
+    catch {
+        Add-Content -LiteralPath $script:LogFile -Value "PR link check failed: $_"
+        Request-Human "Could not verify the closing link for $($pr.url). Check permissions and the issue reference before requesting review."
+        return
+    }
+    if (!$linked) { return }
     $stage = 'review'
     Invoke-Review
 } catch {

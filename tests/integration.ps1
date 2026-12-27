@@ -26,6 +26,37 @@ try {
     if ($actual -ne 'closed,human-review,agent-approved,changes-requested,agent-approved,human-review,implement') {throw $actual}
     if (@(& $env:REAL_GIT -C "$dir/clones/fixture/project" worktree list).Count -ne 1) {throw 'Leaked worktree'}
     if (& $env:REAL_GIT -C "$dir/clones/fixture/project" branch --list 'readypilot/*') {throw 'Unexpected branch'}
+    function Invoke-Scan([int]$Number, [switch]$Preview) {
+        & "$PSScriptRoot/../implement.ps1" -ConfigPath "$dir/config.json" -Repo fixture/project -IssueNumber $Number -DryRun:$Preview
+        if (!$?) { throw "Scan failed for #$Number" }
+    }
+    $pull = Get-Content "$dir/pr4" -Raw | ConvertFrom-Json
+    if ($pull.body -notmatch 'Closes #4') { throw 'Missing closing reference' }
+    $pull.state = 'CLOSED'
+    $pull | ConvertTo-Json -Compress | Set-Content "$dir/pr4"
+    Invoke-Scan 4 -Preview
+    if ((Get-Content "$dir/4") -ne 'changes-requested' -or (Test-Path "$dir/comments4")) { throw 'Dry run mutated issue' }
+    Invoke-Scan 4
+    Invoke-Scan 4
+    if ((Get-Content "$dir/4") -ne 'human-review' -or @(Get-Content "$dir/comments4").Count -ne 1) { throw 'Closure not handled exactly once' }
+    $pull.state = 'OPEN'
+    $pull.body = "Keep this text.`nCloses #42"
+    $pull | ConvertTo-Json -Compress | Set-Content "$dir/pr4"
+    Invoke-Scan 4
+    $updated = Get-Content "$dir/pr4" -Raw | ConvertFrom-Json
+    if ($updated.body -cne "$($pull.body)`n`nCloses #4" -or (Get-Content "$dir/4") -ne 'changes-requested') { throw 'Reopen or link repair failed' }
+    $updated.state = 'MERGED'
+    $updated | ConvertTo-Json -Compress | Set-Content "$dir/pr4"
+    Invoke-Scan 4
+    if (@(Get-Content "$dir/comments4").Count -ne 1 -or (Get-Content "$dir/4") -eq 'human-review') { throw 'Merge treated as abandonment' }
+    $pull = Get-Content "$dir/pr5" -Raw | ConvertFrom-Json
+    $pull.baseRefName = 'other'
+    $pull | ConvertTo-Json -Compress | Set-Content "$dir/pr5"
+    'agent-review' | Set-Content "$dir/5"
+    Invoke-Scan 5
+    Invoke-Scan 5
+    if ((Get-Content "$dir/5") -ne 'human-review' -or @(Get-Content "$dir/comments5").Count -ne 1) { throw 'Unverified link was not escalated once' }
+    if ((Get-Content "$dir/pr5" -Raw | ConvertFrom-Json).body -cne $pull.body) { throw 'Duplicated closing reference' }
     'implement' | Set-Content "$dir/8"
     & "$PSScriptRoot/../implement.ps1" -ConfigPath "$dir/config.json" -Repo fixture/project -IssueNumber 8
     if ($LASTEXITCODE -ne 1 -or (Get-Content "$dir/8") -ne 'error') {throw 'Missing failed status'}
@@ -39,6 +70,14 @@ try {
     $item = @{state='open';number=3;labels=@(@{name='agent-approved'})}
     if (Get-JobKind $item $name) { throw 'Unchanged approval was invalidated' }
     $pr = Get-Content "$dir/pr3" -Raw | ConvertFrom-Json
+    $prior = $pr.PSObject.Copy()
+    $prior.state = 'CLOSED'
+    $prior | ConvertTo-Json -Compress | Set-Content "$dir/archived3"
+    $replacement = $pr.PSObject.Copy()
+    $replacement.number = 30
+    $replacement | ConvertTo-Json -Compress | Set-Content "$dir/pr3"
+    if ((Get-JobKind $item $name) -ne 'review') { throw 'Replacement PR was ignored' }
+    Remove-Item -LiteralPath "$dir/archived3"
     $pr.headRefOid = 'new-head'
     $pr | ConvertTo-Json -Compress | Set-Content "$dir/pr3"
     if ((Get-JobKind $item $name) -ne 'review') { throw 'Changed PR was not requeued' }

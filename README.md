@@ -35,7 +35,17 @@ Apply `implement` to a trusted, approved issue. Use `agent-review` to request an
 
 The issue and repository guidance determine what to do and how to check it. No toolchain or verification sequence is assumed. A completed task without a diff or open PR closes as completed. An implementation needing human input posts its question and keeps the issue open. Errors are isolated to their worker.
 
-When changes are published, the worker creates or reuses a draft PR, applies `agent-review`, then starts a new read-only Codex session in the same slot. The reviewer examines the PR commit in a separate detached worktree, comments on the PR and sets the outcome label. A review-only job finds an open PR by the issue branch or GitHub's linked closing PRs. A missing PR goes to `human-review`. New commits invalidate approval on the next scan. Issues with PRs remain open. No automatic merges.
+When changes are published, the worker creates or reuses a draft PR, applies `agent-review`, then starts a new read-only Codex session in the same slot. The reviewer examines the PR commit in a separate detached worktree, comments on the PR and sets the outcome label. A review-only job finds an open PR by the issue branch or GitHub's linked closing PRs. A missing PR goes to `human-review`. New commits invalidate approval on the next scan. IssuePilot never merges a PR.
+
+### Pull request lifecycle
+
+New drafts include `Closes #N`. Before review, IssuePilot checks GitHub's closing links for the exact PR. For an existing PR it appends a missing reference while preserving the description and any other issue links. A link that cannot be verified after retries goes to `human-review`. Check the base branch and permissions before reapplying `agent-review`. GitHub interprets closing keywords on PRs targeting the default branch.
+
+- **Merged** — GitHub closes the linked issue. This works even when IssuePilot is offline.
+- **Closed without merging** — the next scan keeps the issue open, posts a single explanation and switches to `human-review`.
+- **Reopened** — the next scan requests a fresh review only if IssuePilot recorded that same PR's closure as the reason for `human-review`. Other human decisions stay pending.
+
+Both a single run and each watch cycle check pending reviews, approvals and requested changes. Dry runs preview actions without editing GitHub. These are snapshots, so a close and reopen between scans can go unseen. Tracking uses per-issue PR numbers and closure markers in the user's local lock directory. Run successive scans under the same account on the same machine.
 
 ## Configuration and recovery
 

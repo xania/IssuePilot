@@ -43,7 +43,7 @@ function Find-Issues {
             "$($ownerTypes[$owner]):$owner"
         }
     }
-    $filter = @($labels.review,$labels.implement,$labels.approved,$labels.inProgress) -join ','
+    $filter = @($labels.review,$labels.implement,$labels.approved,$labels.inProgress,$labels.changes,$labels.human) -join ','
     foreach ($scope in $scopes) {
         $query = "$scope is:open is:issue archived:false label:$filter"
         $after = ''
@@ -72,7 +72,7 @@ function Get-Queue {
         try {
             $kind = Get-JobKind $item $name
             if (!$kind) { continue }
-            if (Test-Blocked $item $name) { Write-Host "Blocked: $name#$($item.number)"; continue }
+            if ($kind -ne 'closed' -and (Test-Blocked $item $name)) { Write-Host "Blocked: $name#$($item.number)"; continue }
             [pscustomobject]@{Key=$key; Repo=$name; Number=$item.number; Title=$item.title; Kind=$kind
                 Priority=[int]($kind -ne 'review'); Created=[datetime]$item.created_at}
         } catch { Write-Warning "$name#$($item.number) skipped: $_"; $script:failed++ }
