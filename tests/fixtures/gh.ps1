@@ -3,7 +3,7 @@ $dir = $env:FIXTURE
 function Get-Sample([int]$id) {
     $status = Get-Content "$dir/$id"
     @{state='open';repository_url='https://api.github.com/repos/fixture/project';number=$id;title="Job $id";body='example'
-      created_at="2026-01-0$($id)T00:00:00Z";labels=@(@{name=$status});issue_dependencies_summary=@{blocked_by=[int]($id -eq 7)}}
+      created_at=("2026-01-{0:00}T00:00:00Z" -f $id);labels=@(@{name=$status});issue_dependencies_summary=@{blocked_by=[int]($id -eq 7)}}
 }
 if ($args[0] -eq 'api') {
     if ($args[1] -eq '-X') {
