@@ -4,8 +4,11 @@
   "labels": {
     "implement": "implement",
     "inProgress": "in-progress",
-    "review": "review",
-    "error": "error"
+    "review": "agent-review",
+    "error": "error",
+    "human": "human-review",
+    "changes": "changes-requested",
+    "approved": "agent-approved"
   },
   "codex": {
     "executable": "codex",
@@ -23,5 +26,11 @@
       "reasoningEffort": "high"
     },
     "maxFallbackAttempts": 1
-  }
+  },
+  "owners": [
+    "xania"
+  ],
+  "cloneRoot": "C:\\dev",
+  "pollSeconds": 60,
+  "maxAgents": 5
 }

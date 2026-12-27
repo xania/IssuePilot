@@ -1,53 +1,51 @@
 # IssuePilot
 
-IssuePilot automates the lifecycle of GitHub issues. Its first worker, `implement`, implements approved issues without interactive input.
+`implement` searches GitHub for actionable issues, runs isolated Codex sessions and leaves pull requests open for people to merge. By default it scans all non-archived repositories owned by `xania`, regardless of the current directory.
 
-## Quick start
+## Setup
 
-With the launcher on your PATH, run `implement -DryRun` to preview an issue or `implement` to process it.
+Use PowerShell 7 with Git, GitHub CLI and Codex CLI on PATH. Sign in with `gh auth login` and `codex login`, configure your Git identity, and check that you can clone, push, edit issues and comment on PRs. Copy [implement.example.json](implement.example.json) to `implement.local.json` beside the script. Keep credentials out of the configuration.
 
-Requirements: PowerShell 7, Git, authenticated GitHub CLI (`gh auth login`), authenticated Codex CLI (`codex login`), and the target repository already cloned locally. Git must have an author identity and push access. Run only on repositories and issues you trust.
+Run `pwsh -File C:\dev\IssuePilot\implement.ps1 -DryRun` or use the installed `implement` launcher. Keep the helper scripts together. Check the owners and dry-run output before running unattended. Only include repositories where you trust the people who apply workflow labels.
 
-1. Copy `implement.example.json` to `implement.local.json` beside the script. Keep credentials out of this file.
-2. A normal run creates `implement` if missing. The worker creates `in-progress`, `review` and `error` only when needed. These issue labels are configurable. Other labels stay unchanged. A dry run leaves GitHub unchanged.
-3. Approve an issue's specification and apply the `implement` label. The worker does not handle conversation/refinement issues.
-4. From the target checkout or any subdirectory, run `pwsh -File C:/dev/IssuePilot/implement.ps1 -DryRun` (adjust the script path as needed). Check the printed repository. The worker uses the current Git working tree's GitHub.com `origin` over HTTPS or SSH.
-5. Remove `-DryRun` to process an issue. To select an exact issue, add `-IssueNumber 42`. Before writing, the worker checks that the single push destination matches the selected repository.
+| Command | Scope |
+| --- | --- |
+| `implement -DryRun` | Preview the ordered queue and blocked issues without cloning, starting workers or changing GitHub |
+| `implement` | Drain one scan across configured owners |
+| `implement -Watch` | Rescan every 60 seconds and fill free slots from the queue |
+| `implement -Local` | Use the current Git checkout's GitHub origin |
+| `implement -Repo xania/view` | Only this repository |
+| `implement -Repo xania/view -IssueNumber 35` | Only this issue, subject to the same labels and dependencies |
 
-The default configuration supplies shared settings such as labels and model preferences. For repository-specific settings, pass `-ConfigPath path/to/config.json`. Only an explicitly supplied configuration with both `repository` and `localRepository` overrides checkout detection. The configured repository must match that checkout's origin.
+An issue number alone implies `-Local`. The scope flags work with either watch or dry-run mode. Each invocation has its own pool of up to five slots. Reviews take priority, then implementation tasks. Within each group the oldest issue goes first. Explicit open GitHub blockers defer work until a later scan. The terminal shows each active task and elapsed time. In an interactive console, press Ctrl+C once to drain active workers or twice to request cancellation. Cancellation is cooperative during Git and GitHub operations.
 
-### Lifecycle
+## Workflow
 
-- Select oldest eligible issue (lowest number in the fetched set), or an explicit issue number.
-- Reuse an existing `readypilot/issue-N` branch and worktree. For new work, start in a detached worktree at the configured base. The worker creates a local issue branch when it has changes to save. Runs without changes leave no new branch.
-- Skip issues marked `in-progress`. Lock the issue locally, recheck eligibility, and replace `implement` with `in-progress`. Remove `in-progress` on completion or failure.
-- Run Codex non-interactively, scoped to the worktree, with configured model and reasoning effort. The existing CLI login and config can be reused. Optionally retry with a fallback model.
-- Commit pending changes and push the branch. Reuse an open PR for the same branch and base or create a draft PR when there is a diff.
-- Run an independent read-only Codex review of the branch diff and post its findings as a PR comment. Leave the issue open with `review` for human review. A failed run marks the issue `error` instead.
+Apply `implement` to a trusted, approved issue. Use `agent-review` to request an independent review of an existing PR. The worker creates destination labels on demand and replaces only workflow labels. Rename a legacy `review` label to `agent-review` in repositories that used the old workflow.
 
-### Configuration and isolation
+| Label | Meaning |
+| --- | --- |
+| `implement` | Queued for implementation or revision |
+| `in-progress` | Implementation claimed |
+| `agent-review` | Waiting for or running an independent review |
+| `agent-approved` | Automated review passed for the recorded PR head |
+| `changes-requested` | Read the PR findings and reapply `implement` to request fixes |
+| `human-review` | A decision or PR link is needed. Respond and reapply the appropriate queue label |
+| `error` | Inspect the run log. Retry explicitly by reapplying a queue label |
 
-The claimed issue defines the task. Codex inspects the checkout for applicable instructions and chooses checks that fit the requested work. The worker never selects a toolchain or runs a preset installation, build, or test sequence. Older verification settings are ignored.
+The issue and repository guidance determine what to do and how to check it. No toolchain or verification sequence is assumed. A completed task without a diff or open PR closes as completed. An implementation needing human input posts its question and keeps the issue open. Errors are isolated to their worker.
 
-Codex records its result and checks in the local implementation report. The worker replaces the previous workflow label and preserves unrelated labels.
+When changes are published, the worker creates or reuses a draft PR, applies `agent-review`, then starts a new read-only Codex session in the same slot. The reviewer examines the PR commit in a separate detached worktree, comments on the PR and sets the outcome label. A review-only job finds an open PR by the issue branch or GitHub's linked closing PRs. A missing PR goes to `human-review`. New commits invalidate approval on the next scan. Issues with PRs remain open. No automatic merges.
 
-| Outcome | Issue state | Label |
-| --- | --- | --- |
-| COMPLETE with no branch changes and no open PR for the branch and base | Closed as completed | None |
-| New or existing open PR | Open | `review` |
-| REVIEW requested before publication | Open | `review` |
-| BLOCKED, missing report or execution failure after selection | Open | `error` |
+## Configuration and recovery
 
-At the end of a run, the worker commits pending tracked and non-ignored files before removing its managed worktree. Pending changes from a REVIEW result or failed implementation stay on the local issue branch without a new push. Logs and branches remain available. A failed commit leaves the worktree intact, and the worker never removes a checkout outside its managed issue path. Read the local report for the decision needed. Reapply `implement` to resume after resolving the question or error.
+- `owners` accepts GitHub users and organizations. `maxAgents` is 1–5 and `pollSeconds` controls watch mode.
+- The launcher reuses matching origins in the current checkout, directly under `cloneRoot`, or under its owner directory. Missing repositories are cloned into `C:\dev\<owner>\<repo>` by default and kept. Leave `baseBranch` null to use each repository's default branch.
+- Each issue gets an isolated worktree under `stateDirectory`. New tasks start detached. Only committed changes need a new `readypilot/issue-N` branch. Existing branches resume with fast-forward updates only. A branch checked out outside the managed workspace must be released before use.
+- The worker saves pending changes locally before removing a managed worktree, including on failure or requests for clarification. A failed commit retains the worktree. Published local branches can be removed once the remote tip matches. Remote branches supporting PRs stay available.
+- Exclusive per-issue locks, process identities and approved commit IDs live in the current user's local application data under `IssuePilot/locks`. Invocations under the same account share these locks, not their concurrency limits. Abandoned locally recorded implementations can resume. Unknown `in-progress` issues are left alone. Avoid scheduling the same issues across machines.
+- The dispatcher prints the run directory. Each task has its own command log, agent reports and session output. Treat this directory as sensitive. A worktree does not isolate credentials or the OS. Use a restricted account and only trusted repositories.
 
-Model values may be null to inherit CLI defaults. Configure a fallback model explicitly to enable fallback attempts. The worker uses restricted workspace-write access for implementation and read-only access for review, with no interactive approval prompts. Review findings are not automatically fixed. A worktree isolates checkout changes, not the operating system; run only trusted code, use a restricted account or container if needed, and avoid privileged MCP tools or credentials accessible to builds. Ensure ignored files and secret scanning are in place before publishing.
+## Tests
 
-Logs, including Codex output, are local in the configured state directory. Treat logs and review content as sensitive; do not expose secrets in issue or PR text. The script publishes a generic failure status rather than raw output. To resume, inspect the local issue branch or retained worktree and reapply `implement` once the previous run has stopped. Resolve divergent history or conflicting edits manually. The worker only fast-forwards and never force-pushes.
-
-Each invocation handles at most one issue. A file lock in the common Git directory prevents concurrent runs for the same issue across linked worktrees. Separate clones and hosts share only the GitHub label, so avoid simultaneous runs on the same issue across clones.
-
-See [Codex non-interactive mode](https://developers.openai.com/codex/noninteractive) for CLI usage.
-
-## Status
-
-Initial implementation; end-to-end validation against a live target repository is still needed. Start with a disposable test repository.
+Run `pwsh -NoProfile -File tests/integration.ps1` in a separate process. It uses a temporary local Git remote and substitutes GitHub and Codex commands.
