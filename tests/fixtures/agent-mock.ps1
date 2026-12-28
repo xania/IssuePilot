@@ -29,7 +29,7 @@ if ($id -in '12','13','14') {
         exit 1
     }
     $marker = "$env:FIXTURE/started$id"
-    if ($phase -eq 'implementation' -and !(Test-Path $marker)) {
+    if ((($id -eq '12' -and $phase -eq 'implementation') -or ($id -eq '13' -and $phase -eq 'review')) -and !(Test-Path $marker)) {
         $now | Set-Content $marker
         if ($id -eq '12') {
             'pending parallel work' | Set-Content 'partial.txt'
@@ -52,6 +52,11 @@ if ($id -in '18','19','20') {
     $provider=if ($args -contains 'ollama' -and $args -contains '--oss'){'Ollama'}else{'Codex'}
     if ($prompt -match 'Diagnose failed approved issue') {
         if($provider -ne 'Codex' -or $args -notcontains 'read-only'){throw 'Triage must be paid and read-only'}
+        "started"|Set-Content "$env:FIXTURE/triage-start$id"
+        $other=if($id -eq '18'){19}else{18}
+        $deadline=[datetime]::UtcNow.AddSeconds(20)
+        while(!(Test-Path "$env:FIXTURE/triage-start$other")){if([datetime]::UtcNow -gt $deadline){throw 'Triage jobs did not run concurrently'};Start-Sleep -Milliseconds 100}
+        if($id -eq '19'){Start-Sleep -Milliseconds 300}
         "triage-$id"|Add-Content "$env:FIXTURE/error-order"
         if($id -eq '19'){ 'HUMAN_REVIEW','Human setup required.'|Set-Content $file }
         else{ 'REPAIR','Implement the fixture correction and verify the requested file.'|Set-Content $file }

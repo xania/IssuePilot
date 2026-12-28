@@ -1,5 +1,5 @@
 #requires -Version 7.0
-param($ConfigPath,$repo,[int]$n,$checkout,$runDir,$cancel,$Provider,[ValidateSet('Implement','Review','All','Pipeline')] [string]$Mode = 'Implement',[bool]$AllowCloudFallback = $false,[bool]$AllowHybridReview = $false,[bool]$AllowAutoMerge = $false,[bool]$AllowErrorTriage = $false)
+param($ConfigPath,$repo,[int]$n,$checkout,$runDir,$cancel,$Provider,[ValidateSet('Implement','Review','All','Pipeline')] [string]$Mode = 'Implement',[bool]$AllowCloudFallback = $false,[bool]$AllowHybridReview = $false,[bool]$AllowAutoMerge = $false,[bool]$AllowErrorTriage = $false,[int]$MaxTriageAgents = 3)
 . "$PSScriptRoot/common.ps1"
 . "$PSScriptRoot/workspace.ps1"
 . "$PSScriptRoot/review-policy.ps1"
@@ -19,6 +19,7 @@ $local = $worktree = $pr = $published = $null
 $stage = 'claim'
 $claimed = $false
 $script:claimedHandoffs=@()
+$workflowSlot=$null
 
 function Test-Cancellation {
     if (Test-Path -LiteralPath $cancel) { throw 'Cancellation requested.' }
@@ -235,12 +236,26 @@ try {
         return
     }
     if (Test-Blocked $issue $repo) { return }
+    if ((Test-ImplementationKind $kind) -or (Test-CloudTriageKind $kind)) {
+        if ((Test-CloudTriageKind $kind) -and ($MaxTriageAgents -notin 1..5)) { throw 'Invalid triage capacity.' }
+        while (!$workflowSlot) {
+            Test-Cancellation
+            if(Test-CloudTriageKind $kind) {
+                foreach($slot in 1..$MaxTriageAgents) { $workflowSlot=Enter-Lock "triage-agent-$slot"; if($workflowSlot){break} }
+            } else { $workflowSlot=Enter-Lock 'implementation-agent' }
+            if(!$workflowSlot){ Set-RunStage "waiting for $kind capacity"; Start-Sleep -Milliseconds 250 }
+        }
+        # Other actors can change the issue while this worker waits. Recheck before claiming.
+        $issue=Invoke-Checked gh @('api',"repos/$repo/issues/$n") | ConvertFrom-Json
+        $freshKind=Get-JobKind $issue $repo
+        if ($freshKind -ne $kind -or (Test-Blocked $issue $repo)) { return }
+    }
     $reason = Join-Path $locks "$key.closed-pr"
     $claimed = $true
     if ($kind -eq 'triage') { Invoke-ErrorTriage; return }
     if ($kind -in 'implement','repair') { Remove-Item -LiteralPath $cloudFallbackMarker -ErrorAction SilentlyContinue }
     if ($kind -eq 'implement') { Remove-Item -LiteralPath (Get-HybridRecordPath 'error-repair') -ErrorAction SilentlyContinue }
-    if ($kind -ne 'review') {
+    if ($kind -notin 'review','cloud-review') {
         @{pid=$PID;started=(Get-Process -Id $PID).StartTime.ToUniversalTime().Ticks} | ConvertTo-Json | Set-Content $marker
         Set-IssueStatus $labels.inProgress '1D76DB'
     } else {
@@ -264,7 +279,7 @@ try {
     $null = Invoke-Checked git @('check-ref-format','--branch',$base)
     $local = Sync-Repository
     $baseSha = Invoke-Checked git @('-C',$local,'rev-parse',"refs/remotes/origin/$base")
-    if ($kind -ne 'review') {
+    if ($kind -notin 'review','cloud-review') {
         $commonDir = Invoke-Checked git @('-C',$local,'rev-parse','--path-format=absolute','--git-common-dir')
         $worktree = Open-IssueWorktree $branch $managedPath
         $errorRepairPrompt = ''
@@ -319,7 +334,7 @@ try {
         return
     }
     if (!$linked) { return }
-    if ($Mode -eq 'Implement' -or ($Mode -eq 'Pipeline' -and $kind -ne 'review')) {
+    if ($Mode -eq 'Implement' -or ($Mode -eq 'Pipeline' -and $kind -notin 'review','cloud-review')) {
         $stage = 'review deferred'
         Set-RunStage $stage
         Write-Host "Implementation completed; review deferred for $($pr.url)."
@@ -360,5 +375,5 @@ try {
             $current = Get-Issue $n
             if ($labels.inProgress -notin @($current.labels | ForEach-Object { $_.name })) { Remove-Item -LiteralPath $marker }
         }
-    } finally { $issueLock.Dispose() }
+    } finally { if($workflowSlot){$workflowSlot.Dispose()}; $issueLock.Dispose() }
 }

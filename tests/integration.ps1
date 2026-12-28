@@ -163,6 +163,9 @@ try {
     # agents. A known quota pause interrupts the other agent and preserves edits.
     'implement' | Set-Content "$dir/12"
     'implement' | Set-Content "$dir/13"
+    # Prepare issue 13's PR first. A cloud review and one implementation can now overlap; two implementations cannot.
+    & "$PSScriptRoot/../implement.ps1" -Mode Implement -ConfigPath "$dir/config.json" -Repo fixture/project -IssueNumber 13
+    if ((Get-Content "$dir/13") -ne 'agent-review') { throw 'Parallel review fixture was not prepared' }
     $scriptPath = (Resolve-Path "$PSScriptRoot/../implement.ps1").Path
     $jobs = @(foreach ($number in 12,13) {
         Start-Job -ScriptBlock { param($path,$config,$number,$directory) Set-Location $directory; & $path -Mode All -ConfigPath $config -Repo fixture/project -IssueNumber $number } -ArgumentList $scriptPath,"$dir/config.json",$number,$dir
@@ -178,7 +181,8 @@ try {
     if (Test-Path "$dir/uninterrupted12") { throw 'Active agent continued through another worker quota pause' }
     foreach ($number in 12,13) {
         $calls = @(Get-Content "$dir/codex$number")
-        if ($calls.Count -ne 3 -or [long]($calls[1] -split ' ')[1] -lt [long](Get-Content "$dir/parallel-reset") -or (Get-Content "$dir/$number") -ne 'agent-approved') { throw "Parallel resume failed: $number $calls" }
+        $retryIndex=if($number -eq 13){2}else{1}
+        if ($calls.Count -ne 3 -or [long]($calls[$retryIndex] -split ' ')[1] -lt [long](Get-Content "$dir/parallel-reset") -or (Get-Content "$dir/$number") -ne 'agent-approved') { throw "Parallel resume failed: $number $calls" }
     }
     if ((& $env:REAL_GIT -C "$dir/remote" show readypilot/issue-12:partial.txt) -ne 'pending parallel work') { throw 'Lost active worker edits' }
     'implement' | Set-Content "$dir/14"
@@ -224,7 +228,7 @@ try {
         $cfg|ConvertTo-Json -Depth 8|Set-Content "$dir/config.json"
         & "$PSScriptRoot/../implement.ps1" -Mode Implement -ConfigPath "$dir/config.json" -Repo fixture/project
         $order=@(Get-Content "$dir/error-order")
-        if(($order -join ',') -ne 'triage-18,triage-19,implement-18,implement-20'){throw "Incorrect priority order: $order"}
+        if($order.Count -ne 4 -or 'triage-18' -notin $order -or 'triage-19' -notin $order -or $order[-1] -ne 'implement-20' -or [array]::IndexOf($order,'implement-18') -gt [array]::IndexOf($order,'implement-20')){throw "Incorrect priority order: $order"}
         if((Get-Content "$dir/18") -ne 'agent-review' -or (Get-Content "$dir/19") -ne 'human-review' -or (Get-Content "$dir/20") -ne 'agent-review'){throw 'Wrong recovery/human status'}
         $handoff=@(Get-ChildItem -LiteralPath $dir -File -Filter 'handoff-*.json'|ForEach-Object {Get-Content $_.FullName -Raw|ConvertFrom-Json}|Where-Object issue -eq 18)
         if($handoff.Count -ne 1 -or $handoff[0].body -notmatch 'state=done'){throw 'Repair did not produce exactly one completed comment'}

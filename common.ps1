@@ -123,6 +123,18 @@ function Assert-Repository([string] $Name) {
 function Get-Key($Name,$Number) {
     return ($Name.ToLowerInvariant().Replace('/','!') + "!$Number")
 }
+function Test-ImplementationKind([string]$Kind) {
+    return $Kind -in 'implement','recover','repair','repair-recover'
+}
+function Test-CloudTriageKind([string]$Kind) { return $Kind -in 'triage','cloud-review' }
+function Test-JobCapacity([string]$Kind,[string[]]$ActiveKinds,[string]$Provider,[int]$MaxAgents,[int]$MaxTriageAgents) {
+    if (Test-CloudTriageKind $Kind) { return @($ActiveKinds|Where-Object {Test-CloudTriageKind $_}).Count -lt $MaxTriageAgents }
+    # Any implementation, local or paid fallback, is exclusive; triage has a separate pool.
+    if ((Test-ImplementationKind $Kind) -and @($ActiveKinds|Where-Object {Test-ImplementationKind $_}).Count) { return $false }
+    $nonTriage=@($ActiveKinds|Where-Object {!(Test-CloudTriageKind $_)}).Count
+    if ($Provider -eq 'Ollama') { return $nonTriage -lt 1 }
+    return $nonTriage -lt $MaxAgents
+}
 function Enter-Lock($Key) {
     try { return [IO.File]::Open((Join-Path $locks "$Key.lock"),'OpenOrCreate','ReadWrite','None') }
     catch [IO.IOException] {
@@ -306,10 +318,11 @@ function Test-PendingErrorRepair([string]$Key) {
     return $false
 }
 function Get-JobPriority([string]$Kind) {
-    switch ($Kind) { 'triage' { return -3 }; 'repair' { return -2 }; 'repair-recover' { return -2 }; 'review' {return 0}; default { return 1 } }
+    switch ($Kind) { 'triage' { return -3 }; 'repair' { return -2 }; 'repair-recover' { return -2 }; 'cloud-review' {return -1}; 'review' {return 0}; default { return 1 } }
 }
 function Test-JobMode([string] $Kind,[string] $Mode) {
     if ($Kind -in 'triage','repair','repair-recover') { return $selectedProvider -eq 'Ollama' -and $Mode -in 'Pipeline','Implement','All' }
+    if ($Kind -eq 'cloud-review') { return $selectedProvider -eq 'Ollama' -and $Mode -in 'Pipeline','Review','All' }
     if ($Kind -eq 'closed') { return $true } # PR lifecycle housekeeping never uses a model.
     switch ($Mode) {
         'Implement' { return $Kind -in 'implement','recover' }
@@ -350,7 +363,18 @@ function Get-JobKind($Item,$Name) {
         if ($pr -and $pr.state -eq 'CLOSED') { return 'closed' }
         $record = Join-Path $locks "$key.pr"
         if ($pr -and (Test-Path $record) -and $pr.number -ne [int](Get-Content $record -Raw)) { return 'review' }
-        if ($names -contains $labels.review) { return 'review' }
+        if ($names -contains $labels.review) {
+            if ($pr -and (Get-Variable -Name AllowHybridReview -ValueOnly -ErrorAction SilentlyContinue)) {
+                $cache=Join-Path $locks "$key.local-review.json"
+                if (Test-Path -LiteralPath $cache) {
+                    try {
+                        $preliminary=Get-Content -LiteralPath $cache -Raw|ConvertFrom-Json
+                        if ($preliminary.pr -eq $pr.number -and $preliminary.sha -eq $pr.headRefOid) { return 'cloud-review' }
+                    } catch {}
+                }
+            }
+            return 'review'
+        }
         if ($pr -and $names -contains $labels.approved) {
             $record = Join-Path $locks "$key.approved"
             if (!(Test-Path $record) -or (Get-Content $record -Raw).Trim() -ne "$($pr.number):$($pr.headRefOid)") { return 'review' }

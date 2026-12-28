@@ -25,6 +25,11 @@ $allowHybridReview = $selectedProvider -eq 'Ollama' -and !$NoCloudFallback -and 
 $allowAutoMerge = $allowHybridReview -and $cfg.PSObject.Properties['autoMerge'] -and $cfg.autoMerge
 $allowErrorTriage = $selectedProvider -eq 'Ollama' -and !$NoCloudFallback -and $cfg.PSObject.Properties['errorTriage'] -and $cfg.errorTriage
 $allowCloudFallback = $selectedProvider -eq 'Ollama' -and !$NoCloudFallback -and $cfg.PSObject.Properties['cloudFallback'] -and $cfg.cloudFallback
+$maxTriageAgents=if($cfg.PSObject.Properties['maxTriageAgents']){[int]$cfg.maxTriageAgents}else{3}
+if($maxTriageAgents -notin 1..5){throw 'maxTriageAgents must be 1 through 5.'}
+if((!$allowErrorTriage -or $Mode -eq 'Review') -and (!$allowHybridReview -or $Mode -eq 'Implement')){$maxTriageAgents=0}
+$maxSlots=[int]$cfg.maxAgents+$maxTriageAgents
+if($maxTriageAgents){Write-Host "Concurrency: one implementation agent, up to $maxTriageAgents independent cloud triage agents."}
 if (!$DryRun) { Assert-LocalModelReady; Assert-LocalSandboxReady }
 if ($allowCloudFallback -and $Mode -ne 'Review') { Write-Host 'Cloud fallback: enabled (one Codex implementation attempt if local work fails).' }
 Write-Host "Workflow mode: $Mode"
@@ -136,7 +141,7 @@ try {
                     $completed++
                     if (Test-Path -LiteralPath (Join-Path $entry.Dir 'pipeline-next')) {
                         $next = Get-Content -LiteralPath (Join-Path $entry.Dir 'pipeline-next') -TotalCount 1
-                        if ($Mode -eq 'Pipeline' -or ($Mode -in 'Implement','All' -and $next -eq 'error-repair')) { $deferred = $true }
+                        if ($Mode -eq 'Pipeline' -or ($Mode -in 'Implement','All' -and $next -eq 'error-repair') -or ($Mode -in 'Review','All' -and $next -in 'cloud-review','review')) { $deferred = $true }
                     }
                 }
             } catch {
@@ -170,11 +175,18 @@ try {
             $nextScan = if ($Watch) { [datetime]::UtcNow.AddSeconds($cfg.pollSeconds) } else { [datetime]::MaxValue }
             if ($DryRun) { break }
         }
-        while (!$signals -and !$pause -and $queue.Count -and $active.Count -lt $cfg.maxAgents) {
+        $remaining=$queue.Count
+        while (!$signals -and !$pause -and $queue.Count -and $remaining -gt 0) {
+            $remaining--
             if ($selectedProvider -eq 'Codex' -and (Get-BlockingUsagePause)) { $deferred = $true; break }
             $item = $queue.Dequeue()
+            $activeKinds=@($active.Values|ForEach-Object {$_.Item.Kind})
+            if (!(Test-JobCapacity $item.Kind $activeKinds $selectedProvider $cfg.maxAgents $maxTriageAgents)) { $queue.Enqueue($item); continue }
+            # Ready repair work outranks ordinary implementation. Let short-lived triage
+            # finish first, but do not starve local work during a hosted quota pause.
+            if ($item.Kind -in 'implement','recover' -and $allowErrorTriage -and ($activeKinds -contains 'triage' -or @($queue|Where-Object Kind -eq 'triage').Count) -and !(Get-BlockingUsagePause)) { $queue.Enqueue($item); continue }
             $dir = Join-Path $run "$($item.Key)-$([guid]::NewGuid().ToString('N'))"
-            $job = Start-Job -ScriptBlock { param($scriptFile) & $scriptFile @args } -ArgumentList "$PSScriptRoot/worker.ps1",$ConfigPath,$item.Repo,$item.Number,$checkout,$dir,$cancel,$selectedProvider,$Mode,$allowCloudFallback,$allowHybridReview,$allowAutoMerge,$allowErrorTriage
+            $job = Start-Job -ScriptBlock { param($scriptFile) & $scriptFile @args } -ArgumentList "$PSScriptRoot/worker.ps1",$ConfigPath,$item.Repo,$item.Number,$checkout,$dir,$cancel,$selectedProvider,$Mode,$allowCloudFallback,$allowHybridReview,$allowAutoMerge,$allowErrorTriage,$maxTriageAgents
             $active[$item.Key] = @{Job=$job; Item=$item; Dir=$dir; Start=[datetime]::UtcNow}
             Write-Host "Started $($item.Repo)#$($item.Number) | $dir"
         }
@@ -184,8 +196,8 @@ try {
                 $phase = if (Test-Path $stageFile) { Get-Content $stageFile -ErrorAction SilentlyContinue } else { 'Starting' }
                 "$($entry.Item.Repo)#$($entry.Item.Number) $phase $(([datetime]::UtcNow-$entry.Start).ToString('hh\:mm\:ss'))"
             })
-            Write-Progress -Id 0 -Activity "IssuePilot | $($active.Count)/$($cfg.maxAgents) active" -Status "$($queue.Count) queued | $completed completed | $failed errors"
-            for ($i=1; $i -le $cfg.maxAgents; $i++) {
+            Write-Progress -Id 0 -Activity "IssuePilot | $($active.Count)/$maxSlots active" -Status "$($queue.Count) queued | $completed completed | $failed errors"
+            for ($i=1; $i -le $maxSlots; $i++) {
                 if ($i -le $rows.Count) {
                     Write-Progress -Id $i -ParentId 0 -Activity "Agent $i" -Status $rows[$i-1]
                 } else { Write-Progress -Id $i -Activity "Agent $i" -Completed }

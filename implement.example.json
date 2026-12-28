@@ -3,6 +3,7 @@
   "provider": "Ollama",
   "cloudFallback": false,
   "errorTriage": false,
+  "maxTriageAgents": 3,
   "workflowMode": "Implement",
   "hybridReview": false,
   "autoMerge": false,
