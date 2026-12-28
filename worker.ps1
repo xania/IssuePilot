@@ -9,6 +9,7 @@ $codingStandards = Get-CodingStandards
 . "$PSScriptRoot/hybrid-review.ps1"
 . "$PSScriptRoot/handoff.ps1"
 . "$PSScriptRoot/error-triage.ps1"
+. "$PSScriptRoot/merge-conflict.ps1"
 Assert-Repository $repo
 $null = New-Item -Type Directory -Path $runDir -Force
 $script:LogFile = Join-Path $runDir 'run.log'
@@ -64,12 +65,14 @@ function Invoke-Codex($Settings,$PromptText,$Sandbox,$OutputFile) {
                 $proc = [Diagnostics.Process]::Start($info)
             } finally { $gate.Dispose() }
         }
+        $conflictClock = if ($selectedProvider -eq 'Ollama' -and $stage -eq 'merge conflict repair') { [Diagnostics.Stopwatch]::StartNew() }
         $reviewClock = if ($selectedProvider -eq 'Ollama' -and $stage -eq 'review') { [Diagnostics.Stopwatch]::StartNew() }
         @{pid=$proc.Id;started=$proc.StartTime.ToUniversalTime().Ticks} | ConvertTo-Json | Set-Content $agentMarker
         $outCopy = $proc.StandardOutput.BaseStream.CopyToAsync($stdout)
         $errCopy = $proc.StandardError.BaseStream.CopyToAsync($stderr)
         while (!$proc.WaitForExit(250)) {
             Test-Cancellation
+            if ($conflictClock -and $conflictClock.Elapsed.TotalMinutes -ge 20) { throw [TimeoutException]::new('Local conflict repair exceeded twenty minutes.') }
             if ($reviewClock -and $reviewClock.Elapsed.TotalMinutes -ge 8) { throw [TimeoutException]::new('Local review exceeded the eight-minute limit.') }
             $pause = if ($selectedProvider -eq 'Codex') { Get-BlockingUsagePause }
             if ($pause -and (!$probe -or $pause.probe -ne $probe)) {
@@ -258,6 +261,7 @@ try {
     $reason = Join-Path $locks "$key.closed-pr"
     $claimed = $true
     if ($kind -eq 'triage') { Invoke-ErrorTriage; return }
+    if ($kind -eq 'merge-conflict') { Invoke-MergeConflictRepair; return }
     if ($kind -in 'implement','repair') { Remove-Item -LiteralPath $cloudFallbackMarker -ErrorAction SilentlyContinue }
     if ($kind -eq 'implement') { Remove-Item -LiteralPath (Get-HybridRecordPath 'error-repair') -ErrorAction SilentlyContinue }
     if ($kind -notin 'review','cloud-review') {

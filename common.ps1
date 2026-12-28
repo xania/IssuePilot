@@ -215,7 +215,7 @@ function Get-Key($Name,$Number) {
     return ($Name.ToLowerInvariant().Replace('/','!') + "!$Number")
 }
 function Test-ImplementationKind([string]$Kind) {
-    return $Kind -in 'implement','recover','repair','repair-recover'
+    return $Kind -in 'implement','recover','repair','repair-recover','merge-conflict'
 }
 function Test-CloudTriageKind([string]$Kind) { return $Kind -in 'triage','cloud-review' }
 function Test-JobCapacity([string]$Kind,[string[]]$ActiveKinds,[string]$Provider,[int]$MaxAgents,[int]$MaxTriageAgents) {
@@ -361,7 +361,7 @@ function Get-UsageLimit($Jsonl,$Stderr) {
 }
 
 function Get-OpenPR($Name,$Number) {
-    $fields = 'number,url,headRefOid,headRefName,baseRefName,isCrossRepository,state'
+    $fields = 'number,url,headRefOid,headRefName,baseRefName,baseRefOid,isCrossRepository,state,mergeable'
     $prs = @( (Invoke-Checked gh @('pr','list','-R',$Name,'--state','open','--head',"readypilot/issue-$Number",'--json',$fields) | ConvertFrom-Json) | Where-Object { -not $_.isCrossRepository })
     if (!$prs.Count) {
         $links = (Invoke-Checked gh @('issue','view',"$Number",'-R',$Name,'--json','closedByPullRequestsReferences') | ConvertFrom-Json).closedByPullRequestsReferences
@@ -409,9 +409,10 @@ function Test-PendingErrorRepair([string]$Key) {
     return $false
 }
 function Get-JobPriority([string]$Kind) {
-    switch ($Kind) { 'triage' { return -3 }; 'repair' { return -2 }; 'repair-recover' { return -2 }; 'cloud-review' {return -1}; 'review' {return 0}; default { return 1 } }
+    switch ($Kind) { 'triage' { return -3 }; 'repair' { return -2 }; 'repair-recover' { return -2 }; 'merge-conflict' { return -1.5 }; 'cloud-review' {return -1}; 'review' {return 0}; default { return 1 } }
 }
 function Test-JobMode([string] $Kind,[string] $Mode) {
+    if ($Kind -eq 'merge-conflict') { return $Mode -in 'Pipeline','Implement','All' }
     if ($Kind -in 'triage','repair','repair-recover') { return $selectedProvider -eq 'Ollama' -and $Mode -in 'Pipeline','Implement','All' }
     if ($Kind -eq 'cloud-review') { return $selectedProvider -eq 'Ollama' -and $Mode -in 'Pipeline','Review','All' }
     if ($Kind -eq 'closed') { return $true } # PR lifecycle housekeeping never uses a model.
@@ -422,6 +423,12 @@ function Test-JobMode([string] $Kind,[string] $Mode) {
         'Pipeline' { return $Kind -in 'implement','recover','review' }
         default { throw "Invalid workflow mode: $Mode" }
     }
+}
+function Test-ManagedMergeConflict($Pull,[int]$Number) {
+    return ($null -ne $Pull -and $Pull.PSObject.Properties['mergeable'] -and
+        $Pull.mergeable -eq 'CONFLICTING' -and $Pull.state -eq 'OPEN' -and
+        $Pull.PSObject.Properties['isCrossRepository'] -and !$Pull.isCrossRepository -and
+        $Pull.PSObject.Properties['headRefName'] -and $Pull.headRefName -ceq "readypilot/issue-$Number")
 }
 function Get-JobKind($Item,$Name) {
     $names = @($Item.labels | ForEach-Object { $_.name })
@@ -436,8 +443,9 @@ function Get-JobKind($Item,$Name) {
         if (Test-PendingErrorRepair $key) { return 'repair-recover' }
         return 'recover'
     }
-    if ($names -contains $labels.implement -and $names -notcontains $labels.review) {
+    if ($names -contains $labels.implement -and $names -notcontains $labels.review -and $names -notcontains $labels.human) {
         if (Test-PendingErrorRepair $key) { return 'repair' }
+        if (Test-ManagedMergeConflict (Get-OpenPR $Name $Item.number) $Item.number) { return 'merge-conflict' }
         return 'implement'
     }
     if ($names -contains $labels.human) {
@@ -452,6 +460,7 @@ function Get-JobKind($Item,$Name) {
         $pr = Get-TrackedPR $Name $Item.number
         if ($pr -and $pr.state -eq 'MERGED') { return }
         if ($pr -and $pr.state -eq 'CLOSED') { return 'closed' }
+        if (Test-ManagedMergeConflict (Get-OpenPR $Name $Item.number) $Item.number) { return 'merge-conflict' }
         $record = Join-Path $locks "$key.pr"
         if ($pr -and (Test-Path $record) -and $pr.number -ne [int](Get-Content $record -Raw)) { return 'review' }
         if ($names -contains $labels.review) {
