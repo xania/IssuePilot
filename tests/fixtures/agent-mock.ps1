@@ -48,6 +48,10 @@ if ($id -in '12','13','14') {
         }
     }
 }
+if ($id -in '15','16') {
+    $phase = if ($args -contains 'read-only') { 'review' } else { 'implementation' }
+    "$phase $([DateTimeOffset]::UtcNow.ToUnixTimeSeconds())" | Add-Content "$env:FIXTURE/codex$id"
+}
 if ($id -eq '8') {
     'pending work' | Set-Content 'unpublished.txt'
     'BLOCKED' | Set-Content $file

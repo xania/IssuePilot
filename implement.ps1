@@ -6,11 +6,16 @@ param(
     [string] $Repo,
     [ValidateRange(0,2147483647)] [int] $IssueNumber,
     [switch] $Watch,
-    [switch] $DryRun
+    [switch] $DryRun,
+    [ValidateSet('Codex','Ollama')] [string] $Provider,
+    [ValidateSet('Implement','Review','All')] [string] $Mode = 'Implement'
 )
 
 $ConfigPath = (Resolve-Path -LiteralPath $ConfigPath -ErrorAction Stop).Path
 . "$PSScriptRoot/common.ps1"
+if (!$DryRun) { Assert-LocalModelReady; Assert-LocalSandboxReady }
+Write-Host "Workflow mode: $Mode"
+Write-Host "Agent provider: $selectedProvider$(if ($selectedProvider -eq 'Ollama') { " ($localModel; one concurrent agent)" })"
 if ($Watch -and $DryRun) { throw 'Choose either -DryRun or -Watch.' }
 if ($Local -and $Repo) { throw 'Choose either -Local or -Repo.' }
 $checkout = ''
@@ -71,7 +76,7 @@ function Get-Queue {
         $seen[$key] = $true
         try {
             $kind = Get-JobKind $item $name
-            if (!$kind) { continue }
+            if (!$kind -or !(Test-JobMode $kind $Mode)) { continue }
             if ($kind -ne 'closed' -and (Test-Blocked $item $name)) { Write-Host "Blocked: $name#$($item.number)"; continue }
             [pscustomobject]@{Key=$key; Repo=$name; Number=$item.number; Title=$item.title; Kind=$kind
                 Priority=[int]($kind -ne 'review'); Created=[datetime]$item.created_at}
@@ -117,7 +122,7 @@ try {
             Remove-Job $entry.Job
             $active.Remove($id)
         }
-        $pause = if (!$DryRun -and !$signals) { Get-BlockingUsagePause }
+        $pause = if ($selectedProvider -eq 'Codex' -and !$DryRun -and !$signals) { Get-BlockingUsagePause }
         if ($pause) {
             $deferred = $true
             $notice = if (Test-UsageProbe $pause) { 'Waiting for the single quota recovery probe.' }
@@ -142,10 +147,10 @@ try {
             if ($DryRun) { break }
         }
         while (!$signals -and !$pause -and $queue.Count -and $active.Count -lt $cfg.maxAgents) {
-            if (Get-BlockingUsagePause) { $deferred = $true; break }
+            if ($selectedProvider -eq 'Codex' -and (Get-BlockingUsagePause)) { $deferred = $true; break }
             $item = $queue.Dequeue()
             $dir = Join-Path $run "$($item.Key)-$([guid]::NewGuid().ToString('N'))"
-            $job = Start-Job -ScriptBlock { param($scriptFile) & $scriptFile @args } -ArgumentList "$PSScriptRoot/worker.ps1",$ConfigPath,$item.Repo,$item.Number,$checkout,$dir,$cancel
+            $job = Start-Job -ScriptBlock { param($scriptFile) & $scriptFile @args } -ArgumentList "$PSScriptRoot/worker.ps1",$ConfigPath,$item.Repo,$item.Number,$checkout,$dir,$cancel,$selectedProvider,$Mode
             $active[$item.Key] = @{Job=$job; Item=$item; Dir=$dir; Start=[datetime]::UtcNow}
             Write-Host "Started $($item.Repo)#$($item.Number) | $dir"
         }

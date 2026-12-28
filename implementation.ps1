@@ -27,7 +27,7 @@ Start your final response with one status on its own line. Use REVIEW if a human
             break
         } catch {
             if (Test-UsagePauseError $_) { throw }
-            if (-not $cfg.codex.fallback.model -or $attempt -ge [int]$cfg.codex.maxFallbackAttempts) { throw }
+            if ($selectedProvider -eq 'Ollama' -or -not $cfg.codex.fallback.model -or $attempt -ge [int]$cfg.codex.maxFallbackAttempts) { throw }
             $attempt++
             Write-Host 'Task incomplete. Trying configured fallback.'
             Add-Content -LiteralPath $script:LogFile -Value "Retry after $stage failure."

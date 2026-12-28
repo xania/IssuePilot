@@ -8,6 +8,7 @@ $env:GIT_AUTHOR_NAME=$env:GIT_COMMITTER_NAME='Test'
 $env:GIT_AUTHOR_EMAIL=$env:GIT_COMMITTER_EMAIL='test@example.invalid'
 if ((Get-Command gh).Source -notlike "*fixtures*") {throw 'Missing mock'}
 $cfg = Get-Content "$PSScriptRoot/../implement.example.json" -Raw | ConvertFrom-Json
+$cfg.provider = 'Codex' # Existing regression suite must exercise the original cloud quota logic, with mocks.
 $cfg.cloneRoot = "$dir/clones"
 $cfg.owners = @('fixture')
 $cfg.codex.executable = "$PSScriptRoot/fixtures/agent-mock.ps1"
@@ -21,13 +22,13 @@ $cfg | ConvertTo-Json -Depth 8 | Set-Content "$dir/config.json"
 Write-Host $dir
 Push-Location $dir
 try {
-    & "$PSScriptRoot/../implement.ps1" -ConfigPath "$dir/config.json"
+    & "$PSScriptRoot/../implement.ps1" -Mode All -ConfigPath "$dir/config.json"
     $actual = (1..7 | ForEach-Object {Get-Content "$dir/$_"}) -join ','
     if ($actual -ne 'closed,human-review,agent-approved,changes-requested,agent-approved,human-review,implement') {throw $actual}
     if (@(& $env:REAL_GIT -C "$dir/clones/fixture/project" worktree list).Count -ne 1) {throw 'Leaked worktree'}
     if (& $env:REAL_GIT -C "$dir/clones/fixture/project" branch --list 'readypilot/*') {throw 'Unexpected branch'}
     function Invoke-Scan([int]$Number, [switch]$Preview) {
-        & "$PSScriptRoot/../implement.ps1" -ConfigPath "$dir/config.json" -Repo fixture/project -IssueNumber $Number -DryRun:$Preview
+        & "$PSScriptRoot/../implement.ps1" -Mode All -ConfigPath "$dir/config.json" -Repo fixture/project -IssueNumber $Number -DryRun:$Preview
         if (!$?) { throw "Scan failed for #$Number" }
     }
     $pull = Get-Content "$dir/pr4" -Raw | ConvertFrom-Json
@@ -58,7 +59,7 @@ try {
     if ((Get-Content "$dir/5") -ne 'human-review' -or @(Get-Content "$dir/comments5").Count -ne 1) { throw 'Unverified link was not escalated once' }
     if ((Get-Content "$dir/pr5" -Raw | ConvertFrom-Json).body -cne $pull.body) { throw 'Duplicated closing reference' }
     'implement' | Set-Content "$dir/8"
-    & "$PSScriptRoot/../implement.ps1" -ConfigPath "$dir/config.json" -Repo fixture/project -IssueNumber 8
+    & "$PSScriptRoot/../implement.ps1" -Mode All -ConfigPath "$dir/config.json" -Repo fixture/project -IssueNumber 8
     if ($LASTEXITCODE -ne 1 -or (Get-Content "$dir/8") -ne 'error') {throw 'Missing failed status'}
     if ((& $env:REAL_GIT -C "$dir/clones/fixture/project" show readypilot/issue-8:unpublished.txt) -ne 'pending work') {throw 'Lost pending work'}
     if (& $env:REAL_GIT -C "$dir/remote" branch --list 'readypilot/issue-8') {throw 'Published a failed implementation'}
@@ -164,7 +165,7 @@ try {
     'implement' | Set-Content "$dir/13"
     $scriptPath = (Resolve-Path "$PSScriptRoot/../implement.ps1").Path
     $jobs = @(foreach ($number in 12,13) {
-        Start-Job -ScriptBlock { param($path,$config,$number,$directory) Set-Location $directory; & $path -ConfigPath $config -Repo fixture/project -IssueNumber $number } -ArgumentList $scriptPath,"$dir/config.json",$number,$dir
+        Start-Job -ScriptBlock { param($path,$config,$number,$directory) Set-Location $directory; & $path -Mode All -ConfigPath $config -Repo fixture/project -IssueNumber $number } -ArgumentList $scriptPath,"$dir/config.json",$number,$dir
     })
     try {
         $finished = @($jobs | Wait-Job -Timeout 90)
@@ -181,8 +182,23 @@ try {
     }
     if ((& $env:REAL_GIT -C "$dir/remote" show readypilot/issue-12:partial.txt) -ne 'pending parallel work') { throw 'Lost active worker edits' }
     'implement' | Set-Content "$dir/14"
-    & "$PSScriptRoot/../implement.ps1" -ConfigPath "$dir/config.json" -Repo fixture/project -IssueNumber 14
+    & "$PSScriptRoot/../implement.ps1" -Mode All -ConfigPath "$dir/config.json" -Repo fixture/project -IssueNumber 14
     if ($LASTEXITCODE -ne 1 -or (Get-Content "$dir/14") -ne 'error' -or (Test-Path $usagePauseFile)) { throw 'Ordinary nonzero exit was incorrectly paused' }
+    # Default mode publishes a draft without scheduling a review; the independent
+    # reviewer picks up that exact draft and never implements unrelated queued work.
+    'implement' | Set-Content "$dir/15"
+    & "$PSScriptRoot/../implement.ps1" -ConfigPath "$dir/config.json" -Repo fixture/project -IssueNumber 15
+    if ((Get-Content "$dir/15") -ne 'agent-review' -or !(Test-Path "$dir/pr15")) { throw 'Default implementation did not defer review' }
+    if (@(Get-Content "$dir/codex15").Count -ne 1 -or (Get-Content "$dir/codex15") -notlike 'implementation *') { throw 'Default implementation called a review agent' }
+    & "$PSScriptRoot/../implement.ps1" -ConfigPath "$dir/config.json" -Repo fixture/project -IssueNumber 15
+    if (@(Get-Content "$dir/codex15").Count -ne 1) { throw 'Default implementation picked up deferred review' }
+    'implement' | Set-Content "$dir/16"
+    & "$PSScriptRoot/../implement.ps1" -Mode Review -Provider Codex -ConfigPath "$dir/config.json" -Repo fixture/project -IssueNumber 16
+    if ((Get-Content "$dir/16") -ne 'implement' -or (Test-Path "$dir/codex16")) { throw 'Review-only mode implemented an issue' }
+    & "$PSScriptRoot/../implement.ps1" -Mode Review -Provider Codex -ConfigPath "$dir/config.json" -Repo fixture/project -IssueNumber 15
+    $calls = @(Get-Content "$dir/codex15")
+    if ($calls.Count -ne 2 -or $calls[1] -notlike 'review *' -or (Get-Content "$dir/15") -ne 'agent-approved') { throw 'Independent review was not completed exactly once' }
+    'PASS: default defer, review-only, and mode isolation'
     'PASS'
 } finally { Pop-Location }
 if ($dir.StartsWith((Join-Path ([IO.Path]::GetTempPath()) 'issuepilot-')) -and (Resolve-Path -LiteralPath $dir).Path -eq $dir) {

@@ -20,9 +20,89 @@ $statusLabels = @($labels.implement,$labels.inProgress,$labels.review,$labels.ap
 if (@($statusLabels | Sort-Object -Unique).Count -ne 7 -or
     @($statusLabels | Where-Object { $_ -notmatch '^[\w-]+$' }).Count) { throw 'Configure seven distinct workflow label names (letters, digits, underscores or hyphens).' }
 if ([int]$cfg.maxAgents -notin 1..5 -or [int]$cfg.pollSeconds -lt 1 -or [int]$cfg.codex.maxFallbackAttempts -notin 0..5) { throw 'Invalid concurrency, polling interval or fallback count.' }
+# Legacy configurations remain compatible; new/local configs choose the default.
+$requestedProvider = Get-Variable -Name Provider -ValueOnly -ErrorAction SilentlyContinue
+$selectedProvider = if ($requestedProvider) { [string]$requestedProvider } elseif ($cfg.PSObject.Properties['provider']) { [string]$cfg.provider } else { 'Codex' }
+if ($selectedProvider -notin 'Codex','Ollama') { throw 'Provider must be Codex or Ollama.' }
+$localModel = if ($cfg.PSObject.Properties['ollamaModel']) { [string]$cfg.ollamaModel } else { 'issuepilot-qwen3:4b' }
+if ($selectedProvider -eq 'Ollama') {
+    if ($localModel -notmatch '^[A-Za-z0-9][A-Za-z0-9_.:/-]*$' -or $localModel -match '(?i)(:cloud$|-cloud$)') { throw 'Configure an installed local Ollama model, not a cloud model.' }
+    # The laptop has one small GPU; do not compete for VRAM.
+    $cfg.maxAgents = 1
+}
 $locks = Join-Path ([Environment]::GetFolderPath('LocalApplicationData')) 'IssuePilot/locks'
 $null = New-Item -ItemType Directory -Path $locks -Force
 
+function Assert-LocalModelReady {
+    if ($selectedProvider -ne 'Ollama') { return }
+    try { $tags = Invoke-RestMethod -Uri 'http://127.0.0.1:11434/api/tags' -TimeoutSec 5 }
+    catch { throw 'Local Ollama is not reachable on 127.0.0.1:11434. Start Ollama or explicitly select -Provider Codex.' }
+    if ($localModel -notin @($tags.models | ForEach-Object { $_.name })) { throw "Local Ollama model '$localModel' is not installed. Run ollama list, or configure an installed model." }
+}
+function Get-AgentArguments($Settings,$Sandbox,$OutputFile,$Worktree) {
+    $argsList = @('-a','never')
+    if ($selectedProvider -eq 'Ollama') {
+        $argsList += @('--disable','apps','--disable','plugins','--disable','remote_plugin','--disable','multi_agent','--disable','external_agent_memory_import','-c','model_context_window=16384')
+        $argsList += @('exec','--web-search','disabled','--oss','--local-provider','ollama','--ignore-user-config','--ephemeral','-c','approval_policy="never"')
+        if ($IsWindows) { $argsList += @('-c','windows.sandbox="elevated"') }
+        $argsList += @('--sandbox',$Sandbox,'--json','-C',$Worktree,'-o',$OutputFile,'--model',$localModel)
+    } else {
+        if ($cfg.codex.profile) { $argsList += @('--profile',$cfg.codex.profile) }
+        if ($Settings.reasoningEffort) {
+            $effort = ConvertTo-Json -InputObject $Settings.reasoningEffort -Compress
+            $argsList += @('-c',"model_reasoning_effort=$effort")
+        }
+        $argsList += @('exec','--sandbox',$Sandbox,'--json','-C',$Worktree,'-o',$OutputFile)
+        if ($Settings.model) { $argsList += @('--model',$Settings.model) }
+    }
+    $argsList += '-'
+    return ,$argsList
+}
+function Get-LocalAgentShell {
+    if (!$IsWindows) { return (Get-Process -Id $PID).Path }
+    # Microsoft Store app execution aliases cannot be launched by the Windows sandbox account.
+    $desktopPwsh = Join-Path $env:ProgramFiles 'PowerShell/7/pwsh.exe'
+    $systemPwsh = Join-Path $env:SystemRoot 'System32/WindowsPowerShell/v1.0/powershell.exe'
+    if (Test-Path -LiteralPath $desktopPwsh) { return $desktopPwsh }
+    if (Test-Path -LiteralPath $systemPwsh) { return $systemPwsh }
+    throw 'No desktop PowerShell executable available for the protected local agent.'
+}
+function Set-LocalAgentEnvironment($Info) {
+    if ($selectedProvider -ne 'Ollama') { return }
+    # Do not reuse the signed-in cloud agent's home, MCP config or API keys.
+    $homePath = Join-Path ([Environment]::GetFolderPath('LocalApplicationData')) 'IssuePilot/ollama-codex-home'
+    $null = New-Item -ItemType Directory -Path $homePath -Force
+    $Info.Environment['CODEX_HOME'] = $homePath
+    $Info.Environment['CODEX_OSS_BASE_URL'] = 'http://127.0.0.1:11434/v1'
+    $Info.Environment['CODEX_OSS_PORT'] = '11434'
+    $Info.Environment['OLLAMA_HOST'] = '127.0.0.1:11434'
+    $Info.Environment['OLLAMA_NO_CLOUD'] = '1'
+    if ($IsWindows) { $Info.Environment['CODEX_POWERSHELL_PATH'] = Get-LocalAgentShell }
+    foreach ($name in 'OPENAI_API_KEY','AZURE_OPENAI_API_KEY','CODEX_API_KEY') { [void]$Info.Environment.Remove($name) }
+}
+function Assert-LocalSandboxReady {
+    if ($selectedProvider -ne 'Ollama' -or !$IsWindows) { return }
+    # Validate the protected Windows backend before any issue label is changed.
+    # This runs no model and executes only an innocuous command in the workspace.
+    $homePath = Join-Path ([Environment]::GetFolderPath('LocalApplicationData')) 'IssuePilot/ollama-codex-home'
+    $null = New-Item -ItemType Directory -Path $homePath -Force
+    $originalHome = [Environment]::GetEnvironmentVariable('CODEX_HOME','Process')
+    $originalUrl = [Environment]::GetEnvironmentVariable('CODEX_OSS_BASE_URL','Process')
+    try {
+        $env:CODEX_HOME = $homePath
+        $env:CODEX_OSS_BASE_URL = 'http://127.0.0.1:11434/v1'
+        $engine = Get-LocalAgentShell
+        $sandboxArgs = @('sandbox','--permission-profile',':read-only','--include-managed-config','-c','windows.sandbox="elevated"','-C',$PSScriptRoot,'--',$engine,'-NoProfile','-Command','Write-Output "ISSUEPILOT_SANDBOX_OK"')
+        $probe = @(& $cfg.codex.executable @sandboxArgs 2>&1)
+        $exit = $LASTEXITCODE
+        if ($exit -ne 0 -or ($probe -join "`n") -notmatch 'ISSUEPILOT_SANDBOX_OK') {
+            throw ("The Windows Codex sandbox could not be verified. No issues claimed. Provision the elevated sandbox for the local agent home and retry. Details: " + ($probe -join ' '))
+        }
+    } finally {
+        [Environment]::SetEnvironmentVariable('CODEX_HOME',$originalHome,'Process')
+        [Environment]::SetEnvironmentVariable('CODEX_OSS_BASE_URL',$originalUrl,'Process')
+    }
+}
 function Get-GitHubRepository([string] $Url) {
     if ($Url -match '^(?:https://github\.com/|git@github\.com:|ssh://git@github\.com/)([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+?)(?:\.git)?/?$') { return $Matches[1] }
 }
@@ -206,6 +286,15 @@ function Test-RecordedProcess($Path) {
     $owner = Get-Content -LiteralPath $Path -Raw | ConvertFrom-Json
     $process = Get-Process -Id $owner.pid -ErrorAction SilentlyContinue
     return ($process -and $process.StartTime.ToUniversalTime().Ticks -eq $owner.started)
+}
+function Test-JobMode([string] $Kind,[string] $Mode) {
+    if ($Kind -eq 'closed') { return $true } # PR lifecycle housekeeping never uses a model.
+    switch ($Mode) {
+        'Implement' { return $Kind -in 'implement','recover' }
+        'Review' { return $Kind -eq 'review' }
+        'All' { return $Kind -in 'implement','recover','review' }
+        default { throw "Invalid workflow mode: $Mode" }
+    }
 }
 function Get-JobKind($Item,$Name) {
     $names = @($Item.labels | ForEach-Object { $_.name })

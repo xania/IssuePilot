@@ -1,6 +1,6 @@
 # IssuePilot
 
-`implement` searches GitHub for actionable issues, runs isolated Codex sessions and leaves pull requests open for people to merge. By default it scans all non-archived repositories owned by `xania`, regardless of the current directory.
+`implement` searches GitHub for actionable issues, runs isolated local Ollama or cloud Codex agent sessions and leaves draft pull requests open for independent review and human merge. By default it scans all non-archived repositories owned by `xania`, regardless of the current directory.
 
 ## Setup
 
@@ -11,13 +11,16 @@ Run `pwsh -File C:\dev\IssuePilot\implement.ps1 -DryRun` or use the installed `i
 | Command | Scope |
 | --- | --- |
 | `implement -DryRun` | Preview the ordered queue and blocked issues without cloning, starting workers or changing GitHub |
-| `implement` | Drain one scan across configured owners |
+| `implement` | Implement queued issues; stop after publishing draft PRs |
+| `implement -Mode Review -Provider Codex` | Review queued PRs with cloud Codex; do not implement issues |
+| `implement -Mode Review -Provider Ollama` | Review queued PRs locally (static review only; runtime verification remains manual) |
+| `implement -Mode All` | Explicitly run both phases in the same invocation |
 | `implement -Watch` | Rescan every 60 seconds and fill free slots from the queue |
 | `implement -Local` | Use the current Git checkout's GitHub origin |
 | `implement -Repo xania/view` | Only this repository |
 | `implement -Repo xania/view -IssueNumber 35` | Only this issue, subject to the same labels and dependencies |
 
-An issue number alone implies `-Local`. The scope flags work with either watch or dry-run mode. Each invocation has its own pool of up to five slots. Reviews take priority, then implementation tasks. Within each group the oldest issue goes first. Explicit open GitHub blockers defer work until a later scan. The terminal shows each active task and elapsed time. In an interactive console, press Ctrl+C once to drain active workers or twice to request cancellation. Cancellation is cooperative during Git and GitHub operations.
+An issue number alone implies `-Local`. The scope flags work with either watch or dry-run mode. Each invocation has its own pool of up to five slots (one for local Ollama). Implementation is the default mode. `-Mode Review` processes review jobs only, and `-Mode All` explicitly combines both phases, prioritizing reviews. Within each group the oldest issue goes first. Explicit open GitHub blockers defer work until a later scan. The terminal shows each active task and elapsed time. In an interactive console, press Ctrl+C once to drain active workers or twice to request cancellation. Cancellation is cooperative during Git and GitHub operations.
 
 ## Workflow
 
@@ -35,17 +38,17 @@ Apply `implement` to a trusted, approved issue. Use `agent-review` to request an
 
 The issue and repository guidance determine what to do and how to check it. No toolchain or verification sequence is assumed. A completed task without a diff or open PR closes as completed. An implementation needing human input posts its question and keeps the issue open. Errors are isolated to their worker.
 
-When changes are published, the worker creates or reuses a draft PR, applies `agent-review`, then starts a new read-only Codex session in the same slot. The reviewer examines the PR commit in a separate detached worktree, comments on the PR and sets the outcome label. A review-only job finds an open PR by the issue branch or GitHub's linked closing PRs. A missing PR goes to `human-review`. New commits invalidate approval on the next scan. IssuePilot never merges a PR.
+When changes are published, the worker creates or reuses a draft PR, applies `agent-review`, verifies the closing link and returns in the default implementation mode. A separate `-Mode Review -Provider Codex` invocation starts the independent read-only review session; `-Mode All` preserves the combined flow. Select `-Provider Codex` explicitly for hosted inference. Without it, the configured provider is used. The reviewer examines the PR commit in a separate detached worktree, comments on the PR and sets the outcome label. A review-only job finds an open PR by the issue branch or GitHub's linked closing PRs. A missing PR goes to `human-review`. New commits invalidate approval on the next scan. IssuePilot never merges a PR.
 
 ### Pull request lifecycle
 
 New drafts include `Closes #N`. Before review, IssuePilot checks GitHub's closing links for the exact PR. For an existing PR it appends a missing reference while preserving the description and any other issue links. A link that cannot be verified after retries goes to `human-review`. Check the base branch and permissions before reapplying `agent-review`. GitHub interprets closing keywords on PRs targeting the default branch.
 
-- **Merged** — GitHub closes the linked issue. This works even when IssuePilot is offline.
-- **Closed without merging** — the next scan keeps the issue open, posts a single explanation and switches to `human-review`.
-- **Reopened** — the next scan requests a fresh review only if IssuePilot recorded that same PR's closure as the reason for `human-review`. Other human decisions stay pending.
+- **Merged** ï¿½ GitHub closes the linked issue. This works even when IssuePilot is offline.
+- **Closed without merging** ï¿½ the next scan keeps the issue open, posts a single explanation and switches to `human-review`.
+- **Reopened** ï¿½ the next scan requests a fresh review only if IssuePilot recorded that same PR's closure as the reason for `human-review`. Other human decisions stay pending.
 
-Both a single run and each watch cycle check pending reviews, approvals and requested changes. Dry runs preview actions without editing GitHub. These are snapshots, so a close and reopen between scans can go unseen. Tracking uses per-issue PR numbers and closure markers in the user's local lock directory. Run successive scans under the same account on the same machine.
+Review mode (or explicit combined mode) checks pending reviews, approvals and requested changes. Implementation mode does not start a review agent; PR lifecycle housekeeping can still detect closed PRs. Dry runs preview actions without editing GitHub. These are snapshots, so a close and reopen between scans can go unseen. Tracking uses per-issue PR numbers and closure markers in the user's local lock directory. Run successive scans under the same account on the same machine.
 
 ## Configuration and recovery
 

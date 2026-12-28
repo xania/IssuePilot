@@ -1,5 +1,7 @@
 {
   "baseBranch": null,
+  "provider": "Ollama",
+  "ollamaModel": "issuepilot-qwen3:4b",
   "stateDirectory": ".readypilot",
   "labels": {
     "implement": "implement",
