@@ -1,6 +1,7 @@
 {
   "baseBranch": null,
   "provider": "Ollama",
+  "windowsSandbox": null,
   "cloudFallback": false,
   "errorTriage": false,
   "maxTriageAgents": 3,

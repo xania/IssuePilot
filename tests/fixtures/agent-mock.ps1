@@ -1,3 +1,20 @@
+# Test the actual no-model child probe wrapper in a disposable mock run.
+if ($args[0] -eq 'sandbox' -and $env:ISSUEPILOT_MXC_ACTIVE -eq '1') {
+    if ('windows.sandbox="mxc"' -cnotin $args -or 'windows.sandbox="elevated"' -in $args -or '--include-managed-config' -notin $args) {throw 'Preflight is not strict MXC'}
+    $profile=$args[[array]::IndexOf($args,'--permission-profile')+1]
+    if($profile -cnotin ':read-only',':workspace'){throw 'Unexpected preflight profile'}
+    $provider=if($env:OLLAMA_NO_CLOUD -eq '1'){'Ollama'}else{'Codex'}
+    if($provider -eq 'Ollama'){
+        if($env:CODEX_HOME -ne (Join-Path $env:FIXTURE 'ollama-codex-home') -or $env:OPENAI_API_KEY -or $env:AZURE_OPENAI_API_KEY -or $env:CODEX_API_KEY){throw 'Local probe leaked hosted home/auth'}
+    } else {
+        if($env:CODEX_HOME -ne (Join-Path $env:FIXTURE 'mock-cloud-home') -or $env:OPENAI_API_KEY -ne 'test-key-not-real'){throw 'Hosted probe did not preserve its distinct home/env'}
+    }
+    "$provider/$profile"|Add-Content "$env:FIXTURE/mxc-probes"
+    if(Test-Path "$env:FIXTURE/mxc-probe-fail"){exit 1}
+    'ISSUEPILOT_SANDBOX_OK'
+    exit 0
+}
+if ($env:ISSUEPILOT_MXC_ACTIVE -eq '1' -and ('windows.sandbox="mxc"' -cnotin $args -or 'windows.sandbox="elevated"' -in $args)) {throw 'Model invocation did not preserve strict MXC'}
 $file = $args[[array]::IndexOf($args,'-o')+1]
 $prompt = $input -join ' '
 if ($prompt -notmatch 'issue #(\d+)') {exit 2}

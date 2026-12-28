@@ -32,7 +32,10 @@ if($maxTriageAgents -notin 1..5){throw 'maxTriageAgents must be 1 through 5.'}
 if((!$allowErrorTriage -or $Mode -eq 'Review') -and (!$allowHybridReview -or $Mode -eq 'Implement')){$maxTriageAgents=0}
 $maxSlots=[int]$cfg.maxAgents+$maxTriageAgents
 if($maxTriageAgents){Write-Host "Concurrency: one implementation agent, up to $maxTriageAgents independent cloud triage agents."}
-if (!$DryRun) { Assert-LocalModelReady; Assert-LocalSandboxReady }
+if (!$DryRun) {
+    Assert-LocalModelReady
+    Assert-LocalSandboxReady -IncludeCodex:($allowCloudFallback -or $allowHybridReview -or $allowErrorTriage)
+}
 if ($allowCloudFallback -and $Mode -ne 'Review') { Write-Host 'Cloud fallback: enabled (one Codex implementation attempt if local work fails).' }
 Write-Host "Workflow mode: $Mode"
 Write-Host "Agent provider: $selectedProvider$(if ($selectedProvider -eq 'Ollama') { " ($localModel; one concurrent agent)" })"

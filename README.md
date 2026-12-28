@@ -61,6 +61,12 @@ The checked-in `coding-standards.json` is the single source of rule content. Edi
 
 A fixed mandatory workflow envelope renders once, followed by hard rules in array order (instructions and then examples), each exactly once. Invalid syntax, schema version, fields/types, empty text or duplicate IDs are rejected before the dispatcher starts work and before each worker claims a task. Each worker snapshots the rendered rules for its session. Run `pwsh -NoProfile -File validate-coding-standards.ps1` to validate wording-only edits or additions to the existing schema without making AI calls or running the workflow regression suite. If changing rule behavior, decision/status routing or the schema/renderer, also run the relevant targeted tests. A model still evaluates the rules; schema validation is not a proof of code compliance.
 
+## Windows sandbox selection
+
+On compatible Windows devices, the native MXC sandbox avoids the legacy elevated sandbox's machine-wide account provisioning conflicts when the local and hosted agents use separate Codex homes. IssuePilot accepts `"windowsSandbox": "mxc"` in its local configuration (strict selection for both providers), `"windowsSandbox": "elevated"` for explicit legacy selection, or `null`/missing for the existing behavior. It never weakens or disables the sandbox, changes UAC, or combines credentials.
+
+Verify device and policy compatibility before switching: consult the [official Windows sandbox guide](https://learn.chatgpt.com/docs/windows/windows-sandbox). After any active IssuePilot runs have drained, run the documented no-model compatibility probe in the appropriate Codex home. MXC must support the required filesystem/network permission profiles. When explicitly configured, IssuePilot checks read-only and workspace profiles before claiming an issue, including the hosted provider if the configured fallback, review, or error triage may use it. If MXC is blocked or fails, the run stops rather than silently reverting to legacy provisioning or weaker permissions. Keep the local agent's dedicated `CODEX_HOME` and credential isolation. No changes are made to your Codex desktop settings.
+
 ## Configuration and recovery
 
 - `errorTriage: true` enables a paid, read-only Codex diagnosis of `error` issues before normal implementation. It emits `REPAIR` or `HUMAN_REVIEW`; a concrete repair becomes a high-priority local job, with at most one automatic repair before escalation. Error diagnosis ranks first, error repair second, reviews next and ordinary implementation last. The local agent receives one machine-marked GitHub issue comment, selected deterministically by authenticated author, issue, PR and pending flag. The original commit ID is informative only; it does not determine whether a comment is selected. The hidden marker moves pending → claimed → done after successful publish (or blocked on failure). All eligible pending comments for that issue and PR are included in ID order, subject to bounded context. The per-issue lock serializes claims on this computer; interrupted jobs can resume claimed comments. Do not run the same issue on multiple computers concurrently. Cloud review corrections use the same handoff format. Raw run logs are not transmitted by triage; only fixed diagnostic categories. `-NoCloudFallback` prevents new paid triage.
@@ -78,6 +84,8 @@ A fixed mandatory workflow envelope renders once, followed by hard rules in arra
 - The dispatcher prints the run directory. Each task has its own command log, agent reports and session output. Treat this directory as sensitive. A worktree does not isolate credentials or the OS. Use a restricted account and only trusted repositories.
 
 ## Tests
+
+Run `pwsh -NoProfile -File tests/windows-sandbox.ps1` for mock-only native sandbox selection and credential isolation checks. This does not verify device MXC capability; use the official no-model probe for that.
 
 Run `pwsh -NoProfile -File tests/coding-standards.ps1` when changing the schema or renderer; it verifies rule data edits/additions and rejection of invalid data before work starts.
 

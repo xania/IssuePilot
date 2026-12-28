@@ -266,6 +266,26 @@ try {
     if ($LASTEXITCODE -ne 0 -or (Get-Content "$dir/23") -ne 'agent-review' -or !(Test-Path "$dir/pr23")) {throw 'Published branch cleanup failure overrode publication'}
     if (!(& $env:REAL_GIT -C "$dir/clones/fixture/project" branch --list 'readypilot/issue-23')) {throw 'Failed published branch cleanup lost local branch'}
     'PASS: cleanup errors remain local warnings; published/review outcomes preserved; retained branch retried; real failure remains error'
+    if ($env:ISSUEPILOT_MXC_TEST -eq '1') {
+        $env:ISSUEPILOT_MXC_ACTIVE = '1'
+        # Run only in the mock copy with isolated local home, locks and no actual
+        # Ollama model readiness request. The sandbox subprocess is a fixture.
+        $cfg.provider='Ollama';$cfg.windowsSandbox='mxc';$cfg.cloudFallback=$true
+        $cfg.hybridReview=$false;$cfg.errorTriage=$false;$cfg.autoMerge=$false;$cfg.workflowMode='Implement'
+        $cfg|ConvertTo-Json -Depth 8|Set-Content "$dir/config.json"
+        $env:CODEX_HOME=Join-Path $dir 'mock-cloud-home'
+        $env:OPENAI_API_KEY='test-key-not-real'
+        $env:OLLAMA_NO_CLOUD=$null
+        'implement'|Set-Content "$dir/26"
+        & "$PSScriptRoot/../implement.ps1" -Mode Implement -ConfigPath "$dir/config.json" -Repo fixture/project -IssueNumber 26
+        if($LASTEXITCODE -ne 0 -or (Get-Content "$dir/26") -ne 'agent-review' -or !(Test-Path "$dir/pr26")){throw 'MXC preflight did not allow mock implementation'}
+        if ((@(Get-Content "$dir/mxc-probes") -join ',') -cne 'Ollama/:read-only,Ollama/:workspace,Codex/:read-only,Codex/:workspace'){throw 'Actual mock child preflight did not verify both homes/profiles'}
+        if($env:CODEX_HOME -ne (Join-Path $dir 'mock-cloud-home') -or $env:OPENAI_API_KEY -ne 'test-key-not-real'){throw 'Preflight altered caller environment'}
+        'implement'|Set-Content "$dir/27"; 'fail'|Set-Content "$dir/mxc-probe-fail"
+        $message='';try { & "$PSScriptRoot/../implement.ps1" -Mode Implement -ConfigPath "$dir/config.json" -Repo fixture/project -IssueNumber 27 } catch {$message=$_.Exception.Message}
+        if ($message -notmatch 'No issues claimed. No legacy fallback attempted.' -or (Get-Content "$dir/27") -ne 'implement' -or (Test-Path "$dir/pr27") -or @(Get-Content "$dir/mxc-probes").Count -ne 5) {throw 'Failed strict MXC preflight claimed work or used legacy'}
+        'PASS: actual mocked MXC child preflight, per-child home isolation, fail-closed before claims'
+    }
     'PASS'
 } finally { Pop-Location }
 if ($dir.StartsWith((Join-Path ([IO.Path]::GetTempPath()) 'issuepilot-')) -and (Resolve-Path -LiteralPath $dir).Path -eq $dir) {

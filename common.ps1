@@ -1,4 +1,18 @@
 . "$PSScriptRoot/native.ps1"
+function Get-ConfiguredWindowsSandbox($Config) {
+    if (!$Config.PSObject.Properties['windowsSandbox'] -or $null -eq $Config.windowsSandbox) { return '' }
+    if ($Config.windowsSandbox -isnot [string] -or $Config.windowsSandbox -cnotin 'mxc','elevated') {
+        throw 'windowsSandbox must be null, "mxc" (strict native sandbox), or "elevated" (legacy native sandbox).'
+    }
+    return $Config.windowsSandbox
+}
+
+function Get-WindowsSandboxArguments([string] $ProviderName) {
+    if (!$IsWindows) { return }
+    if ($windowsSandbox) { return @('-c',('windows.sandbox="' + $windowsSandbox + '"')) }
+    if ($ProviderName -eq 'Ollama') { return @('-c','windows.sandbox="elevated"') }
+    # Old hosted configurations continue to use their existing Codex setting.
+}
 function Invoke-Checked {
     param([string] $File, [string[]] $Arguments)
     Add-Content -LiteralPath $script:LogFile -Value ("[{0:o}] {1} {2}" -f [DateTime]::UtcNow, $File, ($Arguments -join ' '))
@@ -17,6 +31,7 @@ $cfg = Get-Content -LiteralPath $ConfigPath -Raw | ConvertFrom-Json
 $configDir = Split-Path -Parent $ConfigPath
 $state = [IO.Path]::GetFullPath($cfg.stateDirectory,$configDir)
 $root = [IO.Path]::GetFullPath($cfg.cloneRoot,$configDir)
+$windowsSandbox = Get-ConfiguredWindowsSandbox $cfg
 $labels = $cfg.labels
 $statusLabels = @($labels.implement,$labels.inProgress,$labels.review,$labels.approved,$labels.changes,$labels.human,$labels.error)
 if (@($statusLabels | Sort-Object -Unique).Count -ne 7 -or
@@ -46,7 +61,7 @@ function Get-AgentArguments($Settings,$Sandbox,$OutputFile,$Worktree) {
     if ($selectedProvider -eq 'Ollama') {
         $argsList += @('--disable','apps','--disable','plugins','--disable','remote_plugin','--disable','multi_agent','--disable','external_agent_memory_import','-c','model_context_window=16384')
         $argsList += @('exec','--web-search','disabled','--oss','--local-provider','ollama','--ignore-user-config','--ephemeral','-c','approval_policy="never"')
-        if ($IsWindows) { $argsList += @('-c','windows.sandbox="elevated"') }
+        $argsList += @(Get-WindowsSandboxArguments $selectedProvider)
         $argsList += @('--sandbox',$Sandbox,'--json','-C',$Worktree,'-o',$OutputFile,'--model',$localModel)
     } else {
         if ($cfg.codex.profile) { $argsList += @('--profile',$cfg.codex.profile) }
@@ -54,7 +69,9 @@ function Get-AgentArguments($Settings,$Sandbox,$OutputFile,$Worktree) {
             $effort = ConvertTo-Json -InputObject $Settings.reasoningEffort -Compress
             $argsList += @('-c',"model_reasoning_effort=$effort")
         }
-        $argsList += @('exec','--sandbox',$Sandbox,'--json','-C',$Worktree,'-o',$OutputFile)
+        $argsList += @('exec')
+        $argsList += @(Get-WindowsSandboxArguments $selectedProvider)
+        $argsList += @('--sandbox',$Sandbox,'--json','-C',$Worktree,'-o',$OutputFile)
         if ($Settings.model) { $argsList += @('--model',$Settings.model) }
     }
     $argsList += '-'
@@ -69,23 +86,95 @@ function Get-LocalAgentShell {
     if (Test-Path -LiteralPath $systemPwsh) { return $systemPwsh }
     throw 'No desktop PowerShell executable available for the protected local agent.'
 }
-function Set-LocalAgentEnvironment($Info) {
-    if ($selectedProvider -ne 'Ollama') { return }
+function Get-LocalAgentEnvironmentOverrides {
     # Do not reuse the signed-in cloud agent's home, MCP config or API keys.
     $homePath = Join-Path ([Environment]::GetFolderPath('LocalApplicationData')) 'IssuePilot/ollama-codex-home'
     $null = New-Item -ItemType Directory -Path $homePath -Force
-    $Info.Environment['CODEX_HOME'] = $homePath
-    $Info.Environment['CODEX_OSS_BASE_URL'] = 'http://127.0.0.1:11434/v1'
-    $Info.Environment['CODEX_OSS_PORT'] = '11434'
-    $Info.Environment['OLLAMA_HOST'] = '127.0.0.1:11434'
-    $Info.Environment['OLLAMA_NO_CLOUD'] = '1'
-    if ($IsWindows) { $Info.Environment['CODEX_POWERSHELL_PATH'] = Get-LocalAgentShell }
-    foreach ($name in 'OPENAI_API_KEY','AZURE_OPENAI_API_KEY','CODEX_API_KEY') { [void]$Info.Environment.Remove($name) }
+    $values = @{
+        CODEX_HOME = $homePath
+        CODEX_OSS_BASE_URL = 'http://127.0.0.1:11434/v1'
+        CODEX_OSS_PORT = '11434'
+        OLLAMA_HOST = '127.0.0.1:11434'
+        OLLAMA_NO_CLOUD = '1'
+        OPENAI_API_KEY = $null
+        AZURE_OPENAI_API_KEY = $null
+        CODEX_API_KEY = $null
+    }
+    if ($IsWindows) { $values['CODEX_POWERSHELL_PATH'] = Get-LocalAgentShell }
+    return $values
 }
-function Assert-LocalSandboxReady {
-    if ($selectedProvider -ne 'Ollama' -or !$IsWindows) { return }
-    # Validate the protected Windows backend before any issue label is changed.
-    # This runs no model and executes only an innocuous command in the workspace.
+function Set-ProcessEnvironmentOverrides($Info,$Values) {
+    foreach ($name in $Values.Keys) {
+        if ($null -eq $Values[$name]) { [void]$Info.Environment.Remove($name) }
+        else { $Info.Environment[$name] = $Values[$name] }
+    }
+}
+function Set-LocalAgentEnvironment($Info) {
+    if ($selectedProvider -ne 'Ollama') { return }
+    Set-ProcessEnvironmentOverrides $Info (Get-LocalAgentEnvironmentOverrides)
+}
+
+function Invoke-SandboxProbeProcess([string] $ProviderName,[string[]] $Arguments) {
+    # Reuse the same narrow child wrapper as real agents, but only run Codex's
+    # no-model sandbox command. Never alter the parent process environment.
+    $request = Join-Path ([IO.Path]::GetTempPath()) ("issuepilot-sandbox-probe-"+[guid]::NewGuid().ToString('N')+'.json')
+    $proc = $null
+    try {
+        @{executable=(Get-Command $cfg.codex.executable -ErrorAction Stop).Source;arguments=$Arguments;prompt=''} |
+            ConvertTo-Json -Depth 5 | Set-Content -LiteralPath $request
+        $info = [Diagnostics.ProcessStartInfo]::new((Get-Process -Id $PID).Path)
+        $info.UseShellExecute=$false
+        $info.CreateNoWindow=$true
+        $info.WorkingDirectory=$PSScriptRoot
+        $info.RedirectStandardOutput=$info.RedirectStandardError=$true
+        if ($ProviderName -eq 'Ollama') { Set-ProcessEnvironmentOverrides $info (Get-LocalAgentEnvironmentOverrides) }
+        foreach ($arg in @('-NoProfile','-File',"$PSScriptRoot/agent.ps1",$request)) { $info.ArgumentList.Add($arg) }
+        $proc=[Diagnostics.Process]::Start($info)
+        $stdout=$proc.StandardOutput.ReadToEndAsync()
+        $stderr=$proc.StandardError.ReadToEndAsync()
+        if (!$proc.WaitForExit(60000)) { throw 'MXC readiness probe timed out.' }
+        return [pscustomobject]@{ExitCode=$proc.ExitCode;Output=$stdout.GetAwaiter().GetResult();Diagnostic=$stderr.GetAwaiter().GetResult()}
+    } finally {
+        if ($proc) {
+            try {
+                if (!$proc.HasExited) { $proc.Kill($true); $proc.WaitForExit() }
+            } finally { $proc.Dispose() }
+        }
+        Remove-Item -LiteralPath $request -ErrorAction SilentlyContinue
+    }
+}
+function Invoke-WindowsSandboxProbe([string] $ProviderName,[string] $PermissionProfile) {
+    # Strict MXC uses the same explicit native backend and managed permissions
+    # as real agents; never combine the local/hosted homes or fall back.
+    $engine = Get-LocalAgentShell
+    $sandboxArgs = @('sandbox','--permission-profile',$PermissionProfile,'--include-managed-config')
+    $sandboxArgs += @(Get-WindowsSandboxArguments $ProviderName)
+    if ($ProviderName -eq 'Codex' -and $cfg.codex.profile) { $sandboxArgs += @('-p',$cfg.codex.profile) }
+    $sandboxArgs += @('-C',$PSScriptRoot,'--',$engine,'-NoProfile','-Command','Write-Output "ISSUEPILOT_SANDBOX_OK"')
+    $failureMessage = "The strict Windows MXC sandbox could not be verified for $ProviderName ($PermissionProfile). No issues claimed. No legacy fallback attempted. Check Windows MXC compatibility and configured policy."
+    try { $probe=Invoke-SandboxProbeProcess $ProviderName $sandboxArgs }
+    catch { throw $failureMessage }
+    if ($probe.ExitCode -ne 0 -or $probe.Output -notmatch 'ISSUEPILOT_SANDBOX_OK') {
+        # Do not echo launcher diagnostics that may include environment data.
+        throw "$failureMessage Exit code: $($probe.ExitCode)."
+    }
+}
+
+function Assert-LocalSandboxReady([switch] $IncludeCodex) {
+    if (!$IsWindows) { return }
+    if ($windowsSandbox -eq 'mxc') {
+        # Strict MXC has no legacy setup fallback. Verify both read-only and
+        # workspace profiles for every provider that can be used in this run.
+        $providers = @($selectedProvider)
+        if ($selectedProvider -eq 'Ollama' -and $IncludeCodex) { $providers += 'Codex' }
+        foreach ($providerName in $providers) {
+            foreach ($profile in ':read-only',':workspace') { Invoke-WindowsSandboxProbe $providerName $profile }
+        }
+        Write-Host 'Strict Windows MXC sandbox verified.'
+        return
+    }
+    if ($selectedProvider -ne 'Ollama') { return }
+    # Existing legacy behavior: only the local provider's elevated preflight.
     $homePath = Join-Path ([Environment]::GetFolderPath('LocalApplicationData')) 'IssuePilot/ollama-codex-home'
     $null = New-Item -ItemType Directory -Path $homePath -Force
     $originalHome = [Environment]::GetEnvironmentVariable('CODEX_HOME','Process')
