@@ -1,6 +1,11 @@
 $ErrorActionPreference = 'Stop'
 . (Join-Path $PSScriptRoot '../review-policy.ps1')
 . (Join-Path $PSScriptRoot '../workspace.ps1')
+$standards=Get-CodingStandards
+foreach ($heading in 'Coding standard: prefer function composition over introducing implicit or explicit dependencies.', 'Coding standard: prefer avoiding shared mutable state over synchronizing access to it.') {
+    if (@([regex]::Matches($standards, [regex]::Escape($heading))).Count -ne 1) { throw "Missing or duplicated shared policy: $heading" }
+}
+if ($standards -notmatch 'HARD RULE: do not introduce global mutable state or mutable state accessed by multiple consumers without explicit human approval' -or $standards -notmatch 'return REVIEW on the first line \(not NEEDS_CLOUD or COMPLETE\)' -or $standards -notmatch 'return CHANGES_REQUESTED.*HUMAN_REVIEW') { throw 'Shared-state human escalation policy missing' }
 foreach ($case in @(
     @('', 'INVALID'), @('COMPLETE', 'INVALID'), @('approved', 'INVALID'),
     @('CHANGES_REQUESTED', 'CHANGES_REQUESTED'),

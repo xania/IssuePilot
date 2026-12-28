@@ -7,6 +7,9 @@ Prefer independent functions with explicit inputs and return values:
 2. Prefer returning A's result and composing at the caller: function a() { int i = ...; return i; }; b(a());
 3. Avoid injecting a service merely to pass along A's result: function a(service: IBService) { int i = ...; service.b(i); }
 Keep A and B independent, reusable, individually testable and easy to chain. Use dependencies, orchestration and side effects when needed for the function's own responsibility, contract or invariant; this is not a blanket ban on calls or dependency injection. Apply to new or changed code within the issue scope, without unrelated refactoring. During review, flag concrete unnecessary coupling and suggest the smallest useful separation.
+
+Coding standard: prefer avoiding shared mutable state over synchronizing access to it.
+HARD RULE: do not introduce global mutable state or mutable state accessed by multiple consumers without explicit human approval of that design. Use immutable values, per-operation state, explicit value passing or clear single ownership instead. Do not introduce locks merely to make prohibited sharing thread-safe. If you cannot meet the issue's requirements without such shared mutable state, the implementation must stop and return REVIEW on the first line (not NEEDS_CLOUD or COMPLETE), explaining why it is necessary, which alternatives were considered and what specific design needs human approval. The reviewer must return CHANGES_REQUESTED for actionable violations that can be avoided, or HUMAN_REVIEW if unavoidable shared mutable state requires human approval; do not approve an unapproved exception. Once the owner explicitly approves an exception, protect the required invariants using appropriate synchronization. Apply the rule to new or changed state within the issue scope; do not refactor unrelated existing code.
 '@
 }
 function Get-LocalReviewInstructions {

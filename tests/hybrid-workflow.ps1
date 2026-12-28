@@ -73,7 +73,9 @@ function Invoke-Codex($Settings,$PromptText,$Sandbox,$OutputFile) {
         if($verdict -eq 'CHANGES_REQUESTED'){ $verdict,'Fix fixture source.' | Set-Content -LiteralPath $OutputFile } else { $verdict | Set-Content -LiteralPath $OutputFile }
     } else {
         $verdict=if($selectedProvider -eq 'Codex'){'COMPLETE'}else{$script:localVerdict}
-        if($verdict -eq 'CHANGES_REQUESTED'){ $verdict,'Fix fixture source.' | Set-Content -LiteralPath $OutputFile } else { $verdict | Set-Content -LiteralPath $OutputFile }
+        if($verdict -eq 'CHANGES_REQUESTED'){ $verdict,'Fix fixture source.' | Set-Content -LiteralPath $OutputFile }
+        elseif($verdict -eq 'REVIEW'){ $verdict,'Proposed shared mutable state requires explicit human approval.' | Set-Content -LiteralPath $OutputFile }
+        else { $verdict | Set-Content -LiteralPath $OutputFile }
         if($selectedProvider -eq 'Ollama' -and $script:testFailure) {
             '{"type":"item.completed","item":{"type":"command_execution","command":"dotnet test","exit_code":1}}' | Set-Content -LiteralPath "$OutputFile.jsonl"
         }
@@ -96,7 +98,7 @@ try {
     Reset-Test 'fallback';$localVerdict='NEEDS_CLOUD'; . $implementation
     if (($calls -join ',') -ne 'Ollama/workspace-write,Codex/workspace-write' -or !$saved -or $selectedProvider -ne 'Ollama') {throw 'Provider fallback incorrect'}
     Reset-Test 'human';$localVerdict='REVIEW'; . $implementation
-    if ($calls.Count -ne 1 -or $outcome -ne 'REVIEW') {throw 'Human decision launched paid fallback'}
+    if ($calls.Count -ne 1 -or $outcome -ne 'REVIEW' -or (Get-Content $report -Raw) -notmatch 'shared mutable state requires explicit human approval') {throw 'Shared-state human decision launched paid fallback or lost its rationale'}
     Reset-Test 'verification';$testFailure=$true; . $implementation
     if ($calls.Count -ne 2 -or $calls[1] -ne 'Codex/workspace-write') {throw 'Unresolved verification did not use fallback'}
     Reset-Test 'quota';$localVerdict='BLOCKED';$quotaOnce=$true;. $implementation
@@ -113,6 +115,8 @@ try {
     if($calls.Count -or $disposition -ne 'human-review'){throw 'Unchanged correction caused another model call'}
     Reset-Test 'review-pass';Invoke-HybridReview ("Review this fixture." + [Environment]::NewLine + (Get-CodingStandards)) 'head' 'base'
     if ($merges -ne 1 -or $prState -ne 'MERGED') {throw 'Verified approved review did not merge exact head'}
+    Reset-Test 'shared-state-review';$paidReview='HUMAN_REVIEW';Invoke-HybridReview ("Review this fixture." + [Environment]::NewLine + (Get-CodingStandards)) 'head' 'base'
+    if ($merges -or $disposition -ne 'human-review' -or (Test-Path (Join-Path $runDir 'pipeline-next'))) {throw 'Unapproved shared mutable state permitted automatic merge or correction'}
     Reset-Test 'no-ci';$checks='missing';Invoke-HybridReview ("Review this fixture." + [Environment]::NewLine + (Get-CodingStandards)) 'head' 'base'
     if ($merges -or $disposition -ne 'human-review') {throw 'Missing CI permitted merge'}
     Reset-Test 'failed-ci';$checks='failed';Invoke-HybridReview ("Review this fixture." + [Environment]::NewLine + (Get-CodingStandards)) 'head' 'base'

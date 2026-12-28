@@ -218,6 +218,10 @@ try {
         if (($calls -join ',') -ne 'Ollama/implementation,Ollama/review,Codex/review,Ollama/implementation,Ollama/review,Codex/review') { throw "Unexpected hybrid pipeline calls: $calls" }
         if (!(Test-Path "$dir/merged17") -or (Get-Content "$dir/17") -ne 'closed') { throw 'Hybrid approved PR not merged' }
         'PASS: complete hybrid pipeline with separate correction session and gated merge'
+        'implement'|Set-Content "$dir/24"
+        & "$PSScriptRoot/../implement.ps1" -ConfigPath "$dir/config.json" -Repo fixture/project -IssueNumber 24
+        if ($LASTEXITCODE -ne 0 -or (Get-Content "$dir/24") -ne 'human-review' -or @(Get-Content "$dir/codex24").Count -ne 1 -or (Test-Path "$dir/pr24") -or !(Test-Path "$dir/comments24")) {throw 'Unavoidable shared state did not require human review without fallback'}
+        'PASS: hard shared-state exception routed to human review without cloud fallback or PR'
     }
     if ($env:ISSUEPILOT_ERROR_TEST -eq '1') {
         'error'|Set-Content "$dir/18"
