@@ -95,8 +95,9 @@ if ($id -in '18','19','20') {
         if($id -eq '19'){ 'HUMAN_REVIEW','Human setup required.'|Set-Content $file }
         else{ 'REPAIR',$repairText|Set-Content $file }
     } else {
-        if($provider -ne 'Ollama'){throw 'Repair must use local model'}
-        if($id -eq '18' -and ($prompt -notmatch 'BEGIN ERROR REPAIR' -or !$prompt.Contains($repairText))){throw 'Deterministic handoff missing from local prompt'}
+        $expected=if($env:ISSUEPILOT_ERROR_PROVIDER -eq 'Codex'){'Codex'}else{'Ollama'}
+        if($provider -ne $expected){throw 'Repair must use configured implementation provider'}
+        if($id -eq '18' -and ($prompt -notmatch 'BEGIN ERROR REPAIR' -or !$prompt.Contains($repairText))){throw 'Deterministic handoff missing from implementation prompt'}
         "implement-$id"|Add-Content "$env:FIXTURE/error-order"
         "fixed $id"|Set-Content "file$id"
         'COMPLETE'|Set-Content $file

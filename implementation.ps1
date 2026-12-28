@@ -51,7 +51,7 @@ Start your final response with one status on its own line. Use REVIEW if a human
                     $resumeCloud=$true
                     break
                 }
-                if (-not $cfg.codex.fallback.model -or $attempt -ge [int]$cfg.codex.maxFallbackAttempts) { throw }
+                if ($repair -or $correction -or -not $cfg.codex.fallback.model -or $attempt -ge [int]$cfg.codex.maxFallbackAttempts) { throw }
                 $attempt++
                 Write-Host 'Task incomplete. Trying configured fallback.'
                 Add-Content -LiteralPath $script:LogFile -Value "Retry after $stage failure."

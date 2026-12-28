@@ -48,7 +48,7 @@ function Invoke-Checked($File,$Arguments) {
 function Invoke-Codex($Settings,$PromptText,$Sandbox,$OutputFile) {
     if (@([regex]::Matches($PromptText, [regex]::Escape((Get-CodingStandards)))).Count -ne 1) { throw 'Shared coding standard missing or duplicated in review prompt' }
     if ($Sandbox -ne 'read-only') { throw 'Review sandbox changed' }
-    if ($selectedProvider -eq 'Ollama' -and $PromptText -notmatch 'Do not execute builds, tests, package restores') { throw 'Local prompt missing constraints' }
+    if ($selectedProvider -ne 'Codex') { throw 'Review did not select paid Codex' }
     if ($script:case -eq 'TIMEOUT') { throw [TimeoutException]::new('Mock timeout') }
     if ($script:case -eq 'FAIL') { throw 'Actual review failed' }
     if ($script:case -eq 'MISSING') { return }
@@ -58,6 +58,7 @@ $pr = @{number=1;url='https://example.invalid/pr/1';headRefOid='head-sha';baseRe
 $n = 36
 $issue = @{title='Fixture';body='Tests required'}
 $cfg = @{codex=@{review=@{}}}
+$AllowPaidReview=$true; $AllowHybridReview=$false
 $labels = @{human='human-review';approved='agent-approved';changes='changes-requested'}
 $local=$root
 $locks=$root
@@ -71,7 +72,7 @@ try {
         @{provider='Ollama';response='TIMEOUT';expected='human-review'},
         @{provider='Ollama';response='COMPLETE';expected='human-review'},
         @{provider='Ollama';response='CHANGES_REQUESTED';expected='changes-requested'},
-        @{provider='Ollama';response='APPROVED';expected='human-review'},
+        @{provider='Ollama';response='APPROVED';expected='agent-approved'},
         @{provider='Codex';response='APPROVED';expected='agent-approved'},
         @{provider='Codex';response='HUMAN_REVIEW';expected='human-review'}
     )) {
@@ -81,7 +82,7 @@ try {
         $script:status='';$script:reason='';$script:posted=''
         Invoke-Review
         if ($script:status -ne $c.expected) { throw "Wrong review disposition for $($c.provider) / $($c.response): $script:status" }
-        if ($c.provider -eq 'Ollama' -and $c.response -eq 'APPROVED' -and $script:posted -notmatch '^HUMAN_REVIEW') { throw 'Unverified results were published as approved' }
+        if ($c.provider -eq 'Ollama' -and $c.response -eq 'APPROVED' -and $script:posted -notmatch '^APPROVED') { throw 'Cloud verdict not published' }
         if ($c.response -in 'MISSING','TIMEOUT','COMPLETE' -and $script:reason -notmatch 'Existing draft') { throw 'Existing draft not preserved in human-review reason' }
     }
     $script:failCleanup=$true

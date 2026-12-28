@@ -23,9 +23,10 @@ if (!$PSBoundParameters.ContainsKey('Mode') -and $cfg.PSObject.Properties['workf
     if ($cfg.workflowMode -notin 'Implement','Review','All','Pipeline') { throw 'Invalid configured workflowMode.' }
     $Mode=$cfg.workflowMode
 }
-$allowHybridReview = $selectedProvider -eq 'Ollama' -and !$NoCloudFallback -and $cfg.PSObject.Properties['hybridReview'] -and $cfg.hybridReview
+$allowPaidReview = $selectedProvider -eq 'Codex' -or !$NoCloudFallback
+$allowHybridReview = !$NoCloudFallback -and $cfg.PSObject.Properties['hybridReview'] -and $cfg.hybridReview
 $allowAutoMerge = $allowHybridReview -and $cfg.PSObject.Properties['autoMerge'] -and $cfg.autoMerge
-$allowErrorTriage = $selectedProvider -eq 'Ollama' -and !$NoCloudFallback -and $cfg.PSObject.Properties['errorTriage'] -and $cfg.errorTriage
+$allowErrorTriage = !$NoCloudFallback -and $cfg.PSObject.Properties['errorTriage'] -and $cfg.errorTriage
 $allowCloudFallback = $selectedProvider -eq 'Ollama' -and !$NoCloudFallback -and $cfg.PSObject.Properties['cloudFallback'] -and $cfg.cloudFallback
 $maxTriageAgents=if($cfg.PSObject.Properties['maxTriageAgents']){[int]$cfg.maxTriageAgents}else{3}
 if($maxTriageAgents -notin 1..5){throw 'maxTriageAgents must be 1 through 5.'}
@@ -33,11 +34,21 @@ if((!$allowErrorTriage -or $Mode -eq 'Review') -and (!$allowHybridReview -or $Mo
 $maxSlots=[int]$cfg.maxAgents+$maxTriageAgents
 if($maxTriageAgents){Write-Host "Concurrency: one implementation agent, up to $maxTriageAgents independent cloud triage agents."}
 if (!$DryRun) {
-    Assert-LocalModelReady
-    Assert-LocalSandboxReady -IncludeCodex:($allowCloudFallback -or $allowHybridReview -or $allowErrorTriage)
+    if ($Mode -eq 'Review') {
+        if ($allowPaidReview) {
+            $implementationProvider=$selectedProvider
+            try { $selectedProvider='Codex'; Assert-LocalSandboxReady }
+            finally { $selectedProvider=$implementationProvider }
+        }
+    } else {
+        Assert-LocalModelReady
+        Assert-LocalSandboxReady -IncludeCodex:($allowCloudFallback -or $allowHybridReview -or $allowErrorTriage -or ($allowPaidReview -and $Mode -ne 'Implement'))
+    }
 }
 if ($allowCloudFallback -and $Mode -ne 'Review') { Write-Host 'Cloud fallback: enabled (one Codex implementation attempt if local work fails).' }
 Write-Host "Workflow mode: $Mode"
+if ($allowPaidReview -and $Mode -ne 'Implement') { Write-Host 'Review provider: Codex (cloud)' }
+if ($allowErrorTriage -and $Mode -ne 'Review') { Write-Host 'Error triage provider: Codex (cloud)' }
 Write-Host "Agent provider: $selectedProvider$(if ($selectedProvider -eq 'Ollama') { " ($localModel; one concurrent agent)" })"
 if ($Watch -and $DryRun) { throw 'Choose either -DryRun or -Watch.' }
 if ($Local -and $Repo) { throw 'Choose either -Local or -Repo.' }
@@ -191,7 +202,7 @@ try {
             # finish first, but do not starve local work during a hosted quota pause.
             if ($item.Kind -in 'implement','recover' -and $allowErrorTriage -and ($activeKinds -contains 'triage' -or @($queue|Where-Object Kind -eq 'triage').Count) -and !(Get-BlockingUsagePause)) { $queue.Enqueue($item); continue }
             $dir = Join-Path $run "$($item.Key)-$([guid]::NewGuid().ToString('N'))"
-            $job = Start-Job -ScriptBlock { param($scriptFile) & $scriptFile @args } -ArgumentList "$PSScriptRoot/worker.ps1",$ConfigPath,$item.Repo,$item.Number,$checkout,$dir,$cancel,$selectedProvider,$Mode,$allowCloudFallback,$allowHybridReview,$allowAutoMerge,$allowErrorTriage,$maxTriageAgents
+            $job = Start-Job -ScriptBlock { param($scriptFile) & $scriptFile @args } -ArgumentList "$PSScriptRoot/worker.ps1",$ConfigPath,$item.Repo,$item.Number,$checkout,$dir,$cancel,$selectedProvider,$Mode,$allowCloudFallback,$allowHybridReview,$allowAutoMerge,$allowErrorTriage,$maxTriageAgents,$allowPaidReview
             $active[$item.Key] = @{Job=$job; Item=$item; Dir=$dir; Start=[datetime]::UtcNow}
             Write-Host "Started $($item.Repo)#$($item.Number) | $dir"
         }

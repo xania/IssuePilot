@@ -412,8 +412,11 @@ function Get-JobPriority([string]$Kind) {
     switch ($Kind) { 'triage' { return -3 }; 'repair' { return -2 }; 'repair-recover' { return -2 }; 'cloud-review' {return -1}; 'review' {return 0}; default { return 1 } }
 }
 function Test-JobMode([string] $Kind,[string] $Mode) {
-    if ($Kind -in 'triage','repair','repair-recover') { return $selectedProvider -eq 'Ollama' -and $Mode -in 'Pipeline','Implement','All' }
-    if ($Kind -eq 'cloud-review') { return $selectedProvider -eq 'Ollama' -and $Mode -in 'Pipeline','Review','All' }
+    if ($Kind -eq 'triage') { return [bool](Get-Variable -Name AllowErrorTriage -ValueOnly -ErrorAction SilentlyContinue) -and $Mode -in 'Pipeline','Implement','All' }
+    if ($Kind -in 'repair','repair-recover') { return $Mode -in 'Pipeline','Implement','All' }
+    $paidReview = Get-Variable -Name AllowPaidReview -ErrorAction SilentlyContinue
+    if ($Kind -in 'review','cloud-review' -and $paidReview -and !$paidReview.Value) { return $false }
+    if ($Kind -eq 'cloud-review') { return $Mode -in 'Pipeline','Review','All' }
     if ($Kind -eq 'closed') { return $true } # PR lifecycle housekeeping never uses a model.
     switch ($Mode) {
         'Implement' { return $Kind -in 'implement','recover' }
@@ -455,15 +458,7 @@ function Get-JobKind($Item,$Name) {
         $record = Join-Path $locks "$key.pr"
         if ($pr -and (Test-Path $record) -and $pr.number -ne [int](Get-Content $record -Raw)) { return 'review' }
         if ($names -contains $labels.review) {
-            if ($pr -and (Get-Variable -Name AllowHybridReview -ValueOnly -ErrorAction SilentlyContinue)) {
-                $cache=Join-Path $locks "$key.local-review.json"
-                if (Test-Path -LiteralPath $cache) {
-                    try {
-                        $preliminary=Get-Content -LiteralPath $cache -Raw|ConvertFrom-Json
-                        if ($preliminary.pr -eq $pr.number -and $preliminary.sha -eq $pr.headRefOid) { return 'cloud-review' }
-                    } catch {}
-                }
-            }
+            if ($pr -and (Get-Variable -Name AllowHybridReview -ValueOnly -ErrorAction SilentlyContinue)) { return 'cloud-review' }
             return 'review'
         }
         if ($pr -and $names -contains $labels.approved) {

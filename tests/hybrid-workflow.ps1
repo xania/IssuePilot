@@ -79,7 +79,7 @@ function Invoke-Codex($Settings,$PromptText,$Sandbox,$OutputFile) {
         throw $e
     }
     if ($Sandbox -eq 'read-only') {
-        if ($selectedProvider -eq 'Codex' -and $PromptText -notmatch 'BEGIN LOCAL REVIEW') {throw 'Paid reviewer did not receive local findings'}
+        if ($selectedProvider -eq 'Codex' -and $PromptText -notmatch 'BEGIN LOCAL REVIEW|CI required checks:') {throw 'Paid reviewer did not receive review evidence'}
         $verdict=if($selectedProvider -eq 'Codex'){$script:paidReview}else{'APPROVED'}
         if($verdict -eq 'CHANGES_REQUESTED'){ $verdict,'Fix fixture source.' | Set-Content -LiteralPath $OutputFile } else { $verdict | Set-Content -LiteralPath $OutputFile }
     } else {
@@ -132,7 +132,15 @@ try {
     if ($merges -or $disposition -ne 'human-review') {throw 'Missing CI permitted merge'}
     Reset-Test 'failed-ci';$checks='failed';Invoke-HybridReview ("Review this fixture." + [Environment]::NewLine + (Get-CodingStandards)) 'head' 'base'
     if ($merges -or $disposition -ne 'human-review') {throw 'Failed CI permitted merge'}
-    'PASS: fallback, quota recovery, privacy override, local/cloud reviews, correction loop, exact-head CI merge gate'
+    foreach($provider in 'Codex','Ollama') {
+        Reset-Test "direct-$provider"; $selectedProvider=$provider
+        Invoke-HybridReview ("Review this fixture." + [Environment]::NewLine + (Get-CodingStandards)) 'head' 'base' -CloudOnly
+        if (($calls -join ',') -ne 'Codex/read-only' -or $merges -ne 1) { throw "Direct review failed for $provider" }
+        Reset-Test "direct-missing-ci-$provider"; $selectedProvider=$provider; $checks='missing'
+        Invoke-HybridReview ("Review this fixture." + [Environment]::NewLine + (Get-CodingStandards)) 'head' 'base' -CloudOnly
+        if (($calls -join ',') -ne 'Codex/read-only' -or $merges -or $disposition -ne 'human-review') { throw "Direct review ignored CI for $provider" }
+    }
+    'PASS: fallback, quota recovery, privacy override, local/cloud reviews, direct paid review for both providers, correction loop, exact-head CI merge gate'
 } finally {
     $resolved=[IO.Path]::GetFullPath($root)
     if ($resolved.StartsWith($temp,[StringComparison]::OrdinalIgnoreCase) -and ([IO.Path]::GetFileName($resolved) -match '^issuepilot-hybrid-test-[a-f0-9]{32}$')) { Remove-Item -LiteralPath $resolved -Recurse -Force }

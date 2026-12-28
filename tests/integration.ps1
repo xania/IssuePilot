@@ -215,7 +215,7 @@ try {
         $cfg | ConvertTo-Json -Depth 8 | Set-Content "$dir/config.json"
         & "$PSScriptRoot/../implement.ps1" -ConfigPath "$dir/config.json" -Repo fixture/project -IssueNumber 17
         $calls=@(Get-Content "$dir/codex17")
-        if (($calls -join ',') -ne 'Ollama/implementation,Ollama/review,Codex/review,Ollama/implementation,Ollama/review,Codex/review') { throw "Unexpected hybrid pipeline calls: $calls" }
+        if (($calls -join ',') -ne 'Ollama/implementation,Codex/review,Ollama/implementation,Codex/review') { throw "Unexpected hybrid pipeline calls: $calls" }
         if (!(Test-Path "$dir/merged17") -or (Get-Content "$dir/17") -ne 'closed') { throw 'Hybrid approved PR not merged' }
         'PASS: complete hybrid pipeline with separate correction session and gated merge'
         'implement'|Set-Content "$dir/24"
@@ -227,7 +227,7 @@ try {
         'error'|Set-Content "$dir/18"
         'error'|Set-Content "$dir/19"
         'implement'|Set-Content "$dir/20"
-        $cfg.provider='Ollama';$cfg.cloudFallback=$true;$cfg.errorTriage=$true
+        $cfg.provider=if($env:ISSUEPILOT_ERROR_PROVIDER -eq 'Codex'){'Codex'}else{'Ollama'};$cfg.cloudFallback=$true;$cfg.errorTriage=$true
         $cfg.workflowMode='Pipeline';$cfg.hybridReview=$true;$cfg.autoMerge=$true
         $cfg|ConvertTo-Json -Depth 8|Set-Content "$dir/config.json"
         & "$PSScriptRoot/../implement.ps1" -Mode Implement -ConfigPath "$dir/config.json" -Repo fixture/project
