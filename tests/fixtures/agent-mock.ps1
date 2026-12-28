@@ -90,7 +90,7 @@ if ($id -in '15','16') {
     $phase = if ($args -contains 'read-only') { 'review' } else { 'implementation' }
     "$phase $([DateTimeOffset]::UtcNow.ToUnixTimeSeconds())" | Add-Content "$env:FIXTURE/codex$id"
 }
-if ($id -eq '8') {
+if ($id -in '8','22') {
     'pending work' | Set-Content 'unpublished.txt'
     'BLOCKED' | Set-Content $file
     exit 0

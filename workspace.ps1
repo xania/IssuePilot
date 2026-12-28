@@ -27,6 +27,10 @@ function Open-IssueWorktree {
         throw "Issue branch already checked out outside the managed workspace: $path"
     }
     if (-not $path) {
+        # Never overwrite a retained checkout that does not point at this branch.
+        if (Test-Path -LiteralPath (Join-Path $DefaultPath '.git')) {
+            throw "Retained worktree at $DefaultPath is not registered on $BranchName. Inspect it before retrying; no files were removed."
+        }
         $path = $DefaultPath
         $null = New-Item -ItemType Directory -Path (Split-Path -Parent $path) -Force
         $add = $git + @('worktree','add')
@@ -36,7 +40,8 @@ function Open-IssueWorktree {
             $null = Invoke-Checked git ($add + @('-b',$BranchName,$path,"refs/remotes/origin/$BranchName"))
         }
     }
-    if ((Invoke-Checked git @('-C',$path,'symbolic-ref','HEAD')) -cne $ref) {
+    $dir = Invoke-Checked git @('-C',$path,'rev-parse','--path-format=absolute','--git-common-dir')
+    if ($dir -ne $commonDir -or (Invoke-Checked git @('-C',$path,'symbolic-ref','HEAD')) -cne $ref) {
         throw "Unexpected branch in $path."
     }
     if ($remote -and $localTip) {
@@ -61,16 +66,43 @@ function Save-IssueChanges([string] $Message) {
     }
 }
 
-function Remove-IssueWorktree {
-    if (-not $worktree -or [IO.Path]::GetFullPath($worktree) -ne [IO.Path]::GetFullPath($managedPath) -or
-        [IO.Path]::GetFullPath($worktree) -eq [IO.Path]::GetFullPath($local)) { return }
-    if ($stage -eq 'commit') {
-        Write-Warning "Commit did not finish. Worktree retained at $worktree."
-        return
+function Write-LocalCleanupWarning([string] $Message) {
+    $message = "Local cleanup: $Message"
+    # Diagnostics are best-effort as well: never replace the task's real outcome.
+    try { Add-Content -LiteralPath $script:LogFile -Value $message -ErrorAction Stop } catch {}
+    Write-Warning $message -WarningAction Continue
+}
+
+function Remove-WorktreeSafely([string] $Path) {
+    try {
+        # Normal Git removal only. A worktree with submodules or pending edits
+        # may be intentionally retained; never force removal or delete its files.
+        $null = Invoke-Checked git @('-C',$local,'worktree','remove',$Path)
+        Write-Host "Removed worktree: $Path"
+        return $true
+    } catch {
+        Write-LocalCleanupWarning "Worktree retained at ${Path}: $_"
+        return $false
     }
-    Save-IssueChanges "Save pending work for issue #$n"
-    $null = Invoke-Checked git @('-C',$local,'worktree','remove',$worktree)
-    Write-Host "Removed worktree: $worktree"
+}
+
+function Remove-IssueWorktree([switch] $SavePending) {
+    if (-not $worktree) { return $false }
+    try {
+        if ([IO.Path]::GetFullPath($worktree) -ne [IO.Path]::GetFullPath($managedPath) -or
+            [IO.Path]::GetFullPath($worktree) -eq [IO.Path]::GetFullPath($local)) { return $false }
+        if ($stage -eq 'commit') {
+            Write-LocalCleanupWarning "Commit did not finish. Worktree retained at $worktree."
+            return $false
+        }
+        # The success path has already committed/published the task. Don't create
+        # extra commits during cleanup; normal Git removal protects dirty files.
+        if ($SavePending) { Save-IssueChanges "Save pending work for issue #$n" }
+        return (Remove-WorktreeSafely $worktree)
+    } catch {
+        Write-LocalCleanupWarning "Could not preserve pending work. Worktree retained at ${worktree}: $_"
+        return $false
+    }
 }
 
 function Get-RepositoryLabels {
@@ -157,9 +189,13 @@ function Sync-Repository {
 function Remove-PublishedBranch {
     # Only remove a managed tip that is still exactly the commit we pushed.
     if (!$published -or $worktree -or !$local) { return }
-    $remoteTip = Invoke-Checked git @('-C',$local,'ls-remote','--heads','origin',"refs/heads/$branch")
-    $checkedOut = Invoke-Checked git @('-C',$local,'for-each-ref','--format=%(worktreepath)',"refs/heads/$branch")
-    if (!$checkedOut -and $remoteTip -and ($remoteTip -split '\s+')[0] -eq $published) {
-        $null = Invoke-Checked git @('-C',$local,'update-ref','-d',"refs/heads/$branch",$published)
+    try {
+        $remoteTip = Invoke-Checked git @('-C',$local,'ls-remote','--heads','origin',"refs/heads/$branch")
+        $checkedOut = Invoke-Checked git @('-C',$local,'for-each-ref','--format=%(worktreepath)',"refs/heads/$branch")
+        if (!$checkedOut -and $remoteTip -and ($remoteTip -split '\s+')[0] -eq $published) {
+            $null = Invoke-Checked git @('-C',$local,'update-ref','-d',"refs/heads/$branch",$published)
+        }
+    } catch {
+        Write-LocalCleanupWarning "Published branch $branch retained: $_"
     }
 }

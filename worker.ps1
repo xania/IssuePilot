@@ -18,6 +18,7 @@ $managedPath = Join-Path $state "worktrees/$($repo.Replace('/','_'))/issue-$n"
 $local = $worktree = $pr = $published = $null
 $stage = 'claim'
 $claimed = $false
+$implementationFinalized = $false
 $script:claimedHandoffs=@()
 $workflowSlot=$null
 
@@ -219,7 +220,8 @@ Follow with a concise public Markdown review including evidence, file locations 
             'HUMAN_REVIEW' { Request-Human "Human decision required. Please see the review on $($pr.url)." }
         }
     } finally {
-        $null = Invoke-Checked git @('-C',$local,'worktree','remove',$reviewTree)
+        $null = Remove-WorktreeSafely $reviewTree
+        $worktree = $null
     }
 }
 
@@ -307,6 +309,7 @@ try {
             Complete-AgentHandoffs 'done'
             Close-CompletedIssue $n
             $null = Invoke-Checked gh @('issue','edit',"$n",'-R',$repo,'--remove-label',$labels.inProgress)
+            $implementationFinalized = $true
             return
         }
         if ($diff.Trim()) {
@@ -323,9 +326,12 @@ try {
         }
         Complete-AgentHandoffs 'done'
         Set-IssueStatus $labels.review '5319E7'
-        Remove-IssueWorktree
+        $implementationFinalized = $true
+        # Cleanup is not publication. A retained tree must not undo the review label
+        # or cause the finally block to try removal again.
+        $removed = Remove-IssueWorktree
         $worktree = $null
-        Remove-PublishedBranch
+        if ($removed) { Remove-PublishedBranch }
     }
     $stage = 'link verification'
     try { $linked = Confirm-ClosingLink $pr }
@@ -371,10 +377,14 @@ try {
     throw "$repo#$n stopped during $stage. $failure See $script:LogFile"
 } finally {
     try {
-        Remove-IssueWorktree
-        if ($claimed -and (Test-Path $marker)) {
-            $current = Get-Issue $n
-            if ($labels.inProgress -notin @($current.labels | ForEach-Object { $_.name })) { Remove-Item -LiteralPath $marker }
+        $null = Remove-IssueWorktree -SavePending:(-not $implementationFinalized)
+        try {
+            if ($claimed -and (Test-Path $marker)) {
+                $current = Get-Issue $n
+                if ($labels.inProgress -notin @($current.labels | ForEach-Object { $_.name })) { Remove-Item -LiteralPath $marker }
+            }
+        } catch {
+            Write-LocalCleanupWarning "Could not clear the issue marker: $_"
         }
     } finally { if($workflowSlot){$workflowSlot.Dispose()}; $issueLock.Dispose() }
 }

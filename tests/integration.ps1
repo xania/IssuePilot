@@ -234,6 +234,33 @@ try {
         if($handoff.Count -ne 1 -or $handoff[0].body -notmatch 'state=done'){throw 'Repair did not produce exactly one completed comment'}
         'PASS: cloud error triage, prioritized local repair, human decision, completed handoff comment'
     }
+    # A PR that was published successfully must retain its review status even
+    # when a normal git worktree removal refuses the repository's submodules.
+    $cfg.provider='Codex';$cfg.cloudFallback=$false;$cfg.errorTriage=$false
+    $cfg.hybridReview=$false;$cfg.autoMerge=$false;$cfg.workflowMode='Implement'
+    $cfg|ConvertTo-Json -Depth 8|Set-Content "$dir/config.json"
+    'implement'|Set-Content "$dir/21"
+    & "$PSScriptRoot/../implement.ps1" -Mode Implement -ConfigPath "$dir/config.json" -Repo fixture/project -IssueNumber 21
+    if ($LASTEXITCODE -ne 0 -or (Get-Content "$dir/21") -ne 'agent-review' -or !(Test-Path "$dir/pr21")) {throw 'Cleanup failure incorrectly overrode publication'}
+    $retained=Join-Path $dir '.readypilot/worktrees/fixture_project/issue-21'
+    if (!(Test-Path (Join-Path $retained 'file21')) -or @(Get-Content "$dir/cleanup-attempts21").Count -ne 1) {throw 'Published worktree not safely retained exactly once'}
+    & "$PSScriptRoot/../implement.ps1" -Mode Review -ConfigPath "$dir/config.json" -Repo fixture/project -IssueNumber 21
+    if ($LASTEXITCODE -ne 0 -or (Get-Content "$dir/21") -ne 'agent-approved' -or @(Get-Content "$dir/cleanup-attempts21").Count -ne 2) {throw 'Review cleanup failure overrode review outcome'}
+    # Resume the same retained issue branch, not a second clone or PR, then
+    # allow normal cleanup to succeed.
+    'implement'|Set-Content "$dir/21"; 'ok'|Set-Content "$dir/allow-cleanup21"
+    & "$PSScriptRoot/../implement.ps1" -Mode Implement -ConfigPath "$dir/config.json" -Repo fixture/project -IssueNumber 21
+    if ($LASTEXITCODE -ne 0 -or (Get-Content "$dir/21") -ne 'agent-review' -or (Test-Path $retained)) {throw 'Retained branch did not resume and clean up safely'}
+    'implement'|Set-Content "$dir/22"
+    & "$PSScriptRoot/../implement.ps1" -Mode Implement -ConfigPath "$dir/config.json" -Repo fixture/project -IssueNumber 22
+    if ($LASTEXITCODE -ne 1 -or (Get-Content "$dir/22") -ne 'error' -or (Test-Path "$dir/pr22")) {throw 'Cleanup failure masked actual implementation failure'}
+    $retainedFailure=Join-Path $dir '.readypilot/worktrees/fixture_project/issue-22'
+    if (!(Test-Path (Join-Path $retainedFailure 'unpublished.txt')) -or @(Get-Content "$dir/cleanup-attempts22").Count -ne 1) {throw 'Failed worktree or original pending work was lost'}
+    'implement'|Set-Content "$dir/23"
+    & "$PSScriptRoot/../implement.ps1" -Mode Implement -ConfigPath "$dir/config.json" -Repo fixture/project -IssueNumber 23
+    if ($LASTEXITCODE -ne 0 -or (Get-Content "$dir/23") -ne 'agent-review' -or !(Test-Path "$dir/pr23")) {throw 'Published branch cleanup failure overrode publication'}
+    if (!(& $env:REAL_GIT -C "$dir/clones/fixture/project" branch --list 'readypilot/issue-23')) {throw 'Failed published branch cleanup lost local branch'}
+    'PASS: cleanup errors remain local warnings; published/review outcomes preserved; retained branch retried; real failure remains error'
     'PASS'
 } finally { Pop-Location }
 if ($dir.StartsWith((Join-Path ([IO.Path]::GetTempPath()) 'issuepilot-')) -and (Resolve-Path -LiteralPath $dir).Path -eq $dir) {

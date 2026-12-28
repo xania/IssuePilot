@@ -98,7 +98,7 @@ For HUMAN_REVIEW give a short public-safe explanation of the specific action the
         Add-Content -LiteralPath $script:LogFile -Value "Cloud error triage failed: $_"
         Request-Human 'Cloud error triage could not complete. Check the local triage report and logs before retrying.'
     } finally {
-        if($checkoutReady){$null=Invoke-Checked git @('-C',$local,'worktree','remove',$triageTree)}
+        if($checkoutReady){$null=Remove-WorktreeSafely $triageTree}
         $worktree=$null
     }
 }

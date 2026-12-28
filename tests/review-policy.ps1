@@ -1,5 +1,6 @@
 $ErrorActionPreference = 'Stop'
 . (Join-Path $PSScriptRoot '../review-policy.ps1')
+. (Join-Path $PSScriptRoot '../workspace.ps1')
 foreach ($case in @(
     @('', 'INVALID'), @('COMPLETE', 'INVALID'), @('approved', 'INVALID'),
     @('CHANGES_REQUESTED', 'CHANGES_REQUESTED'),
@@ -30,6 +31,7 @@ function Invoke-Checked($File,$Arguments) {
     if ($File -eq 'git') {
         if ('merge-base' -in $Arguments) { return 'base-sha' }
         if ('--name-status' -in $Arguments) { return 'M src/File.cs' }
+        if ('worktree' -in $Arguments -and 'remove' -in $Arguments -and $script:failCleanup) { throw 'Mock git worktree remove error' }
         return
     }
     if ($File -eq 'gh' -and 'view' -in $Arguments) { return '{"headRefOid":"head-sha","state":"OPEN","number":1,"url":"https://example.invalid/pr/1"}' }
@@ -44,6 +46,7 @@ function Invoke-Codex($Settings,$PromptText,$Sandbox,$OutputFile) {
     if ($Sandbox -ne 'read-only') { throw 'Review sandbox changed' }
     if ($selectedProvider -eq 'Ollama' -and $PromptText -notmatch 'Do not execute builds, tests, package restores') { throw 'Local prompt missing constraints' }
     if ($script:case -eq 'TIMEOUT') { throw [TimeoutException]::new('Mock timeout') }
+    if ($script:case -eq 'FAIL') { throw 'Actual review failed' }
     if ($script:case -eq 'MISSING') { return }
     [IO.File]::WriteAllText($OutputFile,$script:case)
 }
@@ -58,6 +61,7 @@ $key='fixture'
 $cancel=Join-Path $root 'cancel'
 $script:LogFile=Join-Path $root 'run.log'
 try {
+    $script:failCleanup=$false
     foreach ($c in @(
         @{provider='Ollama';response='MISSING';expected='human-review'},
         @{provider='Ollama';response='TIMEOUT';expected='human-review'},
@@ -75,7 +79,16 @@ try {
         if ($c.provider -eq 'Ollama' -and $c.response -eq 'APPROVED' -and $script:posted -notmatch '^HUMAN_REVIEW') { throw 'Unverified results were published as approved' }
         if ($c.response -in 'MISSING','TIMEOUT','COMPLETE' -and $script:reason -notmatch 'Existing draft') { throw 'Existing draft not preserved in human-review reason' }
     }
-    'PASS: real review function, six mocked dispositions, sandbox retained'
+    $script:failCleanup=$true
+    $selectedProvider='Codex'; $script:case='APPROVED'; $script:status=''
+    $runDir=Join-Path $root ([guid]::NewGuid().ToString('N')); $null=New-Item -ItemType Directory -Path $runDir
+    Invoke-Review
+    if ($script:status -ne 'agent-approved') { throw 'Successful review outcome lost during cleanup' }
+    $script:case='FAIL'; $script:status=''
+    $runDir=Join-Path $root ([guid]::NewGuid().ToString('N')); $null=New-Item -ItemType Directory -Path $runDir
+    $message=''; try { Invoke-Review } catch { $message=$_.Exception.Message }
+    if ($message -ne 'Actual review failed') { throw "Cleanup masked genuine review failure: $message" }
+    'PASS: real review function, six mocked dispositions, cleanup outcome isolation, sandbox retained'
 } finally {
     $temp = [IO.Path]::GetFullPath([IO.Path]::GetTempPath()).TrimEnd([IO.Path]::DirectorySeparatorChar) + [IO.Path]::DirectorySeparatorChar
     $resolved=[IO.Path]::GetFullPath($root)
