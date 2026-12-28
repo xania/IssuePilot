@@ -1,0 +1,27 @@
+# Exercise the normal dispatcher entry point without network or model calls.
+$ErrorActionPreference='Stop'
+$dir=Join-Path ([IO.Path]::GetTempPath()) ("issuepilot-conflict-queue-"+[guid]::NewGuid().ToString('N'))
+$env:FIXTURE=$dir
+$null=New-Item -ItemType Directory $dir
+$cfg=Get-Content "$PSScriptRoot/../implement.example.json" -Raw | ConvertFrom-Json
+$cfg.provider='Codex';$cfg.cloneRoot="$dir/clones";$cfg.stateDirectory="$dir/state";$cfg.owners=@('fixture')
+$cfg | ConvertTo-Json -Depth 8 | Set-Content "$dir/config.json"
+'agent-review','implement','human-review','agent-approved','changes-requested','agent-review','implement' | ForEach-Object -Begin {$i=0} -Process { $i++; $_ | Set-Content "$dir/$i" }
+foreach ($id in 1,3,4,5,6,7) {
+    $mergeable=if ($id -eq 6) {'UNKNOWN'} elseif ($id -eq 5) {'MERGEABLE'} else {'CONFLICTING'}
+    @{number=$id;body="Closes #$id";state='OPEN';headRefOid='a';baseRefName='main';headRefName="readypilot/issue-$id";url="pr$id";isCrossRepository=$false;mergeable=$mergeable} | ConvertTo-Json -Compress | Set-Content "$dir/pr$id"
+}
+# Function resolution is inherited by implement.ps1 (no external gh here).
+function gh { & "$PSScriptRoot/fixtures/gh.ps1" @args }
+$before=Get-ChildItem -LiteralPath $dir -File | Get-FileHash
+$output=(& "$PSScriptRoot/../implement.ps1" -ConfigPath "$dir/config.json" -Repo fixture/project -Mode Pipeline -DryRun 6>&1 | Out-String)
+Write-Host $output
+$lines=$output -split '\r?\n'
+$conflict1=[array]::FindIndex([string[]]$lines,[Predicate[string]]{param($x)$x -match 'merge-conflict fixture/project#1\b'})
+$conflict4=[array]::FindIndex([string[]]$lines,[Predicate[string]]{param($x)$x -match 'merge-conflict fixture/project#4\b'})
+$implementation=[array]::FindIndex([string[]]$lines,[Predicate[string]]{param($x)$x -match 'implement fixture/project#2\b'})
+if ($conflict1 -lt 0 -or $conflict4 -lt 0 -or $implementation -lt 0 -or $conflict1 -ge $implementation -or $conflict4 -ge $implementation) { throw 'Dispatcher did not prioritize conflicts.' }
+if ($output -match 'merge-conflict fixture/project#(3|5|6|7)\b') { throw 'Held, unknown, non-conflicting, or blocked issue was queued.' }
+$after=Get-ChildItem -LiteralPath $dir -File | Get-FileHash
+if (Compare-Object $before $after -Property Hash,Path) { throw 'Dry run mutated fixture issues.' }
+'PASS: real dispatcher dry run prioritizes confirmed conflicts, ignores holds and other blockers, no issue mutation.'

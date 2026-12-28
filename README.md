@@ -90,3 +90,27 @@ Run `pwsh -NoProfile -File tests/windows-sandbox.ps1` for mock-only native sandb
 Run `pwsh -NoProfile -File tests/coding-standards.ps1` when changing the schema or renderer; it verifies rule data edits/additions and rejection of invalid data before work starts.
 
 Run `pwsh -NoProfile -File tests/integration.ps1` in a separate process. It uses a temporary local Git remote and substitutes GitHub and Codex commands. Run `pwsh -NoProfile -File tests/worktree-cleanup.ps1` for the real-Git submodule and retained-worktree regression; it uses only disposable local repositories.
+
+### Prioritized merge-conflict repair
+
+In Implement, All, and Pipeline mode, a confirmed GitHub conflict on a managed,
+in-scope PR is queued ahead of ordinary implementation (after error triage and
+repair). The dispatcher uses the existing exclusive implementation slot. It
+does not treat unknown mergeability or other merge blockers as a conflict.
+Human-review holds and open dependencies continue to apply.
+
+Git first integrates the current target commit in an isolated worktree. Only
+if the merge has actual unresolved files does IssuePilot invoke the configured
+local Ollama model, in a fresh bounded workspace-write session, even if Codex
+is the implementation provider. Both the sandbox and local model must be ready;
+there is no cloud fallback for this operation. The model cannot publish the
+result. IssuePilot checks the conflict set, exact merge parents, current PR
+head/base, issue status and dependencies before a normal push to the existing
+PR. Existing pending implementation remains queued rather than being declared
+complete by a conflict repair. CI and ordinary review/merge gates still apply.
+
+Failed or interrupted conflict repairs retain their isolated worktree and log.
+An unchanged interrupted attempt will require human review rather than another
+model call. Inspect retained work before clearing the per-issue
+`merge-conflict.json` attempt record for a deliberate retry. Never force-delete
+or force-push a conflict repair.

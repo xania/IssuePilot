@@ -200,7 +200,7 @@ try {
             if (!(Test-JobCapacity $item.Kind $activeKinds $selectedProvider $cfg.maxAgents $maxTriageAgents)) { $queue.Enqueue($item); continue }
             # Ready repair work outranks ordinary implementation. Let short-lived triage
             # finish first, but do not starve local work during a hosted quota pause.
-            if ($item.Kind -in 'implement','recover' -and $allowErrorTriage -and ($activeKinds -contains 'triage' -or @($queue|Where-Object Kind -eq 'triage').Count) -and !(Get-BlockingUsagePause)) { $queue.Enqueue($item); continue }
+            if ($item.Kind -in 'implement','recover','merge-conflict' -and $allowErrorTriage -and ($activeKinds -contains 'triage' -or @($queue|Where-Object Kind -eq 'triage').Count) -and !(Get-BlockingUsagePause)) { $queue.Enqueue($item); continue }
             $dir = Join-Path $run "$($item.Key)-$([guid]::NewGuid().ToString('N'))"
             $job = Start-Job -ScriptBlock { param($scriptFile) & $scriptFile @args } -ArgumentList "$PSScriptRoot/worker.ps1",$ConfigPath,$item.Repo,$item.Number,$checkout,$dir,$cancel,$selectedProvider,$Mode,$allowCloudFallback,$allowHybridReview,$allowAutoMerge,$allowErrorTriage,$maxTriageAgents,$allowPaidReview
             $active[$item.Key] = @{Job=$job; Item=$item; Dir=$dir; Start=[datetime]::UtcNow}
