@@ -1,6 +1,6 @@
 {
   "baseBranch": null,
-  "provider": "Ollama",
+  "provider": "Codex",
   "windowsSandbox": null,
   "cloudFallback": false,
   "errorTriage": false,
@@ -9,6 +9,7 @@
   "hybridReview": false,
   "autoMerge": false,
   "ollamaModel": "issuepilot-qwen3:4b",
+  "ollamaMergeConflictModel": null,
   "stateDirectory": ".readypilot",
   "labels": {
     "implement": "implement",
@@ -34,6 +35,7 @@
       "model": null,
       "reasoningEffort": "high"
     },
+    "triage": null,
     "maxFallbackAttempts": 1
   },
   "owners": [

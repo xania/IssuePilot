@@ -6,6 +6,7 @@ $dir=Join-Path ([IO.Path]::GetTempPath()) ('issuepilot-conflict-test-'+[guid]::N
 $null=New-Item -ItemType Directory $dir
 $ConfigPath=Join-Path $dir 'config.json'
 $testCfg=Get-Content "$PSScriptRoot/../implement.example.json" -Raw | ConvertFrom-Json
+$testCfg.ollamaModel='fixture-implementation:27b';$testCfg.ollamaMergeConflictModel='fixture-conflict:4b'
 $testCfg.provider='Codex';$testCfg.owners=@('fixture');$testCfg.cloneRoot="$dir/clones";$testCfg.stateDirectory="$dir/state"
 $testCfg|ConvertTo-Json -Depth 9|Set-Content $ConfigPath
 . "$PSScriptRoot/../common.ps1"
@@ -21,7 +22,7 @@ function Test-Cancellation {}
 function Test-RecordedProcess($Path) { return $false }
 function Test-PendingErrorRepair($Key) { return $false }
 function Test-UnresolvedLocalVerificationFailure($Path) { return $false }
-function Assert-LocalModelReady { Assert-True ($selectedProvider -eq 'Ollama') 'Local readiness used wrong provider' }
+function Assert-LocalModelReady { Assert-True ($selectedProvider -eq 'Ollama' -and $localModel -ceq 'fixture-conflict:4b') 'Local readiness used wrong provider/model' }
 function Assert-LocalSandboxReady { Assert-True ($selectedProvider -eq 'Ollama') 'Local sandbox used wrong provider' }
 function Get-OpenPR($Name,$Number) { return $script:prFixture }
 function Get-TrackedPR($Name,$Number) { return $script:prFixture }
@@ -48,6 +49,8 @@ function Invoke-Checked([string]$File,[string[]]$Arguments) {
 function Invoke-Codex($Settings,$PromptText,$Sandbox,$OutputFile) {
     $script:agentCalls++
     Assert-True ($selectedProvider -eq 'Ollama') 'Paid implementation provider leaked into repair'
+    $arguments=Get-AgentArguments $Settings $Sandbox $OutputFile $worktree
+    Assert-True ($arguments[[array]::IndexOf($arguments,'--model')+1] -ceq 'fixture-conflict:4b' -and '--oss' -in $arguments) 'Conflict invocation used wrong phase model/provider'
     Assert-True ($Sandbox -eq 'workspace-write') 'Incorrect sandbox'
     Assert-True ($PromptText -match 'conflict.txt') 'Missing conflict context'
     if ($script:scenario -eq 'human') { 'REVIEW'|Set-Content $OutputFile; return }
@@ -96,6 +99,7 @@ try {
     $prFixture.isCrossRepository=$false;$issue.labels[0].name=$labels.human;Assert-True (!(Get-JobKind $issue $repo)) 'Human hold'
     $issue.labels[0].name=$labels.review
     Invoke-MergeConflictRepair
+    Assert-True ($selectedProvider -eq 'Codex' -and $localModel -ceq 'fixture-implementation:27b') 'Conflict model leaked outside its local invocation'
     Assert-True ($script:agentCalls -eq 1 -and $script:status -eq $labels.review) "Expected one local repair, got $script:agentCalls / $script:status / $script:humanReason"
     Assert-True ((Invoke-Checked git @('-C',$remote,'show','readypilot/issue-1:conflict.txt')) -eq 'base and topic') 'Resolved content not pushed'
     Assert-True ((Invoke-Checked git @('-C',$remote,'show','-s','--format=%P','readypilot/issue-1')) -eq "$($prFixture.headRefOid) $($prFixture.baseRefOid)") 'Bad parents'

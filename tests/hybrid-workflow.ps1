@@ -22,7 +22,7 @@ $repo='fixture/project'
 $n=36
 $branch='readypilot/issue-36'
 $pr=[pscustomobject]@{number=44;url='https://example.invalid/pr/44';headRefOid='head';baseRefName='main'}
-$cfg=@{codex=@{implementation=@{};fallback=@{model=$null};review=@{};maxFallbackAttempts=1}}
+$cfg=@{codex=@{implementation=@{model='fixture-implementation'};fallback=@{model='fixture-fallback'};review=@{model='fixture-review'};maxFallbackAttempts=1}}
 $labels=@{human='human-review';implement='implement';approved='agent-approved'}
 $cancel=Join-Path $root 'cancel'
 $issue=@{title='Fixture';body='Do the task and verify with tests.'}
@@ -71,6 +71,8 @@ function Claim-AgentHandoffs($Kind,$Sha,$Pull,$ExpectedId,[switch]$Resume) {
 }
 function Invoke-Codex($Settings,$PromptText,$Sandbox,$OutputFile) {
     if (@([regex]::Matches($PromptText, [regex]::Escape((Get-CodingStandards)))).Count -ne 1) { throw 'Shared coding standard missing or duplicated in hybrid prompt' }
+    $expectedModel=if($Sandbox -eq 'read-only'){'fixture-review'}elseif($selectedProvider -eq 'Ollama'){'fixture-implementation'}else{'fixture-fallback'}
+    if($Settings.model -cne $expectedModel){throw "Wrong phase settings: expected $expectedModel, got $($Settings.model)"}
     $script:calls+= "$selectedProvider/$Sandbox"
     if ($selectedProvider -eq 'Codex' -and $script:quotaOnce) {
         $script:quotaOnce=$false

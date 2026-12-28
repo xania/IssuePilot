@@ -7,6 +7,33 @@ function Get-ConfiguredWindowsSandbox($Config) {
     return $Config.windowsSandbox
 }
 
+function Get-ConfiguredTriageSettings($Config) {
+    # Old configurations used the review settings for error triage. A separate
+    # object overrides them; omitted fields inherit, explicit null uses the CLI default.
+    $review = $Config.codex.review
+    if (!$Config.codex.PSObject.Properties['triage'] -or $null -eq $Config.codex.triage) { return $review }
+    $triage = $Config.codex.triage
+    if ($triage -isnot [pscustomobject]) { throw 'codex.triage must be null or an object.' }
+    $settings = @{}
+    foreach ($field in 'model','reasoningEffort') {
+        $value = if ($triage.PSObject.Properties[$field]) { $triage.$field } else { $review.$field }
+        if ($null -ne $value -and ($value -isnot [string] -or [string]::IsNullOrWhiteSpace($value) -or $value -match '[\r\n]')) {
+            throw "codex.triage.$field must be null or a nonempty string."
+        }
+        $settings[$field] = $value
+    }
+    return [pscustomobject]$settings
+}
+
+function Get-ConfiguredMergeConflictModel($Config,[string] $ImplementationModel) {
+    if (!$Config.PSObject.Properties['ollamaMergeConflictModel'] -or $null -eq $Config.ollamaMergeConflictModel) { return $ImplementationModel }
+    $model = $Config.ollamaMergeConflictModel
+    if ($model -isnot [string] -or $model -notmatch '^[A-Za-z0-9][A-Za-z0-9_.:/-]*$' -or $model -match '(?i)(:cloud$|-cloud$)') {
+        throw 'ollamaMergeConflictModel must be null or a local Ollama model name, not a cloud model.'
+    }
+    return $model
+}
+
 function Get-WindowsSandboxArguments([string] $ProviderName) {
     if (!$IsWindows) { return }
     if ($windowsSandbox) { return @('-c',('windows.sandbox="' + $windowsSandbox + '"')) }
@@ -42,6 +69,8 @@ $requestedProvider = Get-Variable -Name Provider -ValueOnly -ErrorAction Silentl
 $selectedProvider = if ($requestedProvider) { [string]$requestedProvider } elseif ($cfg.PSObject.Properties['provider']) { [string]$cfg.provider } else { 'Codex' }
 if ($selectedProvider -notin 'Codex','Ollama') { throw 'Provider must be Codex or Ollama.' }
 $localModel = if ($cfg.PSObject.Properties['ollamaModel']) { [string]$cfg.ollamaModel } else { 'issuepilot-qwen3:4b' }
+$mergeConflictModel = Get-ConfiguredMergeConflictModel $cfg $localModel
+$triageSettings = Get-ConfiguredTriageSettings $cfg
 if ($selectedProvider -eq 'Ollama') {
     if ($localModel -notmatch '^[A-Za-z0-9][A-Za-z0-9_.:/-]*$' -or $localModel -match '(?i)(:cloud$|-cloud$)') { throw 'Configure an installed local Ollama model, not a cloud model.' }
     # The laptop has one small GPU; do not compete for VRAM.

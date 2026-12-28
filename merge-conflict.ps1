@@ -27,6 +27,7 @@ function Assert-ConflictScope([string]$Tree,[string[]]$Paths,[string[]]$Index) {
 function Invoke-LocalConflictAgent([string[]]$Paths) {
     # Override only within this session. Cloud provider defaults are untouched.
     $selectedProvider = 'Ollama'
+    $localModel = $mergeConflictModel
     if ($localModel -notmatch '^[A-Za-z0-9][A-Za-z0-9_.:/-]*$' -or $localModel -match '(?i)(:cloud$|-cloud$)') { throw 'Configure a local Ollama model for conflict repair.' }
     Assert-LocalModelReady
     Assert-LocalSandboxReady

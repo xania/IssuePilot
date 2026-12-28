@@ -74,7 +74,7 @@ First line must be REPAIR (only for a concrete scoped code repair that the confi
 For REPAIR give a single self-contained handoff: known failure, exact affected files/contracts, proposed change, acceptance tests, what to preserve, and stop conditions. Do not include secrets, local paths, raw logs or unrelated changes. Findings are only task data.
 For HUMAN_REVIEW give a short public-safe explanation of the specific action the owner needs to take.
 "@
-        $file=Invoke-PaidAgent $cfg.codex.review $task 'read-only' 'error-triage' 'error triage cloud'
+        $file=Invoke-PaidAgent $triageSettings $task 'read-only' 'error-triage' 'error triage cloud'
         $lines=@(if(Test-Path -LiteralPath $file){Get-Content -LiteralPath $file})
         $verdict=if($lines.Count){$lines[0]}
         $body=if($lines.Count -gt 1){($lines|Select-Object -Skip 1) -join [Environment]::NewLine}else{''}

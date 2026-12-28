@@ -13,7 +13,7 @@ Run `pwsh -File C:\dev\IssuePilot\implement.ps1 -DryRun` or use the installed `i
 | `implement -DryRun` | Preview the ordered queue and blocked issues without cloning, starting workers or changing GitHub |
 | `implement` | Implement queued issues; stop after publishing draft PRs |
 | `implement -Mode Review -Provider Codex` | Review queued PRs with cloud Codex; do not implement issues |
-| `implement -Mode Review -Provider Ollama` | Review queued PRs locally (static review only; runtime verification remains manual) |
+| `implement -Mode Review -Provider Ollama` | Review queued PRs with the independently configured cloud Codex model; does not implement issues |
 | `implement -Mode All` | Explicitly run both phases in the same invocation |
 | `implement -Watch` | Rescan every 60 seconds and fill free slots from the queue |
 | `implement -Local` | Use the current Git checkout's GitHub origin |
@@ -38,7 +38,7 @@ Apply `implement` to a trusted, approved issue. Use `agent-review` to request an
 
 The issue and repository guidance determine what to do and how to check it. The shared rules in `coding-standards.json` are validated and rendered by `review-policy.ps1` into every implementation and review prompt, including corrections and cloud fallback. All coding standards are hard rules. Currently they require function composition rather than needless implicit or explicit dependencies solely to hand a result off, and prohibit new global/shared mutable state without explicit human approval. Necessary dependencies for a function's own purpose and intentional orchestration remain valid. A mandatory workflow envelope applies to every rule: inability to comply means implementation returns `REVIEW`, not `NEEDS_CLOUD` or `COMPLETE`; confirmed violations or unapproved exceptions require `HUMAN_REVIEW` from the reviewer. Ordinary non-policy defects use `CHANGES_REQUESTED`. Only an explicit owner decision can approve a specific exception. No toolchain or verification sequence is assumed. A completed task without a diff or open PR closes as completed. An implementation needing human input posts its question and keeps the issue open. Errors are isolated to their worker.
 
-When changes are published, the worker creates or reuses a draft PR, applies `agent-review`, verifies the closing link and returns in the default implementation mode. A separate `-Mode Review -Provider Codex` invocation starts the independent read-only review session; `-Mode All` preserves the combined flow. Select `-Provider Codex` explicitly for hosted inference. Without it, the configured provider is used. The reviewer examines the PR commit in a separate detached worktree, comments on the PR and sets the outcome label. A review-only job finds an open PR by the issue branch or GitHub's linked closing PRs. A missing PR goes to `human-review`. New commits invalidate approval on the next scan. IssuePilot never merges a PR.
+When changes are published, the worker creates or reuses a draft PR, applies `agent-review`, verifies the closing link and returns in the default implementation mode. A separate `-Mode Review -Provider Codex` invocation starts the independent read-only review session; `-Mode All` preserves the combined flow. `-Provider Codex` or `-Provider Ollama` chooses the implementation provider. Without an override, the configured provider is used (Codex by default). Reviews use their independent hosted model regardless of implementation provider. The reviewer examines the PR commit in a separate detached worktree, comments on the PR and sets the outcome label. A review-only job finds an open PR by the issue branch or GitHub's linked closing PRs. A missing PR goes to `human-review`. New commits invalidate approval on the next scan. Automatic merging is disabled by default; it can be explicitly enabled in Pipeline mode subject to the CI and exact-head gates.
 
 ### Pull request lifecycle
 
@@ -69,6 +69,20 @@ Verify device and policy compatibility before switching: consult the [official W
 
 ## Configuration and recovery
 
+### Model selection by phase
+
+Edit `implement.local.json` while the dispatcher is stopped. The model settings are independent; they do not change which phases are enabled, workflow permissions, context isolation or merge gates.
+
+| Phase | Provider | Model settings |
+| --- | --- | --- |
+| Implementation, review corrections and error repair | `provider` (`Codex` by default; `Ollama` selectable via configuration or `-Provider`) | `codex.implementation.model` / `.reasoningEffort` for Codex; `ollamaModel` for Ollama |
+| Independent review | Codex (cloud) | `codex.review.model` / `.reasoningEffort` |
+| Error triage | Codex (cloud, read-only) | `codex.triage.model` / `.reasoningEffort` |
+| Implementation fallback | Codex (cloud) | `codex.fallback.model` / `.reasoningEffort` |
+| Merge-conflict repair | Ollama (local only) | `ollamaMergeConflictModel` |
+
+A `null` Codex model uses the CLI's configured default; use a model identifier available in your Codex account to override it. For an independent error-triage model, replace `"triage": null` in the `codex` section with an object, e.g. `{"model": null, "reasoningEffort": "medium"}`. Missing triage fields inherit their corresponding review settings, and a missing or `null` triage section preserves the old review model and effort. `ollamaMergeConflictModel` may be an installed local Ollama model name; missing or `null` inherits `ollamaModel`, preserving old configurations. This selection does not authorize cloud models for merge-conflict repair. The normal `-NoCloudFallback` and other phase-enablement flags still apply; for an explicitly fully local run, choose Ollama with `-NoCloudFallback`. The worker verifies the selected local conflict model and sandbox before invoking it. No AI call is necessary for a clean merge.
+
 - `errorTriage: true` enables a paid, read-only Codex diagnosis of `error` issues before normal implementation. It emits `REPAIR` or `HUMAN_REVIEW`; a concrete repair becomes a high-priority job using the selected implementation provider, with at most one automatic repair before escalation. Error diagnosis ranks first, error repair second, reviews next and ordinary implementation last. The implementation agent receives one machine-marked GitHub issue comment, selected deterministically by authenticated author, issue, PR and pending flag. The original commit ID is informative only; it does not determine whether a comment is selected. The hidden marker moves pending → claimed → done after successful publish (or blocked on failure). All eligible pending comments for that issue and PR are included in ID order, subject to bounded context. The per-issue lock serializes claims on this computer; interrupted jobs can resume claimed comments. Do not run the same issue on multiple computers concurrently. Cloud review corrections use the same handoff format. Raw run logs are not transmitted by triage; only fixed diagnostic categories. `-NoCloudFallback` prevents new paid triage.
 
 - `workflowMode: Pipeline` dispatches implementation and review as distinct worker jobs. Reviews use paid Codex independently of the implementation provider. `hybridReview: true` enables a separate, exact-head paid review with bounded correction handoffs and CI-gated merge support. Paid review can send up to two correction rounds back to the selected implementation provider as new jobs. Invalid/missing verdicts or unchanged correction heads require human review. `autoMerge: true` separately enables exact-head squash merge only after paid approval, successful required CI checks and normal branch rules; draft remains unmerged if checks are absent, failed, pending beyond the bounded wait, or the head/base changes. No admin overrides or branch deletion. `-NoCloudFallback` disables all automatic cloud steps and automatic merge. Defaults remain off in the example; enable only for repositories you trust.
@@ -84,6 +98,8 @@ Verify device and policy compatibility before switching: consult the [official W
 - The dispatcher prints the run directory. Each task has its own command log, agent reports and session output. Treat this directory as sensitive. A worktree does not isolate credentials or the OS. Use a restricted account and only trusted repositories.
 
 ## Tests
+
+Run `pwsh -NoProfile -File tests/phase-models.ps1` for mock-only per-phase model routing, legacy configuration compatibility and fail-closed selection checks.
 
 Run `pwsh -NoProfile -File tests/windows-sandbox.ps1` for mock-only native sandbox selection and credential isolation checks. This does not verify device MXC capability; use the official no-model probe for that.
 
@@ -101,7 +117,7 @@ Human-review holds and open dependencies continue to apply.
 
 Git first integrates the current target commit in an isolated worktree. Only
 if the merge has actual unresolved files does IssuePilot invoke the configured
-local Ollama model, in a fresh bounded workspace-write session, even if Codex
+`ollamaMergeConflictModel` (or `ollamaModel` if omitted), in a fresh bounded workspace-write session, even if Codex
 is the implementation provider. Both the sandbox and local model must be ready;
 there is no cloud fallback for this operation. The model cannot publish the
 result. IssuePilot checks the conflict set, exact merge parents, current PR
