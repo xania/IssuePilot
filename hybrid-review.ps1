@@ -25,9 +25,9 @@ function Get-LocalCorrectionPrompt {
 function Get-HybridCheckState([string] $Url,[switch] $Required) {
     $a=@('pr','checks',$Url,'--json','bucket,name,state,workflow')
     if ($Required) { $a+='--required' }
-    $raw=@(& gh @a 2>> $script:LogFile)
-    $exit=$LASTEXITCODE
-    try { $items=@(($raw -join [Environment]::NewLine) | ConvertFrom-Json -ErrorAction Stop) } catch { return 'unverified' }
+    $capture=Invoke-NativeCaptured gh $a
+    $exit=$capture.exitCode
+    try { $items=@($capture.output | ConvertFrom-Json -ErrorAction Stop) } catch { return 'unverified' }
     if (!$items.Count -or !$items[0]) { return 'unverified' }
     if (@($items | Where-Object { $_.bucket -notin 'pass','pending' }).Count) { return 'blocked' }
     if ($exit -eq 8 -or @($items | Where-Object bucket -eq 'pending').Count) { return 'pending' }

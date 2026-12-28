@@ -12,6 +12,7 @@ foreach ($status in 'REVIEW','NEEDS_CLOUD','COMPLETE','CHANGES_REQUESTED','HUMAN
     if ($codingStandards -cnotmatch "\b$status\b") { throw "Mandatory rule envelope must specify $status routing" }
 }
 . (Join-Path $PSScriptRoot '../cloud-fallback.ps1')
+. (Join-Path $PSScriptRoot '../native.ps1')
 . (Join-Path $PSScriptRoot '../hybrid-review.ps1')
 $temp=[IO.Path]::GetFullPath([IO.Path]::GetTempPath()).TrimEnd([IO.Path]::DirectorySeparatorChar)+[IO.Path]::DirectorySeparatorChar
 $root=(New-Item -ItemType Directory -Path (Join-Path $temp ('issuepilot-hybrid-test-'+[guid]::NewGuid().ToString('N')))).FullName

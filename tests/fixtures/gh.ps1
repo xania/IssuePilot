@@ -44,7 +44,7 @@ if ($args[0] -eq 'api') {
         exit 0
     }
     if ($args[1] -eq '-X') {
-        $ids=if($env:ISSUEPILOT_ERROR_TEST -eq '1'){18,19,20}else{1..7}
+        $ids=if($env:ISSUEPILOT_ERROR_TEST -eq '1' -and (Test-Path "$dir/18")){18,19,20}else{1..7}
         $items=@($ids | ForEach-Object {Get-Sample $_})
         ConvertTo-Json -InputObject @(@{total_count=$items.Count;incomplete_results=$false;items=$items}) -Depth 9 -Compress
     } elseif ($args[1] -match '/issues/(\d+)$') { Get-Sample $Matches[1] | ConvertTo-Json -Depth 6 -Compress }

@@ -1,8 +1,10 @@
+. "$PSScriptRoot/native.ps1"
 function Invoke-Checked {
     param([string] $File, [string[]] $Arguments)
     Add-Content -LiteralPath $script:LogFile -Value ("[{0:o}] {1} {2}" -f [DateTime]::UtcNow, $File, ($Arguments -join ' '))
-    $result = @(& $File @Arguments 2>> $script:LogFile)
-    $exitCode = $LASTEXITCODE
+    $capture = Invoke-NativeCaptured $File $Arguments
+    $result = $capture.lines
+    $exitCode = $capture.exitCode
     if ($result.Count) { Add-Content -LiteralPath $script:LogFile -Value $result }
     if ($exitCode -ne 0) { throw "$File exited with code $exitCode. See local run log." }
     return ($result -join [Environment]::NewLine)

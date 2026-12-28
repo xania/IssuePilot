@@ -235,7 +235,8 @@ try {
         if($order.Count -ne 4 -or 'triage-18' -notin $order -or 'triage-19' -notin $order -or $order[-1] -ne 'implement-20' -or [array]::IndexOf($order,'implement-18') -gt [array]::IndexOf($order,'implement-20')){throw "Incorrect priority order: $order"}
         if((Get-Content "$dir/18") -ne 'agent-review' -or (Get-Content "$dir/19") -ne 'human-review' -or (Get-Content "$dir/20") -ne 'agent-review'){throw 'Wrong recovery/human status'}
         $handoff=@(Get-ChildItem -LiteralPath $dir -File -Filter 'handoff-*.json'|ForEach-Object {Get-Content $_.FullName -Raw|ConvertFrom-Json}|Where-Object issue -eq 18)
-        if($handoff.Count -ne 1 -or $handoff[0].body -notmatch 'state=done'){throw 'Repair did not produce exactly one completed comment'}
+        $repairText="Implement the fixture correction and verify the requested file. " + [char]0x2014 + " caf" + [char]0x00e9 + ", na" + [char]0x00ef + "ve."
+        if($handoff.Count -ne 1 -or $handoff[0].body -notmatch 'state=done' -or !$handoff[0].body.EndsWith($repairText,[StringComparison]::Ordinal)){throw 'Repair did not produce exactly one completed Unicode comment'}
         'PASS: cloud error triage, prioritized local repair, human decision, completed handoff comment'
     }
     # A PR that was published successfully must retain its review status even
