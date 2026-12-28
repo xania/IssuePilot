@@ -2,6 +2,7 @@ $file = $args[[array]::IndexOf($args,'-o')+1]
 $prompt = $input -join ' '
 if ($prompt -notmatch 'issue #(\d+)') {exit 2}
 $id = $Matches[1]
+if ($prompt -notmatch 'Diagnose failed approved issue' -and @([regex]::Matches($prompt, 'Coding standard: prefer function composition over introducing implicit or explicit dependencies\.')).Count -ne 1) { throw 'Missing or duplicated coding standard in agent prompt' }
 # Exercise the real dispatcher/worker error path without contacting Codex.
 if ($id -in '9','10','11') {
     $phase = if ($args -contains 'read-only') { 'review' } else { 'implementation' }

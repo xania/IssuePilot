@@ -59,6 +59,7 @@ function Claim-AgentHandoffs($Kind,$Sha,$Pull,$ExpectedId,[switch]$Resume) {
     return $script:mockHandoffText
 }
 function Invoke-Codex($Settings,$PromptText,$Sandbox,$OutputFile) {
+    if (@([regex]::Matches($PromptText, [regex]::Escape((Get-CodingStandards)))).Count -ne 1) { throw 'Shared coding standard missing or duplicated in hybrid prompt' }
     $script:calls+= "$selectedProvider/$Sandbox"
     if ($selectedProvider -eq 'Codex' -and $script:quotaOnce) {
         $script:quotaOnce=$false
@@ -105,16 +106,16 @@ try {
     if (!$failed -or $calls.Count -ne 1) {throw 'Cloud-disable switch failed'}
     Reset-Test 'recover';'pending' | Set-Content $cloudFallbackMarker; . $implementation
     if (($calls -join ',') -ne 'Codex/workspace-write') {throw 'Recovered fallback repeated local model'}
-    Reset-Test 'review-correction';$paidReview='CHANGES_REQUESTED'; Invoke-HybridReview 'Review this fixture.' 'head' 'base'
+    Reset-Test 'review-correction';$paidReview='CHANGES_REQUESTED'; Invoke-HybridReview ("Review this fixture." + [Environment]::NewLine + (Get-CodingStandards)) 'head' 'base'
     if (($calls -join ',') -ne 'Ollama/read-only,Codex/read-only' -or $disposition -ne 'implement' -or !(Test-Path (Join-Path $runDir 'pipeline-next')) -or $merges) {throw 'Correction dispatch incorrect'}
     if ((Get-LocalCorrectionPrompt) -notmatch 'BEGIN FINDINGS') {throw 'Correction findings missing'}
-    $calls=@();Invoke-HybridReview 'Review this fixture.' 'head' 'base'
+    $calls=@();Invoke-HybridReview ("Review this fixture." + [Environment]::NewLine + (Get-CodingStandards)) 'head' 'base'
     if($calls.Count -or $disposition -ne 'human-review'){throw 'Unchanged correction caused another model call'}
-    Reset-Test 'review-pass';Invoke-HybridReview 'Review this fixture.' 'head' 'base'
+    Reset-Test 'review-pass';Invoke-HybridReview ("Review this fixture." + [Environment]::NewLine + (Get-CodingStandards)) 'head' 'base'
     if ($merges -ne 1 -or $prState -ne 'MERGED') {throw 'Verified approved review did not merge exact head'}
-    Reset-Test 'no-ci';$checks='missing';Invoke-HybridReview 'Review this fixture.' 'head' 'base'
+    Reset-Test 'no-ci';$checks='missing';Invoke-HybridReview ("Review this fixture." + [Environment]::NewLine + (Get-CodingStandards)) 'head' 'base'
     if ($merges -or $disposition -ne 'human-review') {throw 'Missing CI permitted merge'}
-    Reset-Test 'failed-ci';$checks='failed';Invoke-HybridReview 'Review this fixture.' 'head' 'base'
+    Reset-Test 'failed-ci';$checks='failed';Invoke-HybridReview ("Review this fixture." + [Environment]::NewLine + (Get-CodingStandards)) 'head' 'base'
     if ($merges -or $disposition -ne 'human-review') {throw 'Failed CI permitted merge'}
     'PASS: fallback, quota recovery, privacy override, local/cloud reviews, correction loop, exact-head CI merge gate'
 } finally {

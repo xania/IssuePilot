@@ -40,6 +40,7 @@ function Invoke-Checked($File,$Arguments) {
     throw 'Unexpected mocked operation'
 }
 function Invoke-Codex($Settings,$PromptText,$Sandbox,$OutputFile) {
+    if (@([regex]::Matches($PromptText, [regex]::Escape((Get-CodingStandards)))).Count -ne 1) { throw 'Shared coding standard missing or duplicated in review prompt' }
     if ($Sandbox -ne 'read-only') { throw 'Review sandbox changed' }
     if ($selectedProvider -eq 'Ollama' -and $PromptText -notmatch 'Do not execute builds, tests, package restores') { throw 'Local prompt missing constraints' }
     if ($script:case -eq 'TIMEOUT') { throw [TimeoutException]::new('Mock timeout') }
