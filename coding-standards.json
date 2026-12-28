@@ -1,0 +1,38 @@
+{
+  "schemaVersion": 1,
+  "rules": [
+    {
+      "id": "function-composition",
+      "title": "Use function composition rather than introducing unnecessary implicit or explicit dependencies.",
+      "level": "hard",
+      "instructions": [
+        "If A independently computes a value and B consumes that value, A must return the result and a caller must compose the functions. Do not couple A to B directly or inject a service solely to forward the result.",
+        "Keep A and B independent, reusable, individually testable and chainable. Dependencies, side effects and intentional orchestration necessary for the function's own responsibility, contract or invariant remain valid; this rule prohibits needless handoff coupling, not all calls or dependency injection. Apply within new or changed code in the issue scope."
+      ],
+      "examples": [
+        {
+          "label": "Avoid coupling A directly to B",
+          "code": "function a() { int i = ...; b(i); }"
+        },
+        {
+          "label": "Prefer returning A's result and composing at the caller",
+          "code": "function a() { int i = ...; return i; }; b(a());"
+        },
+        {
+          "label": "Avoid injecting a service merely to pass along A's result",
+          "code": "function a(service: IBService) { int i = ...; service.b(i); }"
+        }
+      ]
+    },
+    {
+      "id": "no-shared-mutable-state",
+      "title": "Avoid shared mutable state rather than synchronizing access to it.",
+      "level": "hard",
+      "instructions": [
+        "Do not introduce global mutable state or mutable state accessed by multiple consumers without explicit human approval of that design. Use immutable values, per-operation state, explicit value passing or clear single ownership instead. Do not introduce locks merely to make prohibited sharing thread-safe.",
+        "If the stated requirements cannot be met without such state, explain why it is necessary, which alternatives were considered and what specific design needs human approval. Once the owner explicitly approves an exception, protect the required invariants using appropriate synchronization. Apply to new or changed state within the issue scope; do not refactor unrelated existing code."
+      ],
+      "examples": []
+    }
+  ]
+}

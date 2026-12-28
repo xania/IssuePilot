@@ -3,10 +3,14 @@ $prompt = $input -join ' '
 if ($prompt -notmatch 'issue #(\d+)') {exit 2}
 $id = $Matches[1]
 if ($prompt -notmatch 'Diagnose failed approved issue') {
-    foreach ($heading in 'Coding standard: prefer function composition over introducing implicit or explicit dependencies.', 'Coding standard: prefer avoiding shared mutable state over synchronizing access to it.') {
-        if (@([regex]::Matches($prompt, [regex]::Escape($heading))).Count -ne 1) { throw "Missing or duplicated coding standard in agent prompt: $heading" }
+    . (Join-Path $PSScriptRoot '../../review-policy.ps1')
+    $normalizedPrompt = $prompt -replace '\s+', ' '
+    $renderedStandards = (Get-CodingStandards) -replace '\s+', ' '
+    if (@([regex]::Matches($normalizedPrompt, [regex]::Escape($renderedStandards))).Count -ne 1) { throw 'Missing or duplicated mandatory coding standards envelope' }
+    foreach ($rule in (Read-CodingStandards)) {
+        $rendered = (Format-CodingStandard $rule) -replace '\s+', ' '
+        if (@([regex]::Matches($normalizedPrompt, [regex]::Escape($rendered))).Count -ne 1) { throw "Missing or duplicated coding standard in agent prompt: $($rule.id)" }
     }
-    if ($prompt -notmatch 'HARD RULE: do not introduce global mutable state or mutable state accessed by multiple consumers without explicit human approval' -or $prompt -notmatch 'return REVIEW on the first line \(not NEEDS_CLOUD or COMPLETE\)') { throw 'Shared mutable-state escalation missing from agent prompt' }
 }
 if ($id -eq '24') {
     if ($args -notcontains '--oss' -or $args -contains 'read-only') { throw 'Shared-state human review must not launch cloud fallback or review' }

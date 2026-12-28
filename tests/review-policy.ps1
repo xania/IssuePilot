@@ -1,11 +1,10 @@
 $ErrorActionPreference = 'Stop'
 . (Join-Path $PSScriptRoot '../review-policy.ps1')
 . (Join-Path $PSScriptRoot '../workspace.ps1')
-$standards=Get-CodingStandards
-foreach ($heading in 'Coding standard: prefer function composition over introducing implicit or explicit dependencies.', 'Coding standard: prefer avoiding shared mutable state over synchronizing access to it.') {
-    if (@([regex]::Matches($standards, [regex]::Escape($heading))).Count -ne 1) { throw "Missing or duplicated shared policy: $heading" }
+$codingStandards=Get-CodingStandards
+foreach ($rule in (Read-CodingStandards)) {
+    if (@([regex]::Matches($codingStandards, [regex]::Escape((Format-CodingStandard $rule)))).Count -ne 1) { throw "Missing or duplicated shared policy: $($rule.id)" }
 }
-if ($standards -notmatch 'HARD RULE: do not introduce global mutable state or mutable state accessed by multiple consumers without explicit human approval' -or $standards -notmatch 'return REVIEW on the first line \(not NEEDS_CLOUD or COMPLETE\)' -or $standards -notmatch 'return CHANGES_REQUESTED.*HUMAN_REVIEW') { throw 'Shared-state human escalation policy missing' }
 foreach ($case in @(
     @('', 'INVALID'), @('COMPLETE', 'INVALID'), @('approved', 'INVALID'),
     @('CHANGES_REQUESTED', 'CHANGES_REQUESTED'),
@@ -73,7 +72,8 @@ try {
         @{provider='Ollama';response='COMPLETE';expected='human-review'},
         @{provider='Ollama';response='CHANGES_REQUESTED';expected='changes-requested'},
         @{provider='Ollama';response='APPROVED';expected='human-review'},
-        @{provider='Codex';response='APPROVED';expected='agent-approved'}
+        @{provider='Codex';response='APPROVED';expected='agent-approved'},
+        @{provider='Codex';response='HUMAN_REVIEW';expected='human-review'}
     )) {
         $selectedProvider=$c.provider; $script:case=$c.response
         $runDir=Join-Path $root ([guid]::NewGuid().ToString('N'))
@@ -93,7 +93,7 @@ try {
     $runDir=Join-Path $root ([guid]::NewGuid().ToString('N')); $null=New-Item -ItemType Directory -Path $runDir
     $message=''; try { Invoke-Review } catch { $message=$_.Exception.Message }
     if ($message -ne 'Actual review failed') { throw "Cleanup masked genuine review failure: $message" }
-    'PASS: real review function, six mocked dispositions, cleanup outcome isolation, sandbox retained'
+    'PASS: real review function, seven mocked dispositions including hard-rule human review, cleanup outcome isolation, sandbox retained'
 } finally {
     $temp = [IO.Path]::GetFullPath([IO.Path]::GetTempPath()).TrimEnd([IO.Path]::DirectorySeparatorChar) + [IO.Path]::DirectorySeparatorChar
     $resolved=[IO.Path]::GetFullPath($root)

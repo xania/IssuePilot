@@ -36,7 +36,7 @@ Apply `implement` to a trusted, approved issue. Use `agent-review` to request an
 | `human-review` | A decision or PR link is needed. Respond and reapply the appropriate queue label |
 | `error` | Inspect the run log. Retry explicitly by reapplying a queue label |
 
-The issue and repository guidance determine what to do and how to check it. The shared coding standard in `Get-CodingStandards` (`review-policy.ps1`) is included in every implementation and review prompt, including corrections and cloud fallback. It prefers function composition over introducing implicit or explicit dependencies: independent functions receive explicit inputs and return values, and the caller composes them rather than coupling them or injecting a service solely to forward a result. Necessary dependencies and intentional orchestration remain valid. Its second, hard rule prohibits introducing global or shared mutable state accessed by multiple consumers without explicit human approval. Use immutable values, per-operation state, explicit value passing, or clear ownership instead. Locks do not bypass the rule. If such state is unavoidable, implementation must return `REVIEW` (not `NEEDS_CLOUD` or `COMPLETE`); reviewers must return `HUMAN_REVIEW` for an unavoidable unapproved exception, or `CHANGES_REQUESTED` when an actionable alternative exists. No toolchain or verification sequence is assumed. A completed task without a diff or open PR closes as completed. An implementation needing human input posts its question and keeps the issue open. Errors are isolated to their worker.
+The issue and repository guidance determine what to do and how to check it. The shared rules in `coding-standards.json` are validated and rendered by `review-policy.ps1` into every implementation and review prompt, including corrections and cloud fallback. All coding standards are hard rules. Currently they require function composition rather than needless implicit or explicit dependencies solely to hand a result off, and prohibit new global/shared mutable state without explicit human approval. Necessary dependencies for a function's own purpose and intentional orchestration remain valid. A mandatory workflow envelope applies to every rule: inability to comply means implementation returns `REVIEW`, not `NEEDS_CLOUD` or `COMPLETE`; confirmed violations or unapproved exceptions require `HUMAN_REVIEW` from the reviewer. Ordinary non-policy defects use `CHANGES_REQUESTED`. Only an explicit owner decision can approve a specific exception. No toolchain or verification sequence is assumed. A completed task without a diff or open PR closes as completed. An implementation needing human input posts its question and keeps the issue open. Errors are isolated to their worker.
 
 When changes are published, the worker creates or reuses a draft PR, applies `agent-review`, verifies the closing link and returns in the default implementation mode. A separate `-Mode Review -Provider Codex` invocation starts the independent read-only review session; `-Mode All` preserves the combined flow. Select `-Provider Codex` explicitly for hosted inference. Without it, the configured provider is used. The reviewer examines the PR commit in a separate detached worktree, comments on the PR and sets the outcome label. A review-only job finds an open PR by the issue branch or GitHub's linked closing PRs. A missing PR goes to `human-review`. New commits invalidate approval on the next scan. IssuePilot never merges a PR.
 
@@ -49,6 +49,17 @@ New drafts include `Closes #N`. Before review, IssuePilot checks GitHub's closin
 - **Reopened** � the next scan requests a fresh review only if IssuePilot recorded that same PR's closure as the reason for `human-review`. Other human decisions stay pending.
 
 Review mode (or explicit combined mode) checks pending reviews, approvals and requested changes. Implementation mode does not start a review agent; PR lifecycle housekeeping can still detect closed PRs. Dry runs preview actions without editing GitHub. These are snapshots, so a close and reopen between scans can go unseen. Tracking uses per-issue PR numbers and closure markers in the user's local lock directory. Run successive scans under the same account on the same machine.
+
+## Editing coding and review standards
+
+The checked-in `coding-standards.json` is the single source of rule content. Edit its ordered `rules` array without modifying the runner. Schema version 1 requires these fields for each rule:
+
+- `id`: unique stable lowercase identifier (letters, digits and hyphens, starting with a letter).
+- `title`: nonempty single-line title; `level`: `hard` only. Preferences are not accepted; every rule requires explicit human approval for a specific exception.
+- `instructions`: nonempty array of nonempty strings, including any behavior/status requirements.
+- `examples`: array of objects with nonempty string `label` and `code`; use `[]` when no examples are needed.
+
+A fixed mandatory workflow envelope renders once, followed by hard rules in array order (instructions and then examples), each exactly once. Invalid syntax, schema version, fields/types, empty text or duplicate IDs are rejected before the dispatcher starts work and before each worker claims a task. Each worker snapshots the rendered rules for its session. Run `pwsh -NoProfile -File validate-coding-standards.ps1` to validate wording-only edits or additions to the existing schema without making AI calls or running the workflow regression suite. If changing rule behavior, decision/status routing or the schema/renderer, also run the relevant targeted tests. A model still evaluates the rules; schema validation is not a proof of code compliance.
 
 ## Configuration and recovery
 
@@ -67,5 +78,7 @@ Review mode (or explicit combined mode) checks pending reviews, approvals and re
 - The dispatcher prints the run directory. Each task has its own command log, agent reports and session output. Treat this directory as sensitive. A worktree does not isolate credentials or the OS. Use a restricted account and only trusted repositories.
 
 ## Tests
+
+Run `pwsh -NoProfile -File tests/coding-standards.ps1` when changing the schema or renderer; it verifies rule data edits/additions and rejection of invalid data before work starts.
 
 Run `pwsh -NoProfile -File tests/integration.ps1` in a separate process. It uses a temporary local Git remote and substitutes GitHub and Codex commands. Run `pwsh -NoProfile -File tests/worktree-cleanup.ps1` for the real-Git submodule and retained-worktree regression; it uses only disposable local repositories.

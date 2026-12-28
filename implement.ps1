@@ -12,6 +12,8 @@ param(
     [switch] $NoCloudFallback
 )
 
+. "$PSScriptRoot/review-policy.ps1"
+$null = Read-CodingStandards
 $ConfigPath = (Resolve-Path -LiteralPath $ConfigPath -ErrorAction Stop).Path
 . "$PSScriptRoot/common.ps1"
 foreach ($flag in 'cloudFallback','hybridReview','autoMerge','errorTriage') {

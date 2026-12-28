@@ -1,6 +1,16 @@
 $ErrorActionPreference='Stop'
 Set-StrictMode -Version Latest
 . (Join-Path $PSScriptRoot '../review-policy.ps1')
+$codingStandards=Get-CodingStandards
+# This is a workflow behavior test, separate from generic schema validation.
+$stateRule=@((Read-CodingStandards) | Where-Object { $_.id -ceq 'no-shared-mutable-state' })
+if ($stateRule.Count -ne 1 -or $stateRule[0].level -cne 'hard') { throw 'Shared-state human escalation must remain a hard rule' }
+foreach ($rule in (Read-CodingStandards)) {
+    if ($rule.level -cne 'hard') { throw "Coding rule $($rule.id) is not mandatory" }
+}
+foreach ($status in 'REVIEW','NEEDS_CLOUD','COMPLETE','CHANGES_REQUESTED','HUMAN_REVIEW') {
+    if ($codingStandards -cnotmatch "\b$status\b") { throw "Mandatory rule envelope must specify $status routing" }
+}
 . (Join-Path $PSScriptRoot '../cloud-fallback.ps1')
 . (Join-Path $PSScriptRoot '../hybrid-review.ps1')
 $temp=[IO.Path]::GetFullPath([IO.Path]::GetTempPath()).TrimEnd([IO.Path]::DirectorySeparatorChar)+[IO.Path]::DirectorySeparatorChar
@@ -115,8 +125,8 @@ try {
     if($calls.Count -or $disposition -ne 'human-review'){throw 'Unchanged correction caused another model call'}
     Reset-Test 'review-pass';Invoke-HybridReview ("Review this fixture." + [Environment]::NewLine + (Get-CodingStandards)) 'head' 'base'
     if ($merges -ne 1 -or $prState -ne 'MERGED') {throw 'Verified approved review did not merge exact head'}
-    Reset-Test 'shared-state-review';$paidReview='HUMAN_REVIEW';Invoke-HybridReview ("Review this fixture." + [Environment]::NewLine + (Get-CodingStandards)) 'head' 'base'
-    if ($merges -or $disposition -ne 'human-review' -or (Test-Path (Join-Path $runDir 'pipeline-next'))) {throw 'Unapproved shared mutable state permitted automatic merge or correction'}
+    Reset-Test 'hard-rule-review';$paidReview='HUMAN_REVIEW';Invoke-HybridReview ("Review this fixture." + [Environment]::NewLine + (Get-CodingStandards)) 'head' 'base'
+    if ($merges -or $disposition -ne 'human-review' -or (Test-Path (Join-Path $runDir 'pipeline-next'))) {throw 'Confirmed hard-rule violation permitted automatic merge or correction'}
     Reset-Test 'no-ci';$checks='missing';Invoke-HybridReview ("Review this fixture." + [Environment]::NewLine + (Get-CodingStandards)) 'head' 'base'
     if ($merges -or $disposition -ne 'human-review') {throw 'Missing CI permitted merge'}
     Reset-Test 'failed-ci';$checks='failed';Invoke-HybridReview ("Review this fixture." + [Environment]::NewLine + (Get-CodingStandards)) 'head' 'base'
