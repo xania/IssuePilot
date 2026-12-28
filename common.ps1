@@ -298,7 +298,18 @@ function Test-RecordedProcess($Path) {
     $process = Get-Process -Id $owner.pid -ErrorAction SilentlyContinue
     return ($process -and $process.StartTime.ToUniversalTime().Ticks -eq $owner.started)
 }
+function Test-PendingErrorRepair([string]$Key) {
+    $path=Join-Path $locks "$Key.error-repair.json"
+    if(Test-Path -LiteralPath $path) {
+        try { return ((Get-Content -LiteralPath $path -Raw|ConvertFrom-Json).state -eq 'pending') } catch { return $false }
+    }
+    return $false
+}
+function Get-JobPriority([string]$Kind) {
+    switch ($Kind) { 'triage' { return -3 }; 'repair' { return -2 }; 'repair-recover' { return -2 }; 'review' {return 0}; default { return 1 } }
+}
 function Test-JobMode([string] $Kind,[string] $Mode) {
+    if ($Kind -in 'triage','repair','repair-recover') { return $selectedProvider -eq 'Ollama' -and $Mode -in 'Pipeline','Implement','All' }
     if ($Kind -eq 'closed') { return $true } # PR lifecycle housekeeping never uses a model.
     switch ($Mode) {
         'Implement' { return $Kind -in 'implement','recover' }
@@ -313,13 +324,18 @@ function Get-JobKind($Item,$Name) {
     $key = Get-Key $Name $Item.number
     if ($Item.state -ne 'open') { return }
     if (Test-RecordedProcess (Join-Path $locks "$key.agent")) { return }
+    if ($names -contains $labels.error -and (Get-Variable -Name AllowErrorTriage -ValueOnly -ErrorAction SilentlyContinue)) { return 'triage' }
     if ($names -contains $labels.inProgress) {
         $marker = Join-Path $locks "$key.running"
         if (!(Test-Path -LiteralPath $marker)) { return }
         if (Test-RecordedProcess $marker) { return }
+        if (Test-PendingErrorRepair $key) { return 'repair-recover' }
         return 'recover'
     }
-    if ($names -contains $labels.implement -and $names -notcontains $labels.review) { return 'implement' }
+    if ($names -contains $labels.implement -and $names -notcontains $labels.review) {
+        if (Test-PendingErrorRepair $key) { return 'repair' }
+        return 'implement'
+    }
     if ($names -contains $labels.human) {
         $reason = Join-Path $locks "$key.closed-pr"
         if (!(Test-Path -LiteralPath $reason)) { return }

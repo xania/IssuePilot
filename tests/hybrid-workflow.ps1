@@ -50,6 +50,14 @@ function Invoke-Checked($File,$Arguments) {
     }
     throw 'Unexpected mocked GitHub operation'
 }
+function Publish-AgentHandoff($Kind,$Sha,$Pull,$Round,$Text) {
+    $script:mockHandoffText=$Text
+    return 123L
+}
+function Claim-AgentHandoffs($Kind,$Sha,$Pull,$ExpectedId,[switch]$Resume) {
+    if ($ExpectedId -ne 123L) {throw 'Incorrect handoff ID'}
+    return $script:mockHandoffText
+}
 function Invoke-Codex($Settings,$PromptText,$Sandbox,$OutputFile) {
     $script:calls+= "$selectedProvider/$Sandbox"
     if ($selectedProvider -eq 'Codex' -and $script:quotaOnce) {
@@ -61,10 +69,10 @@ function Invoke-Codex($Settings,$PromptText,$Sandbox,$OutputFile) {
     if ($Sandbox -eq 'read-only') {
         if ($selectedProvider -eq 'Codex' -and $PromptText -notmatch 'BEGIN LOCAL REVIEW') {throw 'Paid reviewer did not receive local findings'}
         $verdict=if($selectedProvider -eq 'Codex'){$script:paidReview}else{'APPROVED'}
-        $verdict | Set-Content -LiteralPath $OutputFile
+        if($verdict -eq 'CHANGES_REQUESTED'){ $verdict,'Fix fixture source.' | Set-Content -LiteralPath $OutputFile } else { $verdict | Set-Content -LiteralPath $OutputFile }
     } else {
         $verdict=if($selectedProvider -eq 'Codex'){'COMPLETE'}else{$script:localVerdict}
-        $verdict | Set-Content -LiteralPath $OutputFile
+        if($verdict -eq 'CHANGES_REQUESTED'){ $verdict,'Fix fixture source.' | Set-Content -LiteralPath $OutputFile } else { $verdict | Set-Content -LiteralPath $OutputFile }
         if($selectedProvider -eq 'Ollama' -and $script:testFailure) {
             '{"type":"item.completed","item":{"type":"command_execution","command":"dotnet test","exit_code":1}}' | Set-Content -LiteralPath "$OutputFile.jsonl"
         }

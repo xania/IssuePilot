@@ -14,7 +14,7 @@ param(
 
 $ConfigPath = (Resolve-Path -LiteralPath $ConfigPath -ErrorAction Stop).Path
 . "$PSScriptRoot/common.ps1"
-foreach ($flag in 'cloudFallback','hybridReview','autoMerge') {
+foreach ($flag in 'cloudFallback','hybridReview','autoMerge','errorTriage') {
     if ($cfg.PSObject.Properties[$flag] -and $cfg.$flag -isnot [bool]) { throw "$flag must be a boolean." }
 }
 if (!$PSBoundParameters.ContainsKey('Mode') -and $cfg.PSObject.Properties['workflowMode']) {
@@ -23,6 +23,7 @@ if (!$PSBoundParameters.ContainsKey('Mode') -and $cfg.PSObject.Properties['workf
 }
 $allowHybridReview = $selectedProvider -eq 'Ollama' -and !$NoCloudFallback -and $cfg.PSObject.Properties['hybridReview'] -and $cfg.hybridReview
 $allowAutoMerge = $allowHybridReview -and $cfg.PSObject.Properties['autoMerge'] -and $cfg.autoMerge
+$allowErrorTriage = $selectedProvider -eq 'Ollama' -and !$NoCloudFallback -and $cfg.PSObject.Properties['errorTriage'] -and $cfg.errorTriage
 $allowCloudFallback = $selectedProvider -eq 'Ollama' -and !$NoCloudFallback -and $cfg.PSObject.Properties['cloudFallback'] -and $cfg.cloudFallback
 if (!$DryRun) { Assert-LocalModelReady; Assert-LocalSandboxReady }
 if ($allowCloudFallback -and $Mode -ne 'Review') { Write-Host 'Cloud fallback: enabled (one Codex implementation attempt if local work fails).' }
@@ -60,7 +61,9 @@ function Find-Issues {
             "$($ownerTypes[$owner]):$owner"
         }
     }
-    $filter = @($labels.review,$labels.implement,$labels.approved,$labels.inProgress,$labels.changes,$labels.human) -join ','
+    $searchLabels = @($labels.review,$labels.implement,$labels.approved,$labels.inProgress,$labels.changes,$labels.human)
+    if ($allowErrorTriage -and $Mode -ne 'Review') { $searchLabels += $labels.error }
+    $filter = $searchLabels -join ','
     foreach ($scope in $scopes) {
         $query = "$scope is:open is:issue archived:false label:$filter"
         $after = ''
@@ -91,7 +94,7 @@ function Get-Queue {
             if (!$kind -or !(Test-JobMode $kind $Mode)) { continue }
             if ($kind -ne 'closed' -and (Test-Blocked $item $name)) { Write-Host "Blocked: $name#$($item.number)"; continue }
             [pscustomobject]@{Key=$key; Repo=$name; Number=$item.number; Title=$item.title; Kind=$kind
-                Priority=[int]($kind -ne 'review'); Created=[datetime]$item.created_at}
+                Priority=(Get-JobPriority $kind); Created=[datetime]$item.created_at}
         } catch { Write-Warning "$name#$($item.number) skipped: $_"; $script:failed++ }
     }
 }
@@ -131,9 +134,15 @@ try {
                 if (Test-Path -LiteralPath (Join-Path $entry.Dir 'paused')) { $deferred = $true }
                 else {
                     $completed++
-                    if ($Mode -eq 'Pipeline' -and (Test-Path -LiteralPath (Join-Path $entry.Dir 'pipeline-next'))) { $deferred = $true }
+                    if (Test-Path -LiteralPath (Join-Path $entry.Dir 'pipeline-next')) {
+                        $next = Get-Content -LiteralPath (Join-Path $entry.Dir 'pipeline-next') -TotalCount 1
+                        if ($Mode -eq 'Pipeline' -or ($Mode -in 'Implement','All' -and $next -eq 'error-repair')) { $deferred = $true }
+                    }
                 }
-            } catch { $failed++; Write-Warning "$id failed: $_" }
+            } catch {
+                $failed++; Write-Warning "$id failed: $_"
+                if ($allowErrorTriage -and (Test-Path -LiteralPath (Join-Path $entry.Dir 'pipeline-next')) -and (Get-Content -LiteralPath (Join-Path $entry.Dir 'pipeline-next') -TotalCount 1) -eq 'error-triage') { $deferred=$true }
+            }
             Remove-Job $entry.Job
             $active.Remove($id)
         }
@@ -165,7 +174,7 @@ try {
             if ($selectedProvider -eq 'Codex' -and (Get-BlockingUsagePause)) { $deferred = $true; break }
             $item = $queue.Dequeue()
             $dir = Join-Path $run "$($item.Key)-$([guid]::NewGuid().ToString('N'))"
-            $job = Start-Job -ScriptBlock { param($scriptFile) & $scriptFile @args } -ArgumentList "$PSScriptRoot/worker.ps1",$ConfigPath,$item.Repo,$item.Number,$checkout,$dir,$cancel,$selectedProvider,$Mode,$allowCloudFallback,$allowHybridReview,$allowAutoMerge
+            $job = Start-Job -ScriptBlock { param($scriptFile) & $scriptFile @args } -ArgumentList "$PSScriptRoot/worker.ps1",$ConfigPath,$item.Repo,$item.Number,$checkout,$dir,$cancel,$selectedProvider,$Mode,$allowCloudFallback,$allowHybridReview,$allowAutoMerge,$allowErrorTriage
             $active[$item.Key] = @{Job=$job; Item=$item; Dir=$dir; Start=[datetime]::UtcNow}
             Write-Host "Started $($item.Repo)#$($item.Number) | $dir"
         }

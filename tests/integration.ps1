@@ -215,6 +215,21 @@ try {
         if (!(Test-Path "$dir/merged17") -or (Get-Content "$dir/17") -ne 'closed') { throw 'Hybrid approved PR not merged' }
         'PASS: complete hybrid pipeline with separate correction session and gated merge'
     }
+    if ($env:ISSUEPILOT_ERROR_TEST -eq '1') {
+        'error'|Set-Content "$dir/18"
+        'error'|Set-Content "$dir/19"
+        'implement'|Set-Content "$dir/20"
+        $cfg.provider='Ollama';$cfg.cloudFallback=$true;$cfg.errorTriage=$true
+        $cfg.workflowMode='Pipeline';$cfg.hybridReview=$true;$cfg.autoMerge=$true
+        $cfg|ConvertTo-Json -Depth 8|Set-Content "$dir/config.json"
+        & "$PSScriptRoot/../implement.ps1" -Mode Implement -ConfigPath "$dir/config.json" -Repo fixture/project
+        $order=@(Get-Content "$dir/error-order")
+        if(($order -join ',') -ne 'triage-18,triage-19,implement-18,implement-20'){throw "Incorrect priority order: $order"}
+        if((Get-Content "$dir/18") -ne 'agent-review' -or (Get-Content "$dir/19") -ne 'human-review' -or (Get-Content "$dir/20") -ne 'agent-review'){throw 'Wrong recovery/human status'}
+        $handoff=@(Get-ChildItem -LiteralPath $dir -File -Filter 'handoff-*.json'|ForEach-Object {Get-Content $_.FullName -Raw|ConvertFrom-Json}|Where-Object issue -eq 18)
+        if($handoff.Count -ne 1 -or $handoff[0].body -notmatch 'state=done'){throw 'Repair did not produce exactly one completed comment'}
+        'PASS: cloud error triage, prioritized local repair, human decision, completed handoff comment'
+    }
     'PASS'
 } finally { Pop-Location }
 if ($dir.StartsWith((Join-Path ([IO.Path]::GetTempPath()) 'issuepilot-')) -and (Resolve-Path -LiteralPath $dir).Path -eq $dir) {

@@ -48,6 +48,22 @@ if ($id -in '12','13','14') {
         }
     }
 }
+if ($id -in '18','19','20') {
+    $provider=if ($args -contains 'ollama' -and $args -contains '--oss'){'Ollama'}else{'Codex'}
+    if ($prompt -match 'Diagnose failed approved issue') {
+        if($provider -ne 'Codex' -or $args -notcontains 'read-only'){throw 'Triage must be paid and read-only'}
+        "triage-$id"|Add-Content "$env:FIXTURE/error-order"
+        if($id -eq '19'){ 'HUMAN_REVIEW','Human setup required.'|Set-Content $file }
+        else{ 'REPAIR','Implement the fixture correction and verify the requested file.'|Set-Content $file }
+    } else {
+        if($provider -ne 'Ollama'){throw 'Repair must use local model'}
+        if($id -eq '18' -and $prompt -notmatch 'BEGIN ERROR REPAIR[\s\S]*Implement the fixture correction'){throw 'Deterministic handoff missing from local prompt'}
+        "implement-$id"|Add-Content "$env:FIXTURE/error-order"
+        "fixed $id"|Set-Content "file$id"
+        'COMPLETE'|Set-Content $file
+    }
+    exit 0
+}
 if ($id -eq '17') {
     $provider=if ($args -contains '--oss') { 'Ollama' } else { 'Codex' }
     $phase=if ($args -contains 'read-only') { 'review' } else { 'implementation' }

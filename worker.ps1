@@ -1,10 +1,12 @@
 #requires -Version 7.0
-param($ConfigPath,$repo,[int]$n,$checkout,$runDir,$cancel,$Provider,[ValidateSet('Implement','Review','All','Pipeline')] [string]$Mode = 'Implement',[bool]$AllowCloudFallback = $false,[bool]$AllowHybridReview = $false,[bool]$AllowAutoMerge = $false)
+param($ConfigPath,$repo,[int]$n,$checkout,$runDir,$cancel,$Provider,[ValidateSet('Implement','Review','All','Pipeline')] [string]$Mode = 'Implement',[bool]$AllowCloudFallback = $false,[bool]$AllowHybridReview = $false,[bool]$AllowAutoMerge = $false,[bool]$AllowErrorTriage = $false)
 . "$PSScriptRoot/common.ps1"
 . "$PSScriptRoot/workspace.ps1"
 . "$PSScriptRoot/review-policy.ps1"
 . "$PSScriptRoot/cloud-fallback.ps1"
 . "$PSScriptRoot/hybrid-review.ps1"
+. "$PSScriptRoot/handoff.ps1"
+. "$PSScriptRoot/error-triage.ps1"
 Assert-Repository $repo
 $null = New-Item -Type Directory -Path $runDir -Force
 $script:LogFile = Join-Path $runDir 'run.log'
@@ -16,6 +18,7 @@ $managedPath = Join-Path $state "worktrees/$($repo.Replace('/','_'))/issue-$n"
 $local = $worktree = $pr = $published = $null
 $stage = 'claim'
 $claimed = $false
+$script:claimedHandoffs=@()
 
 function Test-Cancellation {
     if (Test-Path -LiteralPath $cancel) { throw 'Cancellation requested.' }
@@ -234,7 +237,9 @@ try {
     if (Test-Blocked $issue $repo) { return }
     $reason = Join-Path $locks "$key.closed-pr"
     $claimed = $true
-    if ($kind -eq 'implement') { Remove-Item -LiteralPath $cloudFallbackMarker -ErrorAction SilentlyContinue }
+    if ($kind -eq 'triage') { Invoke-ErrorTriage; return }
+    if ($kind -in 'implement','repair') { Remove-Item -LiteralPath $cloudFallbackMarker -ErrorAction SilentlyContinue }
+    if ($kind -eq 'implement') { Remove-Item -LiteralPath (Get-HybridRecordPath 'error-repair') -ErrorAction SilentlyContinue }
     if ($kind -ne 'review') {
         @{pid=$PID;started=(Get-Process -Id $PID).StartTime.ToUniversalTime().Ticks} | ConvertTo-Json | Set-Content $marker
         Set-IssueStatus $labels.inProgress '1D76DB'
@@ -262,12 +267,20 @@ try {
     if ($kind -ne 'review') {
         $commonDir = Invoke-Checked git @('-C',$local,'rev-parse','--path-format=absolute','--git-common-dir')
         $worktree = Open-IssueWorktree $branch $managedPath
+        $errorRepairPrompt = ''
+        if ($kind -in 'repair','repair-recover') {
+            try { $errorRepairPrompt = Get-ErrorRepairPrompt } catch { Add-Content -LiteralPath $script:LogFile -Value "Error handoff could not be verified: $_"; Request-Human 'The error-repair handoff is missing or stale; verify the issue comment and current PR.'; return }
+        }
         . "$PSScriptRoot/implementation.ps1"
+        if ($kind -in 'repair','repair-recover') {
+            $record=Read-HybridRecord 'error-repair'; $record.state='consumed'; Write-HybridRecord 'error-repair' $record
+        }
         $stage = 'implementation result'
         Test-Cancellation
         if ($outcome -eq 'REVIEW') {
             $question = (Get-Content $report | Select-Object -Skip 1) -join [Environment]::NewLine
             if (!$question.Trim()) { $question = 'Human clarification needed. Please check the issue specification.' }
+            Complete-AgentHandoffs 'blocked'
             Request-Human $question
             return
         }
@@ -275,6 +288,7 @@ try {
         $diff = Invoke-Checked git @('-C',$worktree,'diff','--name-only',"$baseSha...HEAD")
         $pr = Get-OpenPR $repo $n
         if (!$diff.Trim() -and !$pr) {
+            Complete-AgentHandoffs 'done'
             Close-CompletedIssue $n
             $null = Invoke-Checked gh @('issue','edit',"$n",'-R',$repo,'--remove-label',$labels.inProgress)
             return
@@ -291,6 +305,7 @@ try {
                 $pr = Get-OpenPR $repo $n
             }
         }
+        Complete-AgentHandoffs 'done'
         Set-IssueStatus $labels.review '5319E7'
         Remove-IssueWorktree
         $worktree = $null
@@ -323,8 +338,16 @@ try {
         return
     }
     Add-Content -LiteralPath $script:LogFile -Value "$stage failed: $failure"
+    try { Complete-AgentHandoffs 'blocked' } catch { Add-Content -LiteralPath $script:LogFile -Value "Could not flag failed handoff: $_" }
+    if ($claimed -and $kind -in 'repair','repair-recover') {
+        Request-Human 'Prioritized local error repair failed. Review the handoff comment and local run log before another attempt.'
+        return
+    }
     if ($claimed) {
-        try { Set-IssueStatus $labels.error 'B60205' } catch { Write-Warning "Status update failed: $_" }
+        try {
+            Set-IssueStatus $labels.error 'B60205'
+            if ($AllowErrorTriage -and $Mode -in 'Pipeline','Implement','All' -and $kind -ne 'triage') { Set-Content -LiteralPath (Join-Path $runDir 'pipeline-next') 'error-triage' }
+        } catch { Write-Warning "Status update failed: $_" }
         try {
             $null = Invoke-Checked gh @('issue','comment',"$n",'-R',$repo,'--body',"IssuePilot stopped during $stage. See the local run log for details.")
         } catch { Write-Warning "Could not post failure: $_" }

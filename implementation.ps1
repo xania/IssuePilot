@@ -13,8 +13,10 @@ Start your final response with one status on its own line. Use REVIEW if a human
 "@
     $correction = Get-LocalCorrectionPrompt
     if ($correction) { $prompt += [Environment]::NewLine + $correction }
+    $repair=Get-Variable -Name errorRepairPrompt -ValueOnly -ErrorAction SilentlyContinue
+    if ($repair) { $prompt += [Environment]::NewLine + $repair }
     $attempt = 0
-    $useCloudFallback = $AllowCloudFallback -and $selectedProvider -eq 'Ollama' -and !$correction
+    $useCloudFallback = $AllowCloudFallback -and $selectedProvider -eq 'Ollama' -and !$correction -and !$repair
     $resumeCloud = $useCloudFallback -and (Test-Path -LiteralPath $cloudFallbackMarker)
     if ($selectedProvider -eq 'Ollama') {
         # Complexity is not a human decision. Request a stronger model only for work

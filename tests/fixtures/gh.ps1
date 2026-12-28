@@ -21,9 +21,32 @@ function Read-FixturePR($Id) {
     return $p
 }
 if ($args[0] -eq 'api') {
+    if ($args[1] -eq 'user') { 'fixture'; exit 0 }
+    if ($args[1] -eq '--method' -and $args[2] -in 'POST','PATCH') {
+        $body=(Get-Content -LiteralPath $args[5] -Raw|ConvertFrom-Json).body
+        if ($args[2] -eq 'POST' -and $args[3] -match '/issues/(\d+)/comments$') {
+            $issueId=[int]$Matches[1]
+            $seqPath="$dir/handoff-sequence";$sequence=if(Test-Path $seqPath){[long](Get-Content $seqPath)+1}else{1L}
+            $sequence|Set-Content $seqPath
+            @{id=$sequence;issue=$issueId;body=$body;login='fixture'}|ConvertTo-Json -Compress|Set-Content "$dir/handoff-$sequence.json"
+            $sequence; exit 0
+        }
+        if ($args[2] -eq 'PATCH' -and $args[3] -match '/issues/comments/(\d+)$') {
+            $p="$dir/handoff-$($Matches[1]).json";$c=Get-Content $p -Raw|ConvertFrom-Json;$c.body=$body;$c|ConvertTo-Json -Compress|Set-Content $p
+            $c|ConvertTo-Json -Compress;exit 0
+        }
+        throw 'Unexpected handoff write fixture'
+    }
+    if ($args[1] -match '/issues/comments/(\d+)$') { Get-Content "$dir/handoff-$($Matches[1]).json" -Raw;exit 0 }
+    if ($args[1] -match '/issues/(\d+)/comments$') {
+        $issueId=[int]$Matches[1]
+        foreach($f in Get-ChildItem -LiteralPath $dir -File -Filter 'handoff-*.json'){ $c=Get-Content $f.FullName -Raw|ConvertFrom-Json;if($c.issue -eq $issueId){$c|ConvertTo-Json -Compress} }
+        exit 0
+    }
     if ($args[1] -eq '-X') {
-        $items = @(1..7 | ForEach-Object {Get-Sample $_})
-        ConvertTo-Json -InputObject @(@{total_count=7;incomplete_results=$false;items=$items}) -Depth 9 -Compress
+        $ids=if($env:ISSUEPILOT_ERROR_TEST -eq '1'){18,19,20}else{1..7}
+        $items=@($ids | ForEach-Object {Get-Sample $_})
+        ConvertTo-Json -InputObject @(@{total_count=$items.Count;incomplete_results=$false;items=$items}) -Depth 9 -Compress
     } elseif ($args[1] -match '/issues/(\d+)$') { Get-Sample $Matches[1] | ConvertTo-Json -Depth 6 -Compress }
     else { 'implement','in-progress','agent-review','human-review','error','changes-requested','agent-approved' }
 } elseif ($args[0] -eq 'repo') { 'main' }
