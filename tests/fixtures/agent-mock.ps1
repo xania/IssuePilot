@@ -29,6 +29,14 @@ if ($prompt -notmatch 'Diagnose failed approved issue') {
         if (@([regex]::Matches($normalizedPrompt, [regex]::Escape($rendered))).Count -ne 1) { throw "Missing or duplicated coding standard in agent prompt: $($rule.id)" }
     }
 }
+if ($prompt -match '^Analyze approved GitHub issue') {
+    if ('read-only' -notin $args -or '--oss' -in $args -or 'resume' -in $args) { throw 'Invalid analysis invocation' }
+    '{"type":"thread.started","thread_id":"8f473ad4-b289-4912-8567-15c245fe1194"}'
+    '{"type":"turn.completed","usage":{"input_tokens":1500,"output_tokens":100}}'
+    '{"objective":"Implement fixture","findings":"Existing worktree","constraints":"Preserve edits","acceptance":"Check fixture"}' | Set-Content $file
+    exit 0
+}
+if ($id -eq '15' -and 'workspace-write' -in $args -and ($args[-3..-1] -join ' ') -ne 'resume 8f473ad4-b289-4912-8567-15c245fe1194 -') { throw 'Expected explicit analysis thread' }
 if ($id -eq '24') {
     if ($args -notcontains '--oss' -or $args -contains 'read-only') { throw 'Shared-state human review must not launch cloud fallback or review' }
     'Ollama/implementation' | Add-Content "$env:FIXTURE/codex24"

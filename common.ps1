@@ -73,6 +73,9 @@ function Get-AgentArguments($Settings,$Sandbox,$OutputFile,$Worktree) {
         $argsList += @(Get-WindowsSandboxArguments $selectedProvider)
         $argsList += @('--sandbox',$Sandbox,'--json','-C',$Worktree,'-o',$OutputFile)
         if ($Settings.model) { $argsList += @('--model',$Settings.model) }
+        if ($Settings.PSObject.TypeNames[0] -eq 'ReadyPilot.Resume') {
+            $argsList += @('resume',$Settings.threadId.ToString())
+        }
     }
     $argsList += '-'
     return ,$argsList

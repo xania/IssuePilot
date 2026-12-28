@@ -50,6 +50,19 @@ New drafts include `Closes #N`. Before review, IssuePilot checks GitHub's closin
 
 Review mode (or explicit combined mode) checks pending reviews, approvals and requested changes. Implementation mode does not start a review agent; PR lifecycle housekeeping can still detect closed PRs. Dry runs preview actions without editing GitHub. These are snapshots, so a close and reopen between scans can go unseen. Tracking uses per-issue PR numbers and closure markers in the user's local lock directory. Run successive scans under the same account on the same machine.
 
+## Codex implementation sessions
+
+Direct Codex implementation runs begin with read-only analysis. The implementation runs in the same worktree, either resuming that exact thread or starting with a brief covering the objective, findings, constraints and acceptance checks. Both receive the mandatory rules and any correction or repair instructions. Missing, incomplete or oversized briefs fall back to the original specification. Analysis can stop for human clarification. Configured implementation retries start fresh. Local Ollama runs, their single paid fallback, triage and independent reviews keep their existing call counts.
+
+Under `codex.session`, `mode` defaults to `Auto`. Use `Resume` or `Fresh` for controlled comparisons. A missing or invalid thread ID always selects fresh. With a valid thread and unavailable usage, Auto resumes.
+
+Auto estimates the cost of carrying context as analysis input minus reported cached input plus output. This is a proxy because tool rounds can count input repeatedly. The full fresh prompt is estimated at four characters per token. Both inclusive thresholds must hold for a fresh session.
+
+- `minRatio` defaults to 2. The context estimate must be at least twice the fresh prompt estimate.
+- `minSavingsTokens` defaults to 4096. This avoids switching for small absolute gains even with a high ratio.
+
+Run `pwsh -NoProfile -File tests/session.ps1` for mock cases covering short and long issues, boundaries and missing data. These defaults are starting points. Compare similar issues under both modes using each run's `sessions.jsonl`. Group by strategy and outcome, count analysis once per run and add implementation input and output across attempts. Cached input is a subset of input. Missing counters are unknown. The decision and its reason also appear in `run.log`.
+
 ## Editing coding and review standards
 
 The checked-in `coding-standards.json` is the single source of rule content. Edit its ordered `rules` array without modifying the runner. Schema version 1 requires these fields for each rule:
