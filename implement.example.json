@@ -1,6 +1,10 @@
 {
   "baseBranch": null,
   "provider": "Ollama",
+  "cloudFallback": false,
+  "workflowMode": "Implement",
+  "hybridReview": false,
+  "autoMerge": false,
   "ollamaModel": "issuepilot-qwen3:4b",
   "stateDirectory": ".readypilot",
   "labels": {

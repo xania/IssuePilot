@@ -1,0 +1,115 @@
+$ErrorActionPreference='Stop'
+Set-StrictMode -Version Latest
+. (Join-Path $PSScriptRoot '../review-policy.ps1')
+. (Join-Path $PSScriptRoot '../cloud-fallback.ps1')
+. (Join-Path $PSScriptRoot '../hybrid-review.ps1')
+$temp=[IO.Path]::GetFullPath([IO.Path]::GetTempPath()).TrimEnd([IO.Path]::DirectorySeparatorChar)+[IO.Path]::DirectorySeparatorChar
+$root=(New-Item -ItemType Directory -Path (Join-Path $temp ('issuepilot-hybrid-test-'+[guid]::NewGuid().ToString('N')))).FullName
+$locks=$root
+$local=$root
+$repo='fixture/project'
+$n=36
+$branch='readypilot/issue-36'
+$pr=[pscustomobject]@{number=44;url='https://example.invalid/pr/44';headRefOid='head';baseRefName='main'}
+$cfg=@{codex=@{implementation=@{};fallback=@{model=$null};review=@{};maxFallbackAttempts=1}}
+$labels=@{human='human-review';implement='implement';approved='agent-approved'}
+$cancel=Join-Path $root 'cancel'
+$issue=@{title='Fixture';body='Do the task and verify with tests.'}
+$Mode='Pipeline'
+$AllowHybridReview=$true
+$AllowAutoMerge=$true
+$AllowCloudFallback=$true
+function Test-Cancellation {}
+function Test-UsagePauseError($ErrorRecord) { return [bool]$ErrorRecord.Exception.Data['test-quota'] }
+function Get-BlockingUsagePause { return $null }
+function Save-IssueChanges($Message) { $script:saved=$true }
+function Get-OpenPR($Repo,$Number) { return $pr }
+function Request-Human($Message) { $script:disposition='human-review'; $script:reason=$Message }
+function Set-IssueStatus($Label,$Color) { $script:disposition=$Label }
+function Set-ClosedPRStatus($Pull) { throw 'Unexpected closed PR' }
+function Start-Sleep {}
+function gh {
+    if ($args[0] -ne 'pr' -or $args[1] -ne 'checks') {throw 'Unexpected gh call'}
+    $global:LASTEXITCODE=0
+    if($script:checks -eq 'missing'){return '[]'}
+    if($script:checks -eq 'failed'){$global:LASTEXITCODE=1;return '[{"bucket":"fail"}]'}
+    if($script:checks -eq 'pending'){$global:LASTEXITCODE=8;return '[{"bucket":"pending"}]'}
+    return '[{"bucket":"pass","name":"tests"}]'
+}
+function Invoke-Checked($File,$Arguments) {
+    if ($File -eq 'git' -and '--name-status' -in $Arguments) { return 'M src/File.cs' }
+    if ($File -ne 'gh') { throw 'Unexpected mock command' }
+    switch ($Arguments[1]) {
+        'view' { return @{number=44;url=$pr.url;headRefOid=$script:head;baseRefOid='base';baseRefName='main';headRefName=$branch;state=$script:prState;isDraft=$script:draft;isCrossRepository=$false;mergeable='MERGEABLE';mergeStateStatus='CLEAN';reviewDecision='APPROVED'}|ConvertTo-Json -Compress }
+        'comment' { $script:comment=Get-Content -LiteralPath $Arguments[-1] -Raw; return }
+        'ready' { $script:draft=$false;return }
+        'merge' {
+            if ('--admin' -in $Arguments -or '--match-head-commit' -notin $Arguments -or $Arguments[-1] -ne 'head' -or $script:checks -ne 'passed') { throw 'Unsafe merge arguments/evidence' }
+            $script:merges++;$script:prState='MERGED'; return
+        }
+    }
+    throw 'Unexpected mocked GitHub operation'
+}
+function Invoke-Codex($Settings,$PromptText,$Sandbox,$OutputFile) {
+    $script:calls+= "$selectedProvider/$Sandbox"
+    if ($selectedProvider -eq 'Codex' -and $script:quotaOnce) {
+        $script:quotaOnce=$false
+        $e=[InvalidOperationException]::new('Mock quota pause')
+        $e.Data['test-quota']=$true
+        throw $e
+    }
+    if ($Sandbox -eq 'read-only') {
+        if ($selectedProvider -eq 'Codex' -and $PromptText -notmatch 'BEGIN LOCAL REVIEW') {throw 'Paid reviewer did not receive local findings'}
+        $verdict=if($selectedProvider -eq 'Codex'){$script:paidReview}else{'APPROVED'}
+        $verdict | Set-Content -LiteralPath $OutputFile
+    } else {
+        $verdict=if($selectedProvider -eq 'Codex'){'COMPLETE'}else{$script:localVerdict}
+        $verdict | Set-Content -LiteralPath $OutputFile
+        if($selectedProvider -eq 'Ollama' -and $script:testFailure) {
+            '{"type":"item.completed","item":{"type":"command_execution","command":"dotnet test","exit_code":1}}' | Set-Content -LiteralPath "$OutputFile.jsonl"
+        }
+    }
+}
+function Reset-Test($Name) {
+    $script:key=$Name
+    $script:runDir=(New-Item -ItemType Directory -Path (Join-Path $root $Name)).FullName
+    $script:LogFile=Join-Path $runDir 'run.log'
+    $script:cloudFallbackMarker=Join-Path $locks "$key.cloud-fallback"
+    $script:calls=@();$script:saved=$false;$script:disposition='';$script:reason='';$script:comment='';$script:merges=0
+    $script:head='head';$script:prState='OPEN';$script:draft=$true;$script:checks='passed';$script:localVerdict='COMPLETE';$script:paidReview='APPROVED'
+    $script:testFailure=$false;$script:quotaOnce=$false
+    $script:selectedProvider='Ollama'; $script:AllowCloudFallback=$true
+}
+$implementation=Join-Path $PSScriptRoot '../implementation.ps1'
+try {
+    Reset-Test 'complete'; . $implementation
+    if (($calls -join ',') -ne 'Ollama/workspace-write' -or !$saved) {throw 'Successful local run used paid model'}
+    Reset-Test 'fallback';$localVerdict='NEEDS_CLOUD'; . $implementation
+    if (($calls -join ',') -ne 'Ollama/workspace-write,Codex/workspace-write' -or !$saved -or $selectedProvider -ne 'Ollama') {throw 'Provider fallback incorrect'}
+    Reset-Test 'human';$localVerdict='REVIEW'; . $implementation
+    if ($calls.Count -ne 1 -or $outcome -ne 'REVIEW') {throw 'Human decision launched paid fallback'}
+    Reset-Test 'verification';$testFailure=$true; . $implementation
+    if ($calls.Count -ne 2 -or $calls[1] -ne 'Codex/workspace-write') {throw 'Unresolved verification did not use fallback'}
+    Reset-Test 'quota';$localVerdict='BLOCKED';$quotaOnce=$true;. $implementation
+    if (($calls -join ',') -ne 'Ollama/workspace-write,Codex/workspace-write,Codex/workspace-write') {throw 'Quota retry repeated local model'}
+    Reset-Test 'disabled';$localVerdict='BLOCKED';$AllowCloudFallback=$false;$failed=$false
+    try {. $implementation} catch {$failed=$true}
+    if (!$failed -or $calls.Count -ne 1) {throw 'Cloud-disable switch failed'}
+    Reset-Test 'recover';'pending' | Set-Content $cloudFallbackMarker; . $implementation
+    if (($calls -join ',') -ne 'Codex/workspace-write') {throw 'Recovered fallback repeated local model'}
+    Reset-Test 'review-correction';$paidReview='CHANGES_REQUESTED'; Invoke-HybridReview 'Review this fixture.' 'head' 'base'
+    if (($calls -join ',') -ne 'Ollama/read-only,Codex/read-only' -or $disposition -ne 'implement' -or !(Test-Path (Join-Path $runDir 'pipeline-next')) -or $merges) {throw 'Correction dispatch incorrect'}
+    if ((Get-LocalCorrectionPrompt) -notmatch 'BEGIN FINDINGS') {throw 'Correction findings missing'}
+    $calls=@();Invoke-HybridReview 'Review this fixture.' 'head' 'base'
+    if($calls.Count -or $disposition -ne 'human-review'){throw 'Unchanged correction caused another model call'}
+    Reset-Test 'review-pass';Invoke-HybridReview 'Review this fixture.' 'head' 'base'
+    if ($merges -ne 1 -or $prState -ne 'MERGED') {throw 'Verified approved review did not merge exact head'}
+    Reset-Test 'no-ci';$checks='missing';Invoke-HybridReview 'Review this fixture.' 'head' 'base'
+    if ($merges -or $disposition -ne 'human-review') {throw 'Missing CI permitted merge'}
+    Reset-Test 'failed-ci';$checks='failed';Invoke-HybridReview 'Review this fixture.' 'head' 'base'
+    if ($merges -or $disposition -ne 'human-review') {throw 'Failed CI permitted merge'}
+    'PASS: fallback, quota recovery, privacy override, local/cloud reviews, correction loop, exact-head CI merge gate'
+} finally {
+    $resolved=[IO.Path]::GetFullPath($root)
+    if ($resolved.StartsWith($temp,[StringComparison]::OrdinalIgnoreCase) -and ([IO.Path]::GetFileName($resolved) -match '^issuepilot-hybrid-test-[a-f0-9]{32}$')) { Remove-Item -LiteralPath $resolved -Recurse -Force }
+}

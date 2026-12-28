@@ -199,6 +199,22 @@ try {
     $calls = @(Get-Content "$dir/codex15")
     if ($calls.Count -ne 2 -or $calls[1] -notlike 'review *' -or (Get-Content "$dir/15") -ne 'agent-approved') { throw 'Independent review was not completed exactly once' }
     'PASS: default defer, review-only, and mode isolation'
+    # Run only against the isolated copy whose Ollama preflights and agent process
+    # environment are stubbed. The normal fixture uses the mock executable.
+    if ($env:ISSUEPILOT_HYBRID_TEST -eq '1') {
+        'implement' | Set-Content "$dir/17"
+        $cfg.provider='Ollama'
+        $cfg.cloudFallback=$true
+        $cfg.workflowMode='Pipeline'
+        $cfg.hybridReview=$true
+        $cfg.autoMerge=$true
+        $cfg | ConvertTo-Json -Depth 8 | Set-Content "$dir/config.json"
+        & "$PSScriptRoot/../implement.ps1" -ConfigPath "$dir/config.json" -Repo fixture/project -IssueNumber 17
+        $calls=@(Get-Content "$dir/codex17")
+        if (($calls -join ',') -ne 'Ollama/implementation,Ollama/review,Codex/review,Ollama/implementation,Ollama/review,Codex/review') { throw "Unexpected hybrid pipeline calls: $calls" }
+        if (!(Test-Path "$dir/merged17") -or (Get-Content "$dir/17") -ne 'closed') { throw 'Hybrid approved PR not merged' }
+        'PASS: complete hybrid pipeline with separate correction session and gated merge'
+    }
     'PASS'
 } finally { Pop-Location }
 if ($dir.StartsWith((Join-Path ([IO.Path]::GetTempPath()) 'issuepilot-')) -and (Resolve-Path -LiteralPath $dir).Path -eq $dir) {

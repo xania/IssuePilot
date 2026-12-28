@@ -103,6 +103,17 @@ function Assert-LocalSandboxReady {
         [Environment]::SetEnvironmentVariable('CODEX_OSS_BASE_URL',$originalUrl,'Process')
     }
 }
+function Set-RunStage([string] $Value) {
+    $path=Join-Path $runDir 'stage'
+    $temp="$path.$PID.tmp"
+    try {
+        Set-Content -LiteralPath $temp -Value $Value
+        for($i=0;$i -lt 20;$i++) {
+            try { [IO.File]::Move($temp,$path,$true); return }
+            catch [IO.IOException] { if($i -eq 19){throw}; Start-Sleep -Milliseconds 50 }
+        }
+    } finally { Remove-Item -LiteralPath $temp -ErrorAction SilentlyContinue }
+}
 function Get-GitHubRepository([string] $Url) {
     if ($Url -match '^(?:https://github\.com/|git@github\.com:|ssh://git@github\.com/)([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+?)(?:\.git)?/?$') { return $Matches[1] }
 }
@@ -293,6 +304,7 @@ function Test-JobMode([string] $Kind,[string] $Mode) {
         'Implement' { return $Kind -in 'implement','recover' }
         'Review' { return $Kind -eq 'review' }
         'All' { return $Kind -in 'implement','recover','review' }
+        'Pipeline' { return $Kind -in 'implement','recover','review' }
         default { throw "Invalid workflow mode: $Mode" }
     }
 }

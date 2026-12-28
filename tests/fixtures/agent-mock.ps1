@@ -48,6 +48,22 @@ if ($id -in '12','13','14') {
         }
     }
 }
+if ($id -eq '17') {
+    $provider=if ($args -contains '--oss') { 'Ollama' } else { 'Codex' }
+    $phase=if ($args -contains 'read-only') { 'review' } else { 'implementation' }
+    "$provider/$phase" | Add-Content "$env:FIXTURE/codex17"
+    if ($phase -eq 'implementation') {
+        if ($provider -ne 'Ollama') { throw 'Correction must use local model' }
+        if (Test-Path 'file17') { 'corrected' | Set-Content 'file17' } else { 'first attempt' | Set-Content 'file17' }
+        'COMPLETE' | Set-Content $file
+    } elseif ($provider -eq 'Ollama') { 'APPROVED','Preliminary local review.' | Set-Content $file }
+    elseif (Test-Path "$env:FIXTURE/correct17") { 'APPROVED','Correction verified.' | Set-Content $file }
+    else {
+        'CHANGES_REQUESTED','Fix the fixture file.' | Set-Content $file
+        'requested' | Set-Content "$env:FIXTURE/correct17"
+    }
+    exit 0
+}
 if ($id -in '15','16') {
     $phase = if ($args -contains 'read-only') { 'review' } else { 'implementation' }
     "$phase $([DateTimeOffset]::UtcNow.ToUnixTimeSeconds())" | Add-Content "$env:FIXTURE/codex$id"

@@ -5,6 +5,21 @@ function Get-Sample([int]$id) {
     @{state='open';repository_url='https://api.github.com/repos/fixture/project';number=$id;title="Job $id";body='example'
       created_at=("2026-01-{0:00}T00:00:00Z" -f $id);labels=@(@{name=$status});issue_dependencies_summary=@{blocked_by=[int]($id -eq 7)}}
 }
+function Read-FixturePR($Id) {
+    $p=Get-Content "$dir/pr$Id" -Raw | ConvertFrom-Json
+    if ($Id -eq '17') {
+        $head = & $env:REAL_GIT -C "$dir/remote" rev-parse "refs/heads/$($p.headRefName)"
+        $p.headRefOid=$head
+        $p | Add-Member -NotePropertyName baseRefOid -NotePropertyValue (& $env:REAL_GIT -C "$dir/remote" rev-parse refs/heads/main) -Force
+        if (!$p.PSObject.Properties['isDraft']) { $p | Add-Member -NotePropertyName isDraft -NotePropertyValue $true }
+        $p | Add-Member -NotePropertyName mergeable -NotePropertyValue 'MERGEABLE' -Force
+        $p | Add-Member -NotePropertyName mergeStateStatus -NotePropertyValue 'CLEAN' -Force
+        $p | Add-Member -NotePropertyName reviewDecision -NotePropertyValue 'APPROVED' -Force
+        $p | ConvertTo-Json -Compress | Set-Content "$dir/pr$Id"
+        & $env:REAL_GIT -C "$dir/remote" update-ref "refs/pull/$Id/head" $head
+    }
+    return $p
+}
 if ($args[0] -eq 'api') {
     if ($args[1] -eq '-X') {
         $items = @(1..7 | ForEach-Object {Get-Sample $_})
@@ -28,9 +43,20 @@ elseif ($args[0] -eq 'issue') {
         'comment' { 'comment' | Add-Content "$dir/comments$id"; 'ok' }
     }
 } elseif ($args[0] -eq 'pr') {
-    if ($args[1] -eq 'list') {
+    if ($args[1] -eq 'checks') {
+        if ($args[2] -ne 'pr17') {throw 'Unexpected checks fixture'}
+        '[{"bucket":"pass","name":"tests","state":"SUCCESS","workflow":"CI"}]'
+    } elseif ($args[1] -eq 'ready') {
+        $p=Read-FixturePR 17; $p.isDraft=$false; $p|ConvertTo-Json -Compress|Set-Content "$dir/pr17"
+    } elseif ($args[1] -eq 'merge') {
+        $p=Read-FixturePR 17
+        if ($args -contains '--admin' -or $args -notcontains '--match-head-commit' -or $args[-1] -ne $p.headRefOid -or $p.isDraft) {throw 'Unsafe fixture merge'}
+        $p.state='MERGED';$p|ConvertTo-Json -Compress|Set-Content "$dir/pr17"
+        'merged' | Set-Content "$dir/merged17"
+        'closed' | Set-Content "$dir/17"
+    } elseif ($args[1] -eq 'list') {
         $id = ($args[[array]::IndexOf($args,'--head')+1] -split '-')[-1]
-        if ((Test-Path "$dir/pr$id") -and ($args -contains 'all' -or (Get-Content "$dir/pr$id" | ConvertFrom-Json).state -eq 'OPEN')) { '['+(Get-Content "$dir/pr$id")+']' } else { '[]' }
+        if ((Test-Path "$dir/pr$id") -and ($args -contains 'all' -or (Get-Content "$dir/pr$id" | ConvertFrom-Json).state -eq 'OPEN')) { if($id -eq '17'){ '['+(Read-FixturePR $id | ConvertTo-Json -Compress)+']' } else { '['+(Get-Content "$dir/pr$id")+']' } } else { '[]' }
     } elseif ($args[1] -eq 'create') {
         $branch = $args[[array]::IndexOf($args,'--head')+1]
         $id = ($branch -split '-')[-1]
@@ -41,7 +67,7 @@ elseif ($args[0] -eq 'issue') {
     } elseif ($args[1] -eq 'view') {
         $id = $args[2] -replace '^pr',''
         if (Test-Path "$dir/archived$id") { Get-Content "$dir/archived$id" }
-        else { Get-Content "$dir/pr$id" }
+        else { if($id -eq '17'){ Read-FixturePR $id | ConvertTo-Json -Compress } else { Get-Content "$dir/pr$id" } }
     } elseif ($args[1] -eq 'edit') {
         $file = "$dir/$($args[2])"
         $pr = Get-Content $file -Raw | ConvertFrom-Json

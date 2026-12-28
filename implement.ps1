@@ -8,12 +8,24 @@ param(
     [switch] $Watch,
     [switch] $DryRun,
     [ValidateSet('Codex','Ollama')] [string] $Provider,
-    [ValidateSet('Implement','Review','All')] [string] $Mode = 'Implement'
+    [ValidateSet('Implement','Review','All','Pipeline')] [string] $Mode = 'Implement',
+    [switch] $NoCloudFallback
 )
 
 $ConfigPath = (Resolve-Path -LiteralPath $ConfigPath -ErrorAction Stop).Path
 . "$PSScriptRoot/common.ps1"
+foreach ($flag in 'cloudFallback','hybridReview','autoMerge') {
+    if ($cfg.PSObject.Properties[$flag] -and $cfg.$flag -isnot [bool]) { throw "$flag must be a boolean." }
+}
+if (!$PSBoundParameters.ContainsKey('Mode') -and $cfg.PSObject.Properties['workflowMode']) {
+    if ($cfg.workflowMode -notin 'Implement','Review','All','Pipeline') { throw 'Invalid configured workflowMode.' }
+    $Mode=$cfg.workflowMode
+}
+$allowHybridReview = $selectedProvider -eq 'Ollama' -and !$NoCloudFallback -and $cfg.PSObject.Properties['hybridReview'] -and $cfg.hybridReview
+$allowAutoMerge = $allowHybridReview -and $cfg.PSObject.Properties['autoMerge'] -and $cfg.autoMerge
+$allowCloudFallback = $selectedProvider -eq 'Ollama' -and !$NoCloudFallback -and $cfg.PSObject.Properties['cloudFallback'] -and $cfg.cloudFallback
 if (!$DryRun) { Assert-LocalModelReady; Assert-LocalSandboxReady }
+if ($allowCloudFallback -and $Mode -ne 'Review') { Write-Host 'Cloud fallback: enabled (one Codex implementation attempt if local work fails).' }
 Write-Host "Workflow mode: $Mode"
 Write-Host "Agent provider: $selectedProvider$(if ($selectedProvider -eq 'Ollama') { " ($localModel; one concurrent agent)" })"
 if ($Watch -and $DryRun) { throw 'Choose either -DryRun or -Watch.' }
@@ -117,7 +129,10 @@ try {
                 Receive-Job $entry.Job -ErrorAction Stop | Out-Host
                 if ($entry.Job.State -ne 'Completed') { throw $entry.Job.State }
                 if (Test-Path -LiteralPath (Join-Path $entry.Dir 'paused')) { $deferred = $true }
-                else { $completed++ }
+                else {
+                    $completed++
+                    if ($Mode -eq 'Pipeline' -and (Test-Path -LiteralPath (Join-Path $entry.Dir 'pipeline-next'))) { $deferred = $true }
+                }
             } catch { $failed++; Write-Warning "$id failed: $_" }
             Remove-Job $entry.Job
             $active.Remove($id)
@@ -150,7 +165,7 @@ try {
             if ($selectedProvider -eq 'Codex' -and (Get-BlockingUsagePause)) { $deferred = $true; break }
             $item = $queue.Dequeue()
             $dir = Join-Path $run "$($item.Key)-$([guid]::NewGuid().ToString('N'))"
-            $job = Start-Job -ScriptBlock { param($scriptFile) & $scriptFile @args } -ArgumentList "$PSScriptRoot/worker.ps1",$ConfigPath,$item.Repo,$item.Number,$checkout,$dir,$cancel,$selectedProvider,$Mode
+            $job = Start-Job -ScriptBlock { param($scriptFile) & $scriptFile @args } -ArgumentList "$PSScriptRoot/worker.ps1",$ConfigPath,$item.Repo,$item.Number,$checkout,$dir,$cancel,$selectedProvider,$Mode,$allowCloudFallback,$allowHybridReview,$allowAutoMerge
             $active[$item.Key] = @{Job=$job; Item=$item; Dir=$dir; Start=[datetime]::UtcNow}
             Write-Host "Started $($item.Repo)#$($item.Number) | $dir"
         }
