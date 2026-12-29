@@ -71,7 +71,7 @@ Restrict edits to these conflict files. Do not stage unrelated files, commit, ab
 First line must be COMPLETE, REVIEW, or BLOCKED. COMPLETE means every conflict has been resolved and required verification passed or does not apply. REVIEW means a human decision is needed: explain the specific decision in a concise public question, with no secrets or local details. BLOCKED means other failures. No unsupported completion claims.
 "@
     if ($selectedProvider -eq 'Codex') {
-        $report=Invoke-PaidAgent $cfg.codex.implementation $prompt 'workspace-write' 'merge-conflict' $stage
+        $report=Invoke-PaidAgent $cfg.codex.implementation $prompt 'workspace-write' 'merge-conflict' $stage -RequireVerifiedCompletion
     } else {
         Invoke-Codex -Settings $cfg.codex.implementation -PromptText $prompt -Sandbox 'workspace-write' -OutputFile $report
     }

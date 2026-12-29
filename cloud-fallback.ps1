@@ -1,8 +1,12 @@
 # Cross-provider fallback is selected by the dispatcher from the owner's local configuration.
-function Test-UnresolvedLocalVerificationFailure([string] $Jsonl) {
-    if (!(Test-Path -LiteralPath $Jsonl)) { return $false }
-    $verifications = @{}
-    foreach ($line in Get-Content -LiteralPath $Jsonl) {
+function Test-UnresolvedLocalVerificationFailure([string[]] $Jsonl,[switch]$ExactCommand) {
+    $verifications = [Collections.Generic.Dictionary[string,bool]]::new([StringComparer]::Ordinal)
+    # Read exact attempt logs chronologically; for conflict recovery only
+    # rerunning the same failed command can clear its failure.
+    $lines = foreach ($path in $Jsonl) {
+        if ($path -and (Test-Path -LiteralPath $path)) { Get-Content -LiteralPath $path }
+    }
+    foreach ($line in $lines) {
         try { $event = $line | ConvertFrom-Json -ErrorAction Stop } catch { continue }
         if (!$event.PSObject.Properties['type'] -or $event.type -ne 'item.completed' -or !$event.PSObject.Properties['item']) { continue }
         $item=$event.item
@@ -14,7 +18,10 @@ function Test-UnresolvedLocalVerificationFailure([string] $Jsonl) {
             elseif ($command -match '(?i)\bdotnet\s+restore\b') {'dotnet-restore'}
             elseif ($command -match '(?i)\b(?:npm|pnpm|yarn|bun)\s+(?:run\s+)?test\b') {'js-test'}
             elseif ($command -match '(?i)\b(?:pytest|go\s+test|cargo\s+test|mvn\s+test|gradle\s+test)\b') {$Matches[0].ToLowerInvariant()}
-        if ($family) { $verifications[$family]=($item.exit_code -eq 0) }
+        if ($family) {
+            $key=if ($ExactCommand) { $command } else { $family }
+            $verifications[$key]=($item.exit_code -eq 0)
+        }
     }
     return ($verifications.Values -contains $false)
 }
@@ -91,7 +98,7 @@ function Write-ImplementationAttemptMetric([string] $Report, [string] $Model, [s
     if ($turns) { $record.input_tokens=$inputTokens; $record.cached_input_tokens=$cachedTokens; $record.output_tokens=$outputTokens }
     Add-Content -LiteralPath $script:LogFile -Value ('Implementation attempt ' + ($record | ConvertTo-Json -Compress))
 }
-function Invoke-PaidAgent($Settings,$Prompt,$Sandbox,[string]$Prefix,[string]$StageName) {
+function Invoke-PaidAgent($Settings,$Prompt,$Sandbox,[string]$Prefix,[string]$StageName,[switch]$RequireVerifiedCompletion) {
     $selectedProvider='Codex'
     $stage=$StageName
     $quotaRetries=0
@@ -109,7 +116,18 @@ function Invoke-PaidAgent($Settings,$Prompt,$Sandbox,[string]$Prefix,[string]$St
         $report=Join-Path $runDir "$Prefix-$quotaRetries.txt"
         try {
             Write-Host "Running $StageName for issue #$n with explicitly enabled Codex."
-            Invoke-Codex -Settings $Settings -PromptText $Prompt -Sandbox $Sandbox -OutputFile $report
+            $attemptPrompt=if ($RequireVerifiedCompletion -and $quotaRetries) {
+                $Prompt + [Environment]::NewLine + 'Inspect retained work and rerun any previously failed verification. Do not claim COMPLETE with unresolved failures.'
+            } else { $Prompt }
+            Invoke-Codex -Settings $Settings -PromptText $attemptPrompt -Sandbox $Sandbox -OutputFile $report
+            if ($RequireVerifiedCompletion -and (Test-Path -LiteralPath $report) -and (Get-Content -LiteralPath $report -TotalCount 1) -ceq 'COMPLETE') {
+                $logs=@(for ($attempt=0;$attempt -le $quotaRetries;$attempt++) {
+                    Join-Path $runDir "$Prefix-$attempt.txt.jsonl"
+                })
+                if (Test-UnresolvedLocalVerificationFailure $logs -ExactCommand) {
+                    throw 'Conflict agent claimed completion despite unresolved verification failure across quota attempts.'
+                }
+            }
             return $report
         } catch {
             if (!(Test-UsagePauseError $_)) { throw }
