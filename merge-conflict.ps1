@@ -52,7 +52,7 @@ function Invoke-LocalConflictAgent([string[]]$Paths) {
     $selectedProvider = 'Ollama'
     $localModel = if ($cfg.PSObject.Properties['ollamaModel']) { [string]$cfg.ollamaModel } else { 'gpt-oss:20b' }
     if ($localModel -notmatch '^[A-Za-z0-9][A-Za-z0-9_.:/-]*$' -or $localModel -match '(?i)(:cloud$|-cloud$)') { throw 'Configure a local Ollama model for conflict repair.' }
-    Assert-LocalModelReady
+    Assert-LocalModelReady $localModel
     Assert-LocalSandboxReady
     $stage='merge conflict repair'
     $report=Join-Path $runDir 'merge-conflict.txt'
@@ -171,7 +171,9 @@ function Invoke-MergeConflictRepair {
             throw 'Git no longer advertises the verified base and head; publication withheld.'
         }
         Test-Cancellation
-        $null=Invoke-Checked git @('-C',$worktree,'push','origin',"${newHead}:$headRef")
+        # The explicit lease requires the verified old head. The parent check
+        # above ensures this update can only fast-forward that exact commit.
+        $null=Invoke-Checked git @('-C',$worktree,'push','--no-follow-tags',"--force-with-lease=${headRef}:$head",'origin',"${newHead}:$headRef")
         $remote=Invoke-Checked git @('-C',$worktree,'ls-remote','--heads','origin',"refs/heads/$($pr.headRefName)")
         if ($remote -cne "$newHead`t$headRef") { throw 'Updated PR head could not be confirmed.' }
         $published=$true

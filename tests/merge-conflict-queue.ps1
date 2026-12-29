@@ -30,9 +30,11 @@ Write-Host $output
 $lines=$output -split '\r?\n'
 $conflict1=[array]::FindIndex([string[]]$lines,[Predicate[string]]{param($x)$x -match 'merge-conflict fixture/project#1\b'})
 $conflict4=[array]::FindIndex([string[]]$lines,[Predicate[string]]{param($x)$x -match 'merge-conflict fixture/project#4\b'})
+$behindUnknown=[array]::FindIndex([string[]]$lines,[Predicate[string]]{param($x)$x -match 'merge-conflict fixture/project#6\b'})
 $implementation=[array]::FindIndex([string[]]$lines,[Predicate[string]]{param($x)$x -match 'implement fixture/project#2\b'})
 if ($conflict1 -lt 0 -or $conflict4 -lt 0 -or $implementation -lt 0 -or $conflict1 -ge $implementation -or $conflict4 -ge $implementation) { throw 'Dispatcher did not prioritize conflicts.' }
-if ($output -match 'merge-conflict fixture/project#(3|5|6|7)\b') { throw 'Held, unknown, non-conflicting, or blocked issue was queued.' }
+if ($behindUnknown -lt 0 -or $behindUnknown -ge $implementation) { throw 'UNKNOWN mergeability bypassed priority branch integration.' }
+if ($output -match 'merge-conflict fixture/project#(3|5|7)\b') { throw 'Held, current, or blocked issue was queued.' }
 $after=Get-ChildItem -LiteralPath $dir -File | Get-FileHash
 if (Compare-Object $before $after -Property Hash,Path) { throw 'Dry run mutated fixture issues.' }
 'PASS: real dispatcher dry run prioritizes confirmed conflicts, ignores holds and other blockers, no issue mutation.'

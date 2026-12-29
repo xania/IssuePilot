@@ -106,6 +106,7 @@ function Invoke-HybridReview($ReviewPrompt,[string]$Sha,[string]$MergeBase,[swit
         $localTask=$ReviewPrompt+[Environment]::NewLine+(Get-LocalReviewInstructions)+[Environment]::NewLine+"Changed files (first 60):"+[Environment]::NewLine+$scope
         $localVerdict='HUMAN_REVIEW'; $report='Local review did not provide a valid conclusion. No runtime tests verified.'
         try {
+            if ($selectedProvider -eq 'Ollama') { Assert-LocalModelReady $localModel }
             Invoke-Codex $cfg.codex.review $localTask 'read-only' $localFile
             if (Test-Path -LiteralPath $localFile) {
                 $v=Get-Content -LiteralPath $localFile -TotalCount 1

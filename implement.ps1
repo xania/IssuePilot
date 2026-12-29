@@ -41,7 +41,6 @@ if (!$DryRun) {
             finally { $selectedProvider=$implementationProvider }
         }
     } else {
-        Assert-LocalModelReady
         Assert-LocalSandboxReady -IncludeCodex:($allowCloudFallback -or $allowHybridReview -or $allowErrorTriage -or ($allowPaidReview -and $Mode -ne 'Implement'))
     }
 }

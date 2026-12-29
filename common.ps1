@@ -50,11 +50,10 @@ if ($selectedProvider -eq 'Ollama') {
 $locks = Join-Path ([Environment]::GetFolderPath('LocalApplicationData')) 'IssuePilot/locks'
 $null = New-Item -ItemType Directory -Path $locks -Force
 
-function Assert-LocalModelReady {
-    if ($selectedProvider -ne 'Ollama') { return }
+function Assert-LocalModelReady([string]$Model) {
     try { $tags = Invoke-RestMethod -Uri 'http://127.0.0.1:11434/api/tags' -TimeoutSec 5 }
     catch { throw 'Local Ollama is not reachable on 127.0.0.1:11434. Start Ollama or explicitly select -Provider Codex.' }
-    if ($localModel -notin @($tags.models | ForEach-Object { $_.name })) { throw "Local Ollama model '$localModel' is not installed. Run ollama list, or configure an installed model." }
+    if ($Model -notin @($tags.models | ForEach-Object { $_.name })) { throw "Local Ollama model '$Model' is not installed. Run ollama list, or configure an installed model." }
 }
 function Get-AgentArguments($Settings,$Sandbox,$OutputFile,$Worktree) {
     $argsList = @('-a','never')
@@ -451,9 +450,7 @@ function Test-ManagedIntegrationCandidate($Pull,[int]$Number,[string]$Repository
     if (!$Pull -or !$Pull.PSObject.Properties['mergeable'] -or $Pull.state -ne 'OPEN' -or
         $Pull.isCrossRepository -or $Pull.headRefName -cne "readypilot/issue-$Number") { return $false }
     if (!(Test-IntegrationPR $Pull $Pull $Repository $Number)) { throw 'Invalid managed PR identity.' }
-    if ($Pull.mergeable -notin 'MERGEABLE','CONFLICTING' -and $Pull.mergeStateStatus -ne 'BEHIND') { return $false }
-
-    # GitHub can report CLEAN while behind or still report BEHIND after publication.
+    # Mergeability can be unknown, or lag behind the current branch tips.
     $baseTip=Get-LiveBranchCommit $Repository $Pull.baseRefName
     $headTip=Get-LiveBranchCommit $Repository $Pull.headRefName
     if ($headTip -cne $Pull.headRefOid) { throw 'The managed PR head changed during queue classification.' }

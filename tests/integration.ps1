@@ -209,8 +209,17 @@ try {
     & $env:REAL_GIT -C "$dir/remote" fetch -q "$dir/source" refs/heads/main:refs/heads/main
     $tip=& $env:REAL_GIT -C "$dir/source" rev-parse HEAD
     $cfg.hybridReview=$true; $cfg.autoMerge=$true
+    if ($env:ISSUEPILOT_HYBRID_TEST -eq '1') {
+        $cfg.provider='Ollama'
+        'unavailable' | Set-Content "$dir/ollama-unavailable"
+    }
     $cfg | ConvertTo-Json -Depth 8 | Set-Content "$dir/config.json"
     & "$PSScriptRoot/../implement.ps1" -Mode Pipeline -ConfigPath "$dir/config.json" -Repo fixture/project -IssueNumber 15
+    if ($env:ISSUEPILOT_HYBRID_TEST -eq '1') {
+        if (Test-Path "$dir/ollama-unexpected-probe") { throw 'Clean integration or independent review probed an unused Ollama model' }
+        Remove-Item "$dir/ollama-unavailable"
+        $cfg.provider='Codex'
+    }
     $integrated=& $env:REAL_GIT -C "$dir/remote" rev-parse refs/heads/readypilot/issue-15
     if ((& $env:REAL_GIT -C "$dir/remote" show -s --format=%P $integrated) -cne "$oldHead $tip") { throw 'Wrong integration parents' }
     $calls=@(Get-Content "$dir/codex15")

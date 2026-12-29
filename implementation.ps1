@@ -25,6 +25,7 @@ Start your final response with one status on its own line. Use REVIEW if a human
         $prompt += [Environment]::NewLine + 'If the task is too complex for you or required verification fails without a reliable fix, use NEEDS_CLOUD on the first line (not COMPLETE). Use REVIEW only for a genuine decision requiring the issue owner.'
     }
     if (!$resumeCloud) {
+        if ($selectedProvider -eq 'Ollama') { Assert-LocalModelReady $localModel }
         while ($true) {
             try {
                 $stage = 'implementation'

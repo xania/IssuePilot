@@ -78,6 +78,10 @@ function Claim-AgentHandoffs($Kind,$Sha,$Pull,$ExpectedId,[switch]$Resume) {
     if ($ExpectedId -ne 123L) {throw 'Incorrect handoff ID'}
     return $script:mockHandoffText
 }
+$localModel='fixture-local-model'
+function Assert-LocalModelReady([string]$Model) {
+    if ($Model -cne 'fixture-local-model') { throw 'Unexpected model readiness check' }
+}
 function Invoke-Codex($Settings,$PromptText,$Sandbox,$OutputFile) {
     if (@([regex]::Matches($PromptText, [regex]::Escape((Get-CodingStandards)))).Count -ne 1) { throw 'Shared coding standard missing or duplicated in hybrid prompt' }
     $script:calls+= "$selectedProvider/$Sandbox"
