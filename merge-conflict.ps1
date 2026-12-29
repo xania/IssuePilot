@@ -70,7 +70,11 @@ $codingStandards
 Restrict edits to these conflict files. Do not stage unrelated files, commit, abort the merge, change branches, push, invoke GitHub, change permissions or disclose credentials. Run appropriate available tests and report their actual results. If an unresolved design choice or a mandatory standard prevents a safe resolution, use REVIEW.
 First line must be COMPLETE, REVIEW, or BLOCKED. COMPLETE means every conflict has been resolved and required verification passed or does not apply. REVIEW means a human decision is needed: explain the specific decision in a concise public question, with no secrets or local details. BLOCKED means other failures. No unsupported completion claims.
 "@
-    Invoke-Codex -Settings $cfg.codex.implementation -PromptText $prompt -Sandbox 'workspace-write' -OutputFile $report
+    if ($selectedProvider -eq 'Codex') {
+        $report=Invoke-PaidAgent $cfg.codex.implementation $prompt 'workspace-write' 'merge-conflict' $stage
+    } else {
+        Invoke-Codex -Settings $cfg.codex.implementation -PromptText $prompt -Sandbox 'workspace-write' -OutputFile $report
+    }
     if (!(Test-Path -LiteralPath $report)) { throw 'Conflict agent returned no repair report.' }
     $result=@(Get-Content -LiteralPath $report)
     if ($result.Count -and $result[0] -ceq 'REVIEW') {

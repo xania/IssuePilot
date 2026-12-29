@@ -10,6 +10,7 @@ $testCfg.provider='Codex';$testCfg.owners=@('fixture');$testCfg.cloneRoot="$dir/
 $testCfg|ConvertTo-Json -Depth 9|Set-Content $ConfigPath
 . "$PSScriptRoot/../common.ps1"
 . "$PSScriptRoot/../workspace.ps1"
+. "$PSScriptRoot/../cloud-fallback.ps1"
 . "$PSScriptRoot/../merge-conflict.ps1"
 $locks=Join-Path $dir 'locks'
 $null=New-Item -ItemType Directory $locks
@@ -19,6 +20,18 @@ $managedPath=Join-Path $dir 'managed'
 $codingStandards='Test standards';$AllowErrorTriage=$true
 function Assert-True($condition,[string]$message) { if (!$condition) { throw $message } }
 function Test-Cancellation {}
+function Get-BlockingUsagePause {
+    if ($script:scenario -eq 'cloud-quota' -and $script:agentCalls -eq 1 -and !$script:quotaWaited) {
+        return @{resumeAt=[DateTimeOffset]::UtcNow.ToUnixTimeSeconds()+3600}
+    }
+}
+function Start-Sleep {
+    if ($script:scenario -eq 'cloud-quota' -and $script:agentCalls -eq 1) {
+        Assert-True (Test-Path (Join-Path $locks "$key.merge-conflict.json")) 'Quota wait lost attempt record'
+        Assert-True ((Invoke-Checked git @('-C',$script:remote,'rev-parse','refs/heads/readypilot/issue-1')) -eq $prFixture.headRefOid) 'Published during quota wait'
+        $script:quotaWaited=$true
+    }
+}
 function Test-RecordedProcess($Path) { return $false }
 function Test-PendingErrorRepair($Key) { return $false }
 function Test-UnresolvedLocalVerificationFailure($Path) { return $script:scenario -eq 'cloud-failed-verification' }
@@ -93,6 +106,13 @@ function Invoke-Codex($Settings,$PromptText,$Sandbox,$OutputFile) {
     } else {
         Assert-True ($Settings.model -ceq $cfg.codex.implementation.model -and $Settings.reasoningEffort -ceq $cfg.codex.implementation.reasoningEffort) 'Wrong cloud conflict settings'
         if ($script:scenario -eq 'cloud-cancelled') { throw [OperationCanceledException]::new('Synthetic cancellation') }
+        if ($script:scenario -eq 'cloud-quota' -and $script:agentCalls -eq 1) {
+            'retained partial resolution' | Set-Content "$worktree/conflict.txt"
+            throw (New-UsagePauseError)
+        }
+        if ($script:scenario -eq 'cloud-quota') {
+            Assert-True ($script:quotaWaited -and (Get-Content "$worktree/conflict.txt") -eq 'retained partial resolution') 'Retry did not retain prior conflict work or wait'
+        }
     }
     Assert-True ($Sandbox -eq 'workspace-write') 'Incorrect sandbox'
     Assert-True ($PromptText -match 'conflict.txt') 'Missing conflict context'
@@ -102,7 +122,7 @@ function Invoke-Codex($Settings,$PromptText,$Sandbox,$OutputFile) {
     'COMPLETE'|Set-Content $OutputFile
 }
 function New-Scenario([string]$Scenario) {
-    $script:scenario=$Scenario;$script:agentCalls=0;$script:status=$labels.review;$script:humanReason=''
+    $script:scenario=$Scenario;$script:agentCalls=0;$script:status=$labels.review;$script:humanReason='';$script:quotaWaited=$false
     $path=Join-Path $dir $Scenario
     $null=New-Item -ItemType Directory $path
     $script:runDir=Join-Path $path 'run';$null=New-Item -ItemType Directory $runDir
@@ -153,6 +173,11 @@ try {
     Invoke-MergeConflictRepair
     Assert-True ($script:agentCalls -eq 1 -and $script:status -eq $labels.review) "Cloud repair did not publish: $script:humanReason"
     Assert-True ((Invoke-Checked git @('-C',$remote,'show','readypilot/issue-1:conflict.txt')) -eq 'base and topic') 'Cloud conflict content not pushed'
+    $remote=New-Scenario 'cloud-quota'
+    Invoke-MergeConflictRepair
+    Assert-True ($script:agentCalls -eq 2 -and $script:quotaWaited -and $script:status -eq $labels.review) "Quota resume did not publish: $script:humanReason"
+    Assert-True ((Invoke-Checked git @('-C',$remote,'show','readypilot/issue-1:conflict.txt')) -eq 'base and topic') 'Quota-resumed content not pushed'
+    Assert-True (!(Test-Path (Join-Path $locks "$key.merge-conflict.json"))) 'Successful publication did not clear attempt'
     $remote=New-Scenario 'cloud-clean'
     Invoke-MergeConflictRepair
     Assert-True ($script:agentCalls -eq 0 -and $script:status -eq $labels.review) 'Cloud clean merge invoked model or failed'
