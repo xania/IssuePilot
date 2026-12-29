@@ -22,6 +22,11 @@
   "codex": {
     "executable": "codex",
     "profile": null,
+    "session": {
+      "mode": "Auto",
+      "minSavingsTokens": 4096,
+      "minRatio": 2
+    },
     "implementation": {
       "model": null,
       "reasoningEffort": "medium"

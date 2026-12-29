@@ -34,6 +34,16 @@ foreach($selectedProvider in 'Ollama','Codex'){
         if($selectedProvider -eq 'Codex' -and $joined -match '--oss'){throw 'Hosted inference was redirected'}
     }
 }
+$resumeSettings=[pscustomobject]@{
+    PSTypeName='ReadyPilot.Resume'; threadId=[guid]::NewGuid()
+    model=$settings.model; reasoningEffort=$settings.reasoningEffort
+}
+$selectedProvider='Codex'
+$resumeArgs=Get-AgentArguments $resumeSettings 'workspace-write' 'report' 'worktree'
+$freshArgs=Get-AgentArguments $settings 'workspace-write' 'report' 'worktree'
+if (($resumeArgs -join ' ') -cne (($freshArgs[0..($freshArgs.Count-2)] -join ' ') + " resume $($resumeSettings.threadId) -")) {
+    throw 'Compatible Resume must keep the same sandbox, approvals, worktree and model and target the explicit thread'
+}
 if($IsWindows){
     $windowsSandbox=''
     $selectedProvider='Ollama'
