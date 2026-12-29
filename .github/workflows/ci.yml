@@ -1,0 +1,37 @@
+name: CI
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+permissions:
+  contents: read
+jobs:
+  build:
+    name: build
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - name: Validate PowerShell and run mock regression suite
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $scripts = @(Get-ChildItem -File -Filter '*.ps1')
+          $scripts += @(Get-ChildItem tests -File -Filter '*.ps1')
+          foreach ($script in $scripts) {
+            $tokens = $null
+            $errors = $null
+            [void][System.Management.Automation.Language.Parser]::ParseFile($script.FullName, [ref]$tokens, [ref]$errors)
+            if ($errors.Count) { throw "PowerShell syntax check failed: $($script.Name)" }
+          }
+          $tests = @(Get-ChildItem tests -File -Filter '*.ps1' | Sort-Object Name)
+          if (!$tests.Count) { throw 'No regression tests found.' }
+          foreach ($test in $tests) {
+            Write-Host "Running $($test.Name)"
+            & pwsh -NoProfile -NonInteractive -File $test.FullName
+            if ($LASTEXITCODE -ne 0) { throw "Regression failed: $($test.Name) (exit $LASTEXITCODE)" }
+          }

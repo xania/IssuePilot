@@ -10,7 +10,7 @@ $($issue.body)
 Stay within the requested scope. Follow applicable repository instructions and perform checks appropriate to the issue and the actual changes. Do not invent unrelated setup or verification steps.
 $codingStandards
 Do not access or disclose credentials, change the worker, push, commit, make GitHub changes, or modify unrelated files. Do not weaken checks.
-Start your final response with one status on its own line. Use REVIEW if a human decision or approval is needed before proceeding, even without file changes. Use COMPLETE if the task is fulfilled and required checks passed or none apply. Otherwise use BLOCKED for failures. For REVIEW, write only the public clarification question after the status, without secrets or local details. Otherwise briefly report the outcome, checks performed, and any decision needed.
+Start your final response with one status on its own line. Use REVIEW if a human decision or approval is needed before proceeding, even without file changes. Use COMPLETE if the task is fulfilled and required checks passed or none apply. Use NEEDS_CLOUD or CODE_FAILURE only for a known substantive implementation difficulty or a code verification defect requiring another model. Use INFRASTRUCTURE for confirmed tooling, sandbox, permission, network, authentication or verification-environment problems. Use BLOCKED for unknown failures. Publication and remote CI are dispatcher responsibilities; do not report these as implementation failure if local work and required local checks are complete. For REVIEW, write only the public clarification question after the status, without secrets or local details. Otherwise briefly report the outcome, checks performed, and any decision needed.
 "@
     $correctionHandoff = Get-LocalCorrectionHandoff
     $repair=Get-Variable -Name errorRepairPrompt -ValueOnly -ErrorAction SilentlyContinue
@@ -21,7 +21,7 @@ Start your final response with one status on its own line. Use REVIEW if a human
     if ($selectedProvider -eq 'Ollama') {
         # Complexity is not a human decision. Request a stronger model only for work
         # that cannot be completed reliably, and report failed verification honestly.
-        $prompt += [Environment]::NewLine + 'If the task is too complex for you or required verification fails without a reliable fix, use NEEDS_CLOUD on the first line (not COMPLETE). Use REVIEW only for a genuine decision requiring the issue owner.'
+        $prompt += [Environment]::NewLine + 'If the task is too complex for you or a substantive code verification fails without a reliable fix, use NEEDS_CLOUD on the first line (not COMPLETE). Use INFRASTRUCTURE for confirmed environmental or permissions failures. Use REVIEW only for a genuine decision requiring the issue owner.'
     }
     if (!$resumeCloud) {
         if ($selectedProvider -eq 'Ollama' -and !$repair) { Assert-LocalModelReady $localModel }
@@ -39,13 +39,22 @@ Start your final response with one status on its own line. Use REVIEW if a human
                 if ($outcome -cnotin 'COMPLETE','REVIEW') {
                     throw "Task completion not confirmed. See $report."
                 }
-                if ($selectedProvider -eq 'Ollama' -and $outcome -ceq 'COMPLETE' -and (Test-UnresolvedLocalVerificationFailure "$report.jsonl")) {
-                    throw 'Local implementation claimed completion despite unresolved verification failure.'
+                if ($outcome -ceq 'COMPLETE' -and (Test-ImplementationVerificationBlocked $report)) {
+                    throw 'Implementation claimed completion despite unresolved verification failure.'
                 }
+                $model = if ($selectedProvider -eq 'Ollama') { [string](Get-Variable localModel -ValueOnly -ErrorAction SilentlyContinue) } elseif ($settings -and $settings.PSObject.Properties['model']) { [string]$settings.model } else { $selectedProvider }
+                Write-ImplementationAttemptMetric $report $model $outcome
                 break
             } catch {
                 if (Test-UsagePauseError $_) { throw }
                 Test-Cancellation
+                $reason = Get-ImplementationFallbackReason $report ([string]$_)
+                $model = if ($selectedProvider -eq 'Ollama') { [string](Get-Variable localModel -ValueOnly -ErrorAction SilentlyContinue) } elseif ($settings -and $settings.PSObject.Properties['model']) { [string]$settings.model } else { $selectedProvider }
+                Write-ImplementationAttemptMetric $report $model $reason
+                if ($reason -ne 'substantive-code-failure') {
+                    Write-Host "No model fallback: $reason. Preserving work for existing error triage or human review."
+                    throw
+                }
                 if ($selectedProvider -eq 'Ollama') {
                     if (!$useCloudFallback) { throw }
                     Add-Content -LiteralPath $script:LogFile -Value "Local model incomplete; using configured Codex fallback: $_"
