@@ -19,9 +19,11 @@ $root=(New-Item -ItemType Directory -Path (Join-Path $temp ('issuepilot-hybrid-t
 $locks=$root
 $local=$root
 $repo='fixture/project'
+$checkLink='https://github.com/fixture/project/actions/runs/46/job/100'
+$staleHead='abcdef0123456789abcdef0123456789abcdef01'
 $n=36
 $branch='readypilot/issue-36'
-$pr=[pscustomobject]@{number=44;url='https://example.invalid/pr/44';headRefOid='head';baseRefName='main'}
+$pr=[pscustomobject]@{number=44;url='https://example.invalid/pr/44';headRefOid='0123456789abcdef0123456789abcdef01234567';baseRefName='main'}
 $cfg=@{codex=@{implementation=@{};fallback=@{model=$null};review=@{};maxFallbackAttempts=1}}
 $labels=@{human='human-review';implement='implement';approved='agent-approved'}
 $cancel=Join-Path $root 'cancel'
@@ -40,12 +42,29 @@ function Set-IssueStatus($Label,$Color) { $script:disposition=$Label }
 function Set-ClosedPRStatus($Pull) { throw 'Unexpected closed PR' }
 function Start-Sleep {}
 function gh {
-    if ($args[0] -ne 'pr' -or $args[1] -ne 'checks') {throw 'Unexpected gh call'}
     $global:LASTEXITCODE=0
+    $state=switch ($script:checks) {
+        'failed' { 'FAILURE' }
+        'pending' { 'IN_PROGRESS' }
+        default { 'SUCCESS' }
+    }
+    if ($args[0] -eq 'api') {
+        if ($args[1] -cne "repos/$repo/commits/$($pr.headRefOid)/check-runs?per_page=100") { throw 'CI query used the wrong commit' }
+        if ($script:moveHead) { $script:head=$staleHead }
+        if ($script:checks -eq 'missing') { return }
+        $runHead=if ($script:checks -eq 'stale') { $staleHead } else { $pr.headRefOid }
+        $conclusion=if ($state -ne 'IN_PROGRESS') { $state.ToLowerInvariant() }
+        @{head_sha=$runHead;details_url=$checkLink;status='in_progress';conclusion=$conclusion;output=('large test logs' * 5000)} | ConvertTo-Json -Compress
+        return
+    }
+    if ($args[0] -ne 'pr' -or $args[1] -ne 'checks') {throw 'Unexpected gh call'}
     if($script:checks -eq 'missing'){return '[]'}
-    if($script:checks -eq 'failed'){$global:LASTEXITCODE=1;return '[{"bucket":"fail"}]'}
-    if($script:checks -eq 'pending'){$global:LASTEXITCODE=8;return '[{"bucket":"pending"}]'}
-    return '[{"bucket":"pass","name":"tests"}]'
+    $bucket=switch ($script:checks) {
+        'failed' { $global:LASTEXITCODE=1; 'fail' }
+        'pending' { $global:LASTEXITCODE=8; 'pending' }
+        default { 'pass' }
+    }
+    ConvertTo-Json -InputObject @(@{bucket=$bucket;state=$state;link=$checkLink}) -Compress
 }
 function Invoke-Checked($File,$Arguments) {
     if ($File -eq 'git' -and '--name-status' -in $Arguments) { return 'M src/File.cs' }
@@ -55,7 +74,7 @@ function Invoke-Checked($File,$Arguments) {
         'comment' { $script:comment=Get-Content -LiteralPath $Arguments[-1] -Raw; return }
         'ready' { $script:draft=$false;return }
         'merge' {
-            if ('--admin' -in $Arguments -or '--match-head-commit' -notin $Arguments -or $Arguments[-1] -ne 'head' -or $script:checks -ne 'passed') { throw 'Unsafe merge arguments/evidence' }
+            if ('--admin' -in $Arguments -or '--match-head-commit' -notin $Arguments -or $Arguments[-1] -ne $pr.headRefOid -or $script:checks -ne 'passed') { throw 'Unsafe merge arguments/evidence' }
             $script:merges++;$script:prState='MERGED'; return
         }
     }
@@ -79,6 +98,7 @@ function Invoke-Codex($Settings,$PromptText,$Sandbox,$OutputFile) {
         throw $e
     }
     if ($Sandbox -eq 'read-only') {
+        if ($selectedProvider -eq 'Codex') { $script:paidPrompt=$PromptText }
         if ($selectedProvider -eq 'Codex' -and $PromptText -notmatch 'BEGIN LOCAL REVIEW|CI required checks:') {throw 'Paid reviewer did not receive review evidence'}
         $verdict=if($selectedProvider -eq 'Codex'){$script:paidReview}else{'APPROVED'}
         if($script:diagnostic){ $verdict,$script:diagnostic | Set-Content -LiteralPath $OutputFile }
@@ -100,12 +120,13 @@ function Invoke-Codex($Settings,$PromptText,$Sandbox,$OutputFile) {
     }
 }
 function Reset-Test($Name) {
+    $script:paidPrompt='';$script:moveHead=$false
     $script:key=$Name
     $script:runDir=(New-Item -ItemType Directory -Path (Join-Path $root $Name)).FullName
     $script:LogFile=Join-Path $runDir 'run.log'
     $script:cloudFallbackMarker=Join-Path $locks "$key.cloud-fallback"
     $script:calls=@();$script:saved=$false;$script:disposition='';$script:reason='';$script:comment='';$script:merges=0
-    $script:head='head';$script:prState='OPEN';$script:draft=$true;$script:checks='passed';$script:localVerdict='COMPLETE';$script:paidReview='APPROVED'
+    $script:head=$pr.headRefOid;$script:prState='OPEN';$script:draft=$true;$script:checks='passed';$script:localVerdict='COMPLETE';$script:paidReview='APPROVED'
     $script:testFailure=$false;$script:fallbackTestFailure=$false;$script:testInfra=$false;$script:stderrFailure=$false;$script:quotaOnce=$false;$script:primaryVerdict='';$script:diagnostic=''
     $script:selectedProvider='Ollama'; $script:AllowCloudFallback=$true
 }
@@ -185,25 +206,51 @@ try {
     $cfg.codex.fallback.model=$null
     Reset-Test 'recover';'pending' | Set-Content $cloudFallbackMarker; . $implementation
     if (($calls -join ',') -ne 'Codex/workspace-write') {throw 'Recovered fallback repeated local model'}
-    Reset-Test 'review-correction';$paidReview='CHANGES_REQUESTED'; Invoke-HybridReview ("Review this fixture." + [Environment]::NewLine + (Get-CodingStandards)) 'head' 'base'
+    Reset-Test 'review-correction';$paidReview='CHANGES_REQUESTED'; Invoke-HybridReview ("Review this fixture." + [Environment]::NewLine + (Get-CodingStandards)) $pr.headRefOid 'base'
     if (($calls -join ',') -ne 'Ollama/read-only,Codex/read-only' -or $disposition -ne 'implement' -or !(Test-Path (Join-Path $runDir 'pipeline-next')) -or $merges) {throw 'Correction dispatch incorrect'}
     if ((Get-LocalCorrectionPrompt) -notmatch 'BEGIN FINDINGS') {throw 'Correction findings missing'}
-    $calls=@();Invoke-HybridReview ("Review this fixture." + [Environment]::NewLine + (Get-CodingStandards)) 'head' 'base'
+    $calls=@();Invoke-HybridReview ("Review this fixture." + [Environment]::NewLine + (Get-CodingStandards)) $pr.headRefOid 'base'
     if($calls.Count -or $disposition -ne 'human-review'){throw 'Unchanged correction caused another model call'}
-    Reset-Test 'review-pass';Invoke-HybridReview ("Review this fixture." + [Environment]::NewLine + (Get-CodingStandards)) 'head' 'base'
-    if ($merges -ne 1 -or $prState -ne 'MERGED') {throw 'Verified approved review did not merge exact head'}
-    Reset-Test 'hard-rule-review';$paidReview='HUMAN_REVIEW';Invoke-HybridReview ("Review this fixture." + [Environment]::NewLine + (Get-CodingStandards)) 'head' 'base'
+    $historicLink='https://github.com/fixture/project/actions/runs/1'
+    $reviewTask="Issue #37 for PR #46. Historical CI failed at $staleHead. See $historicLink." + [Environment]::NewLine + (Get-CodingStandards)
+    foreach ($cloudOnly in $false,$true) {
+        Reset-Test "review-pass-$cloudOnly"
+        Invoke-HybridReview $reviewTask $pr.headRefOid 'base' -CloudOnly:$cloudOnly
+        if ($merges -ne 1 -or $prState -ne 'MERGED') {throw 'Verified approved review did not merge exact head'}
+        $evidence=[regex]::Match($paidPrompt,'(?s)--- BEGIN CURRENT CI EVIDENCE ---.*?--- END CURRENT CI EVIDENCE ---').Value
+        if (!$evidence.Contains("GitHub PR head: $($pr.headRefOid)") -or !$evidence.Contains($checkLink) -or
+            !$evidence.Contains('CI required checks: passed. All checks: passed.') -or $evidence.Contains($historicLink) -or
+            $paidPrompt.Contains('large test logs') -or $evidence.Length -gt 500) {throw 'Actual paid review prompt did not contain compact current-head evidence'}
+    }
+    foreach ($scenario in 'missing','stale','failed','pending') {
+        Reset-Test "evidence-$scenario"
+        $checks=$scenario
+        Invoke-HybridReview $reviewTask $pr.headRefOid 'base' -CloudOnly
+        $expected=switch ($scenario) { 'failed' {'blocked'} 'pending' {'pending'} default {'unverified'} }
+        if (!$paidPrompt.Contains("CI required checks: $expected. All checks: $expected.") -or
+            ($paidPrompt.Contains($checkLink) -ne ($scenario -in 'failed','pending')) -or
+            $merges -or $disposition -ne 'human-review' -or (Test-Path (Join-Path $locks "$key.approved"))) {
+            throw "CI evidence did not fail closed for $scenario"
+        }
+    }
+    Reset-Test 'head-changed-during-evidence'
+    $moveHead=$true
+    Invoke-HybridReview $reviewTask $pr.headRefOid 'base' -CloudOnly
+    if ($calls.Count -or $merges -or (Get-Content (Join-Path $runDir 'pipeline-next')) -ne 'review') {
+        throw 'Changed head did not invalidate the review request'
+    }
+    Reset-Test 'hard-rule-review';$paidReview='HUMAN_REVIEW';Invoke-HybridReview ("Review this fixture." + [Environment]::NewLine + (Get-CodingStandards)) $pr.headRefOid 'base'
     if ($merges -or $disposition -ne 'human-review' -or (Test-Path (Join-Path $runDir 'pipeline-next'))) {throw 'Confirmed hard-rule violation permitted automatic merge or correction'}
-    Reset-Test 'no-ci';$checks='missing';Invoke-HybridReview ("Review this fixture." + [Environment]::NewLine + (Get-CodingStandards)) 'head' 'base'
+    Reset-Test 'no-ci';$checks='missing';Invoke-HybridReview ("Review this fixture." + [Environment]::NewLine + (Get-CodingStandards)) $pr.headRefOid 'base'
     if ($merges -or $disposition -ne 'human-review') {throw 'Missing CI permitted merge'}
-    Reset-Test 'failed-ci';$checks='failed';Invoke-HybridReview ("Review this fixture." + [Environment]::NewLine + (Get-CodingStandards)) 'head' 'base'
+    Reset-Test 'failed-ci';$checks='failed';Invoke-HybridReview ("Review this fixture." + [Environment]::NewLine + (Get-CodingStandards)) $pr.headRefOid 'base'
     if ($merges -or $disposition -ne 'human-review') {throw 'Failed CI permitted merge'}
     foreach($provider in 'Codex','Ollama') {
         Reset-Test "direct-$provider"; $selectedProvider=$provider
-        Invoke-HybridReview ("Review this fixture." + [Environment]::NewLine + (Get-CodingStandards)) 'head' 'base' -CloudOnly
+        Invoke-HybridReview ("Review this fixture." + [Environment]::NewLine + (Get-CodingStandards)) $pr.headRefOid 'base' -CloudOnly
         if (($calls -join ',') -ne 'Codex/read-only' -or $merges -ne 1) { throw "Direct review failed for $provider" }
         Reset-Test "direct-missing-ci-$provider"; $selectedProvider=$provider; $checks='missing'
-        Invoke-HybridReview ("Review this fixture." + [Environment]::NewLine + (Get-CodingStandards)) 'head' 'base' -CloudOnly
+        Invoke-HybridReview ("Review this fixture." + [Environment]::NewLine + (Get-CodingStandards)) $pr.headRefOid 'base' -CloudOnly
         if (($calls -join ',') -ne 'Codex/read-only' -or $merges -or $disposition -ne 'human-review') { throw "Direct review ignored CI for $provider" }
     }
     'PASS: fallback, quota recovery, privacy override, local/cloud reviews, direct paid review for both providers, correction loop, exact-head CI merge gate'

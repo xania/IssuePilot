@@ -21,6 +21,12 @@ function Read-FixturePR($Id) {
     return $p
 }
 if ($args[0] -eq 'api') {
+    if ($args[1] -match '^repos/fixture/project/commits/([0-9a-f]{40})/check-runs\?per_page=100$') {
+        $sha=$Matches[1]
+        if ($sha -ne (Read-FixturePR 17).headRefOid) { throw 'Unexpected CI evidence commit' }
+        @{head_sha=$sha;details_url='https://github.com/fixture/project/actions/runs/17/job/1';status='completed';conclusion='success'} | ConvertTo-Json -Compress
+        exit 0
+    }
     if ($args[1] -eq 'user') { 'fixture'; exit 0 }
     if ($args[1] -eq '--method' -and $args[2] -in 'POST','PATCH') {
         $body=(Get-Content -LiteralPath $args[5] -Raw|ConvertFrom-Json).body
@@ -68,7 +74,7 @@ elseif ($args[0] -eq 'issue') {
 } elseif ($args[0] -eq 'pr') {
     if ($args[1] -eq 'checks') {
         if ($args[2] -ne 'pr17') {throw 'Unexpected checks fixture'}
-        '[{"bucket":"pass","name":"tests","state":"SUCCESS","workflow":"CI"}]'
+        '[{"bucket":"pass","name":"tests","state":"SUCCESS","workflow":"CI","link":"https://github.com/fixture/project/actions/runs/17/job/1"}]'
     } elseif ($args[1] -eq 'ready') {
         $p=Read-FixturePR 17; $p.isDraft=$false; $p|ConvertTo-Json -Compress|Set-Content "$dir/pr17"
     } elseif ($args[1] -eq 'merge') {
