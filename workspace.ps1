@@ -168,6 +168,14 @@ function Resolve-Checkout {
     return $destination
 }
 
+function Assert-PushDestination([string]$Path,[string]$Repository) {
+    # Remote URLs may contain credentials. Never include them in the command log.
+    $urls = @(git -C $Path remote get-url --push --all origin)
+    if ($LASTEXITCODE -or $urls.Count -ne 1 -or (Get-GitHubRepository $urls[0]) -ne $Repository) {
+        throw "Unexpected push destination for $Repository."
+    }
+}
+
 function Sync-Repository {
     $lock = $null
     while (!$lock) {
@@ -177,10 +185,7 @@ function Sync-Repository {
     }
     try {
         $path = Resolve-Checkout
-        $urls = @(git -C $path remote get-url --push --all origin)
-        if ($LASTEXITCODE -or $urls.Count -ne 1 -or (Get-GitHubRepository $urls[0]) -ne $repo) {
-            throw "Unexpected push destination for $repo."
-        }
+        Assert-PushDestination $path $repo
         $null = Invoke-Checked git @('-C',$path,'fetch','--no-tags','origin',"refs/heads/${base}:refs/remotes/origin/$base")
         return $path
     } finally { $lock.Dispose() }

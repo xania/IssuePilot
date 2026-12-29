@@ -15,31 +15,69 @@ $locks=Join-Path $dir 'locks'
 $null=New-Item -ItemType Directory $locks
 $script:LogFile=Join-Path $dir 'test.log'
 $repo='fixture/project';$n=1;$key=Get-Key $repo $n
+$managedPath=Join-Path $dir 'managed'
 $codingStandards='Test standards';$AllowErrorTriage=$true
 function Assert-True($condition,[string]$message) { if (!$condition) { throw $message } }
 function Test-Cancellation {}
 function Test-RecordedProcess($Path) { return $false }
 function Test-PendingErrorRepair($Key) { return $false }
 function Test-UnresolvedLocalVerificationFailure($Path) { return $false }
-function Assert-LocalModelReady { Assert-True ($selectedProvider -eq 'Ollama') 'Local readiness used wrong provider' }
+function Invoke-RestMethod($Uri,$TimeoutSec) {
+    if ($script:scenario -eq 'clean') { throw 'Ollama is unavailable for clean integration' }
+    $expectedModel=if ($cfg.PSObject.Properties['ollamaModel']) { $cfg.ollamaModel } else { 'gpt-oss:20b' }
+    return @{models=@(@{name=$expectedModel})}
+}
 function Assert-LocalSandboxReady { Assert-True ($selectedProvider -eq 'Ollama') 'Local sandbox used wrong provider' }
 function Get-OpenPR($Name,$Number) { return $script:prFixture }
 function Get-TrackedPR($Name,$Number) { return $script:prFixture }
 function Get-ConflictPR($Url) {
     $result=$script:prFixture.PSObject.Copy()
+    if ($script:scenario -in 'base-race','head-race' -and (Test-Path "$runDir/merge-conflict-tree/.git")) {
+        $ref=if ($script:scenario -eq 'base-race') { 'refs/heads/main' } else { 'refs/heads/readypilot/issue-1' }
+        $null=Invoke-Checked git @('-C',$script:remote,'update-ref',$ref,"$($result.headRefOid)^")
+    }
+    if ($script:scenario -eq 'retarget' -and (Test-Path "$runDir/merge-conflict-tree/.git")) {
+        $result.baseRefName='other'
+    }
     $result.headRefOid=Invoke-Checked git @('-C',$script:remote,'rev-parse','readypilot/issue-1')
     if ($result.headRefOid -ne $script:prFixture.headRefOid) { $result.mergeable='MERGEABLE' }
     return $result
 }
-function Get-Issue($Number) { [pscustomobject]@{state='OPEN';labels=@([pscustomobject]@{name=$script:status})} }
+function Get-Issue($Number) { [pscustomobject]@{number=$Number;state='OPEN';labels=@([pscustomobject]@{name=$script:status})} }
 function Set-IssueStatus($Label,$Color) { $script:status=$Label }
 function Request-Human($Reason) { $script:status=$labels.human; $script:humanReason=$Reason }
 function Test-Blocked($Item,$Name) { return $false }
 function Sync-Repository { $null=Invoke-Checked git @('-C',$script:clone,'fetch','origin'); return $script:clone }
+function Get-GitHubRepository($Url) { if ([IO.Path]::GetFullPath($Url) -eq $script:remote) { return 'fixture/project' } }
 function Invoke-Checked([string]$File,[string[]]$Arguments) {
     if ($File -eq 'gh') {
+        if ($Arguments[1] -cmatch '^repos/fixture/project/git/ref/heads/(.+)$') {
+            $ref="refs/heads/$($Matches[1])"
+            $sha=Invoke-Checked git @('-C',$script:remote,'rev-parse','--verify',$ref)
+            if ($script:scenario -eq 'wrong-ref') { $ref='refs/heads/other' }
+            if ($script:scenario -eq 'fetch-mismatch' -and $ref -eq 'refs/heads/main') {
+                $sha=Invoke-Checked git @('-C',$script:remote,'rev-parse','main^')
+            }
+            return @{ref=$ref;object=@{type='commit';sha=$sha}} | ConvertTo-Json -Compress
+        }
+        if ($Arguments[1] -cmatch '^repos/fixture/project/compare/([a-f0-9]{40})\.\.\.([a-f0-9]{40})\?') {
+            $baseTip=$Matches[1]
+            $headTip=$Matches[2]
+            $behind=[int](Invoke-Checked git @('-C',$script:remote,'rev-list','--count',"$headTip..$baseTip"))
+            $status=if ($behind) { 'diverged' } else { 'ahead' }
+            return @{base_commit=@{sha=$baseTip}; status=$status; behind_by=$behind} | ConvertTo-Json -Compress
+        }
         if ($Arguments[0] -eq 'api') { return (@{state='open';labels=@(@{name=$script:status});number=$n}|ConvertTo-Json -Depth 4 -Compress) }
         throw 'Unexpected GitHub call'
+    }
+    if ($Arguments.Count -gt 2 -and $Arguments[2] -eq 'push' -and $script:scenario -in 'push-delete','push-rewind','push-change') {
+        $ref='refs/heads/readypilot/issue-1'
+        $raceArgs=switch ($script:scenario) {
+            'push-delete' { @('-d',$ref) }
+            'push-rewind' { @($ref,"$ref^") }
+            'push-change' { @($ref,'refs/heads/main') }
+        }
+        $null=Invoke-Checked git (@('-C',$script:remote,'update-ref') + $raceArgs)
     }
     $r=Invoke-NativeCaptured $File $Arguments
     if ($r.exitCode -ne 0) { throw "$File failed: $($Arguments -join ' ')" }
@@ -48,6 +86,8 @@ function Invoke-Checked([string]$File,[string[]]$Arguments) {
 function Invoke-Codex($Settings,$PromptText,$Sandbox,$OutputFile) {
     $script:agentCalls++
     Assert-True ($selectedProvider -eq 'Ollama') 'Paid implementation provider leaked into repair'
+    $expectedModel=if ($cfg.PSObject.Properties['ollamaModel']) { $cfg.ollamaModel } else { 'gpt-oss:20b' }
+    Assert-True ($localModel -ceq $expectedModel) 'Wrong local conflict model'
     Assert-True ($Sandbox -eq 'workspace-write') 'Incorrect sandbox'
     Assert-True ($PromptText -match 'conflict.txt') 'Missing conflict context'
     if ($script:scenario -eq 'human') { 'REVIEW'|Set-Content $OutputFile; return }
@@ -71,14 +111,14 @@ function New-Scenario([string]$Scenario) {
     $null=Invoke-Checked git @('-C',$source,'commit','-qam','topic')
     $head=Invoke-Checked git @('-C',$source,'rev-parse','HEAD')
     $null=Invoke-Checked git @('-C',$source,'switch','-q','main')
-    if ($Scenario -eq 'clean') { 'base'|Set-Content "$source/base.txt" }
+    if ($Scenario -in 'clean','base-race','head-race','retarget','invalid-pr','invalid-base','divergent','push-delete','push-rewind','push-change') { 'base'|Set-Content "$source/base.txt" }
     else { 'base'|Set-Content "$source/conflict.txt" }
     $null=Invoke-Checked git @('-C',$source,'add','.')
     $null=Invoke-Checked git @('-C',$source,'commit','-qm','base')
     $baseSha=Invoke-Checked git @('-C',$source,'rev-parse','HEAD')
     $null=Invoke-Checked git @('clone','-q','--bare',$source,$remote)
     $null=Invoke-Checked git @('clone','-q',$remote,$clone)
-    $script:prFixture=[pscustomobject]@{number=1;url='https://github.com/fixture/project/pull/1';state='OPEN';headRefOid=$head;baseRefOid=$baseSha;headRefName='readypilot/issue-1';baseRefName='main';isCrossRepository=$false;mergeable='CONFLICTING'}
+    $script:prFixture=[pscustomobject]@{number=1;url='https://github.com/fixture/project/pull/1';state='OPEN';headRefOid=$head;baseRefOid=$baseSha;headRefName='readypilot/issue-1';baseRefName='main';isCrossRepository=$false;mergeable='CONFLICTING';mergeStateStatus='DIRTY'}
     $script:issue=[pscustomobject]@{title='test';body='test';state='open';number=1;labels=@([pscustomobject]@{name=$labels.review})}
     Remove-Item (Join-Path $locks "$key.merge-conflict.json") -ErrorAction SilentlyContinue
     return $remote
@@ -91,27 +131,92 @@ try {
     Assert-True ((Get-JobPriority 'merge-conflict') -lt (Get-JobPriority 'implement')) 'Conflict priority'
     Assert-True (!(Test-JobCapacity 'merge-conflict' @('implement') 'Codex' 5 3)) 'Second implementation allowed'
     Assert-True (!(Test-JobMode 'merge-conflict' 'Review')) 'Review-only writes code'
-    $prFixture.mergeable='UNKNOWN';Assert-True ((Get-JobKind $issue $repo) -eq 'review') 'Unknown conflict'
-    $prFixture.mergeable='CONFLICTING';$prFixture.isCrossRepository=$true;Assert-True (!(Test-ManagedMergeConflict $prFixture 1)) 'Cross-repository conflict'
+    $prFixture.mergeable='UNKNOWN';Assert-True ((Get-JobKind $issue $repo) -eq 'merge-conflict') 'UNKNOWN behind branch bypassed priority'
+    $prFixture.mergeable='CONFLICTING';$prFixture.isCrossRepository=$true;Assert-True (!(Test-ManagedIntegrationCandidate $prFixture 1 $repo)) 'Cross-repository conflict'
     $prFixture.isCrossRepository=$false;$issue.labels[0].name=$labels.human;Assert-True (!(Get-JobKind $issue $repo)) 'Human hold'
     $issue.labels[0].name=$labels.review
+    $baseTip=$prFixture.baseRefOid
+    $prFixture.baseRefOid=Invoke-Checked git @('-C',$remote,'merge-base',$prFixture.headRefOid,$baseTip)
     Invoke-MergeConflictRepair
     Assert-True ($script:agentCalls -eq 1 -and $script:status -eq $labels.review) "Expected one local repair, got $script:agentCalls / $script:status / $script:humanReason"
     Assert-True ((Invoke-Checked git @('-C',$remote,'show','readypilot/issue-1:conflict.txt')) -eq 'base and topic') 'Resolved content not pushed'
-    Assert-True ((Invoke-Checked git @('-C',$remote,'show','-s','--format=%P','readypilot/issue-1')) -eq "$($prFixture.headRefOid) $($prFixture.baseRefOid)") 'Bad parents'
+    Assert-True ((Invoke-Checked git @('-C',$remote,'show','-s','--format=%P','readypilot/issue-1')) -eq "$($prFixture.headRefOid) $baseTip") 'Bad parents'
     $remote=New-Scenario 'clean'
+    $selectedProvider='Ollama'
+    $prFixture.mergeable='MERGEABLE'
+    $prFixture.baseRefOid=Invoke-Checked git @('-C',$remote,'merge-base',$prFixture.headRefOid,$prFixture.baseRefOid)
+    $approval=Join-Path $locks "$key.approved"
+    "1:$($prFixture.headRefOid)" | Set-Content $approval
+    $script:status=$labels.approved
+    $prFixture.mergeStateStatus='CLEAN'
+    Assert-True ((Get-JobKind $issue $repo) -eq 'merge-conflict') 'Queue trusted CLEAN instead of branch ancestry'
+    $prFixture.mergeStateStatus='BEHIND'
+    Assert-True ((Get-JobKind $issue $repo) -eq 'merge-conflict') 'Queue did not detect clean behind branch'
     Invoke-MergeConflictRepair
     Assert-True ($script:agentCalls -eq 0 -and $script:status -eq $labels.review) "Clean merge unexpectedly invoked model: $script:humanReason"
     Assert-True ((Invoke-Checked git @('-C',$remote,'show','readypilot/issue-1:base.txt')) -eq 'base') 'Clean base change not merged'
+    Assert-True (!(Test-Path $approval)) 'Previous-head approval survived integration'
+    $prFixture.headRefOid=Invoke-Checked git @('-C',$remote,'rev-parse','refs/heads/readypilot/issue-1')
+    $prFixture.baseRefOid=Invoke-Checked git @('-C',$remote,'rev-parse','refs/heads/main')
+    Assert-True ((Get-JobKind $issue $repo) -eq 'review') 'Stale BEHIND prevented fresh review'
+    Invoke-MergeConflictRepair
+    Assert-True ($script:agentCalls -eq 0 -and $script:status -eq $labels.review) 'Up-to-date branch was not a no-op'
+    Assert-True ((Invoke-Checked git @('-C',$remote,'rev-parse','refs/heads/readypilot/issue-1')) -eq $prFixture.headRefOid) 'No-op moved the head'
+    foreach ($scenario in 'push-delete','push-rewind','push-change') {
+        $remote=New-Scenario $scenario
+        $ref='refs/heads/readypilot/issue-1'
+        $expected=switch ($scenario) {
+            'push-delete' { '' }
+            'push-rewind' { Invoke-Checked git @('-C',$remote,'rev-parse',"$ref^") }
+            'push-change' { $prFixture.baseRefOid }
+        }
+        Invoke-MergeConflictRepair
+        $actual=Invoke-Checked git @('-C',$remote,'for-each-ref','--format=%(objectname)',$ref)
+        Assert-True ([string]$actual -ceq [string]$expected) "$scenario resurrected or overwrote the remote head"
+        Assert-True ($script:agentCalls -eq 0 -and $script:status -eq $labels.human) "$scenario did not stop safely"
+        Assert-True (Test-Path "$runDir/merge-conflict-tree/.git") "$scenario lost unpublished integration"
+    }
+    foreach ($scenario in 'base-race','head-race','retarget','invalid-pr','invalid-base','divergent','wrong-ref','fetch-mismatch','retained') {
+        $remote=New-Scenario $scenario
+        if ($scenario -eq 'invalid-pr') { $prFixture.url='https://github.com/other/project/pull/1' }
+        if ($scenario -eq 'invalid-base') { $prFixture.baseRefOid=$prFixture.headRefOid }
+        if ($scenario -eq 'divergent') {
+            $null=Invoke-Checked git @('-C',$clone,'branch','readypilot/issue-1','origin/main')
+        }
+        if ($scenario -eq 'retained') {
+            $null=Invoke-Checked git @('-C',$clone,'worktree','add','--detach',$managedPath,$prFixture.headRefOid)
+            'pending' | Set-Content "$managedPath/pending.txt"
+        }
+        $expected=if ($scenario -eq 'head-race') { Invoke-Checked git @('-C',$remote,'rev-parse','main^') } else { $prFixture.headRefOid }
+        Invoke-MergeConflictRepair
+        Assert-True ($script:agentCalls -eq 0) "$scenario used a model"
+        Assert-True ((Invoke-Checked git @('-C',$remote,'rev-parse','refs/heads/readypilot/issue-1')) -eq $expected) "$scenario incorrectly published"
+        if ($scenario -in 'base-race','head-race','retarget') {
+            Assert-True (Test-Path "$runDir/merge-conflict-tree/.git") "$scenario lost unpublished integration"
+        }
+        if ($scenario -eq 'retained') {
+            Assert-True ((Get-Content "$managedPath/pending.txt") -eq 'pending') 'Detached work was lost'
+            $managedPath=Join-Path $dir 'next-managed'
+        }
+    }
+    $cfg.PSObject.Properties.Remove('ollamaModel')
+    $remote=New-Scenario 'pending-implementation'
+    $script:status=$labels.implement
+    Invoke-MergeConflictRepair
+    Assert-True ($script:agentCalls -eq 1 -and $script:status -eq $labels.implement) 'Default local repair lost pending implementation'
+    Assert-True ((Invoke-Checked git @('-C',$remote,'show','readypilot/issue-1:conflict.txt')) -eq 'base and topic') 'Default local repair failed'
     foreach ($scenario in 'out-of-scope','human') {
         $remote=New-Scenario $scenario
         Invoke-MergeConflictRepair
         Assert-True ($script:status -eq $labels.human -and $script:agentCalls -eq 1) "$scenario must escalate"
         Assert-True ((Invoke-Checked git @('-C',$remote,'rev-parse','readypilot/issue-1')) -eq $prFixture.headRefOid) "$scenario incorrectly published"
         Assert-True (Test-Path "$runDir/merge-conflict-tree/.git") 'Lost retained work'
+        $record=Join-Path $locks "$key.merge-conflict.json"
+        $attempt=Get-Content $record -Raw
         $script:status=$labels.review
         Invoke-MergeConflictRepair
         Assert-True ($script:status -eq $labels.human -and $script:agentCalls -eq 1) 'Unchanged failure retried'
+        Assert-True ((Get-Content $record -Raw) -ceq $attempt) 'Unresolved attempt was overwritten'
     }
     'PASS: confirmed conflict priority, real Git clean/conflicting merges, local-only provider, scope restrictions, retained work and bounded retry.'
 } finally {

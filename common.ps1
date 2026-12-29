@@ -50,11 +50,10 @@ if ($selectedProvider -eq 'Ollama') {
 $locks = Join-Path ([Environment]::GetFolderPath('LocalApplicationData')) 'IssuePilot/locks'
 $null = New-Item -ItemType Directory -Path $locks -Force
 
-function Assert-LocalModelReady {
-    if ($selectedProvider -ne 'Ollama') { return }
+function Assert-LocalModelReady([string]$Model) {
     try { $tags = Invoke-RestMethod -Uri 'http://127.0.0.1:11434/api/tags' -TimeoutSec 5 }
     catch { throw 'Local Ollama is not reachable on 127.0.0.1:11434. Start Ollama or explicitly select -Provider Codex.' }
-    if ($localModel -notin @($tags.models | ForEach-Object { $_.name })) { throw "Local Ollama model '$localModel' is not installed. Run ollama list, or configure an installed model." }
+    if ($Model -notin @($tags.models | ForEach-Object { $_.name })) { throw "Local Ollama model '$Model' is not installed. Run ollama list, or configure an installed model." }
 }
 function Get-AgentArguments($Settings,$Sandbox,$OutputFile,$Worktree) {
     $argsList = @('-a','never')
@@ -360,8 +359,20 @@ function Get-UsageLimit($Jsonl,$Stderr) {
     return @{resumeAt=$resume+1}
 }
 
+function Get-LiveBranchCommit([string]$Repository,[string]$Branch) {
+    Assert-Repository $Repository
+    if (!$Branch -or $Branch.StartsWith('-')) { throw 'Invalid branch name.' }
+    $ref="refs/heads/$Branch"
+    $null=Invoke-Checked git @('check-ref-format',$ref)
+    $null=Invoke-Checked git @('check-ref-format','--branch',$Branch)
+    $encoded=($Branch.Split('/') | ForEach-Object { [uri]::EscapeDataString($_) }) -join '/'
+    $record=Invoke-Checked gh @('api',"repos/$Repository/git/ref/heads/$encoded") | ConvertFrom-Json
+    if ($record.ref -cne $ref -or $record.object.type -cne 'commit' -or
+        $record.object.sha -isnot [string] -or $record.object.sha -cnotmatch '^[a-f0-9]{40}\z') { throw 'GitHub did not verify the named branch commit.' }
+    return $record.object.sha
+}
 function Get-OpenPR($Name,$Number) {
-    $fields = 'number,url,headRefOid,headRefName,baseRefName,baseRefOid,isCrossRepository,state,mergeable'
+    $fields = 'number,url,headRefOid,headRefName,baseRefName,baseRefOid,isCrossRepository,state,mergeable,mergeStateStatus'
     $prs = @( (Invoke-Checked gh @('pr','list','-R',$Name,'--state','open','--head',"readypilot/issue-$Number",'--json',$fields) | ConvertFrom-Json) | Where-Object { -not $_.isCrossRepository })
     if (!$prs.Count) {
         $links = (Invoke-Checked gh @('issue','view',"$Number",'-R',$Name,'--json','closedByPullRequestsReferences') | ConvertFrom-Json).closedByPullRequestsReferences
@@ -427,11 +438,31 @@ function Test-JobMode([string] $Kind,[string] $Mode) {
         default { throw "Invalid workflow mode: $Mode" }
     }
 }
-function Test-ManagedMergeConflict($Pull,[int]$Number) {
-    return ($null -ne $Pull -and $Pull.PSObject.Properties['mergeable'] -and
-        $Pull.mergeable -eq 'CONFLICTING' -and $Pull.state -eq 'OPEN' -and
-        $Pull.PSObject.Properties['isCrossRepository'] -and !$Pull.isCrossRepository -and
-        $Pull.PSObject.Properties['headRefName'] -and $Pull.headRefName -ceq "readypilot/issue-$Number")
+function Test-IntegrationPR($Pull,$Expected,[string]$Repository,[int]$IssueNumber) {
+    return ($Pull -and $Pull.number -match '^[1-9][0-9]*\z' -and $Pull.number -eq $Expected.number -and
+        $Pull.url -eq "https://github.com/$Repository/pull/$($Pull.number)" -and
+        $Pull.state -ceq 'OPEN' -and $Pull.isCrossRepository -is [bool] -and !$Pull.isCrossRepository -and
+        $Pull.headRefName -ceq "readypilot/issue-$IssueNumber" -and
+        $Pull.baseRefName -and $Pull.baseRefName -ceq $Expected.baseRefName -and $Pull.baseRefName -cne $Pull.headRefName -and
+        $Pull.headRefOid -cmatch '^[a-f0-9]{40}\z' -and $Pull.headRefOid -ceq $Expected.headRefOid)
+}
+function Test-ManagedIntegrationCandidate($Pull,[int]$Number,[string]$Repository) {
+    if (!$Pull -or !$Pull.PSObject.Properties['mergeable'] -or $Pull.state -ne 'OPEN' -or
+        $Pull.isCrossRepository -or $Pull.headRefName -cne "readypilot/issue-$Number") { return $false }
+    if (!(Test-IntegrationPR $Pull $Pull $Repository $Number)) { throw 'Invalid managed PR identity.' }
+    # Mergeability can be unknown, or lag behind the current branch tips.
+    $baseTip=Get-LiveBranchCommit $Repository $Pull.baseRefName
+    $headTip=Get-LiveBranchCommit $Repository $Pull.headRefName
+    if ($headTip -cne $Pull.headRefOid) { throw 'The managed PR head changed during queue classification.' }
+    if ($baseTip -ceq $headTip) { return $false }
+    $comparison=Invoke-Checked gh @('api',"repos/$Repository/compare/$baseTip...${headTip}?per_page=1",
+        '--jq','{base_commit, status, behind_by}') | ConvertFrom-Json
+    $behind=$comparison.status -cin 'behind','diverged'
+    if ($comparison.base_commit.sha -cne $baseTip -or $comparison.status -cnotin 'ahead','behind','diverged' -or
+        $comparison.behind_by -notmatch '^[0-9]+\z' -or ($comparison.behind_by -gt 0) -ne $behind) {
+        throw 'The exact branch comparison could not be verified.'
+    }
+    return $behind
 }
 function Get-JobKind($Item,$Name) {
     $names = @($Item.labels | ForEach-Object { $_.name })
@@ -448,7 +479,7 @@ function Get-JobKind($Item,$Name) {
     }
     if ($names -contains $labels.implement -and $names -notcontains $labels.review -and $names -notcontains $labels.human) {
         if (Test-PendingErrorRepair $key) { return 'repair' }
-        if (Test-ManagedMergeConflict (Get-OpenPR $Name $Item.number) $Item.number) { return 'merge-conflict' }
+        if (Test-ManagedIntegrationCandidate (Get-OpenPR $Name $Item.number) $Item.number $Name) { return 'merge-conflict' }
         return 'implement'
     }
     if ($names -contains $labels.human) {
@@ -463,7 +494,7 @@ function Get-JobKind($Item,$Name) {
         $pr = Get-TrackedPR $Name $Item.number
         if ($pr -and $pr.state -eq 'MERGED') { return }
         if ($pr -and $pr.state -eq 'CLOSED') { return 'closed' }
-        if (Test-ManagedMergeConflict (Get-OpenPR $Name $Item.number) $Item.number) { return 'merge-conflict' }
+        if (Test-ManagedIntegrationCandidate (Get-OpenPR $Name $Item.number) $Item.number $Name) { return 'merge-conflict' }
         $record = Join-Path $locks "$key.pr"
         if ($pr -and (Test-Path $record) -and $pr.number -ne [int](Get-Content $record -Raw)) { return 'review' }
         if ($names -contains $labels.review) {

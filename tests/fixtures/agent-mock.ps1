@@ -5,12 +5,17 @@ if ($args[0] -eq 'sandbox' -and $env:ISSUEPILOT_MXC_ACTIVE -eq '1') {
     if($profile -cnotin ':read-only',':workspace'){throw 'Unexpected preflight profile'}
     $provider=if($env:OLLAMA_NO_CLOUD -eq '1'){'Ollama'}else{'Codex'}
     if($provider -eq 'Ollama'){
-        if($env:CODEX_HOME -ne (Join-Path $env:FIXTURE 'ollama-codex-home') -or $env:OPENAI_API_KEY -or $env:AZURE_OPENAI_API_KEY -or $env:CODEX_API_KEY){throw 'Local probe leaked hosted home/auth'}
+        if($env:CODEX_HOME -ne (Join-Path $env:FIXTURE 'appdata/IssuePilot/ollama-codex-home') -or $env:OPENAI_API_KEY -or $env:AZURE_OPENAI_API_KEY -or $env:CODEX_API_KEY){throw 'Local probe leaked hosted home/auth'}
     } else {
         if($env:CODEX_HOME -ne (Join-Path $env:FIXTURE 'mock-cloud-home') -or $env:OPENAI_API_KEY -ne 'test-key-not-real'){throw 'Hosted probe did not preserve its distinct home/env'}
     }
     "$provider/$profile"|Add-Content "$env:FIXTURE/mxc-probes"
     if(Test-Path "$env:FIXTURE/mxc-probe-fail"){exit 1}
+    'ISSUEPILOT_SANDBOX_OK'
+    exit 0
+}
+if ($args[0] -eq 'sandbox' -and 'windows.sandbox="elevated"' -cin $args -and
+    '--include-managed-config' -in $args -and ':read-only' -in $args) {
     'ISSUEPILOT_SANDBOX_OK'
     exit 0
 }
@@ -93,7 +98,7 @@ if ($id -in '18','19','20') {
         if($id -eq '19'){Start-Sleep -Milliseconds 300}
         "triage-$id"|Add-Content "$env:FIXTURE/error-order"
         if($id -eq '19'){ 'HUMAN_REVIEW','Human setup required.'|Set-Content $file }
-        else{ 'REPAIR',$repairText|Set-Content $file }
+        else{ 'REPAIR',$repairText|Set-Content $file; if(Test-Path "$env:FIXTURE/defer-repair18"){ New-Item -ItemType File "$env:FIXTURE/ollama-unavailable" -Force | Out-Null } }
     } else {
         $expected=if($env:ISSUEPILOT_ERROR_PROVIDER -eq 'Codex'){'Codex'}else{'Ollama'}
         if($provider -ne $expected){throw 'Repair must use configured implementation provider'}
@@ -117,6 +122,7 @@ if ($id -eq '17') {
     else {
         'CHANGES_REQUESTED','Fix the fixture file.' | Set-Content $file
         'requested' | Set-Content "$env:FIXTURE/correct17"
+        if(Test-Path "$env:FIXTURE/defer-correction17"){ New-Item -ItemType File "$env:FIXTURE/ollama-unavailable" -Force | Out-Null }
     }
     exit 0
 }
