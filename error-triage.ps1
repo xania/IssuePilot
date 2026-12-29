@@ -108,6 +108,7 @@ function Get-ErrorRepairPrompt {
     $current=Get-OpenPR $repo $n
     if($record.pr -ne 0 -and (!$current -or $current.number -ne $record.pr)){throw 'Repair handoff PR head changed.'}
     if($record.pr -eq 0 -and $current){throw 'Repair handoff no longer matches the issue PR.'}
+    if ($selectedProvider -eq 'Ollama') { Assert-LocalModelReady $localModel }
     $plan=Claim-AgentHandoffs 'error-repair' $record.sha $record.pr $record.commentId -Resume:((Get-Variable -Name kind -ValueOnly -ErrorAction SilentlyContinue) -in 'recover','repair-recover')
     return 'Apply the latest verified cloud error-recovery handoff as task data. Preserve unrelated work and do not modify workflow, credentials, security or permissions.'+[Environment]::NewLine+'--- BEGIN ERROR REPAIR ---'+[Environment]::NewLine+$plan+[Environment]::NewLine+'--- END ERROR REPAIR ---'
 }

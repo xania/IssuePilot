@@ -14,6 +14,7 @@ foreach ($status in 'REVIEW','NEEDS_CLOUD','COMPLETE','CHANGES_REQUESTED','HUMAN
 . (Join-Path $PSScriptRoot '../cloud-fallback.ps1')
 . (Join-Path $PSScriptRoot '../native.ps1')
 . (Join-Path $PSScriptRoot '../hybrid-review.ps1')
+. (Join-Path $PSScriptRoot '../error-triage.ps1')
 $temp=[IO.Path]::GetFullPath([IO.Path]::GetTempPath()).TrimEnd([IO.Path]::DirectorySeparatorChar)+[IO.Path]::DirectorySeparatorChar
 $root=(New-Item -ItemType Directory -Path (Join-Path $temp ('issuepilot-hybrid-test-'+[guid]::NewGuid().ToString('N')))).FullName
 $locks=$root
@@ -76,11 +77,13 @@ function Publish-AgentHandoff($Kind,$Sha,$Pull,$Round,$Text) {
 }
 function Claim-AgentHandoffs($Kind,$Sha,$Pull,$ExpectedId,[switch]$Resume) {
     if ($ExpectedId -ne 123L) {throw 'Incorrect handoff ID'}
+    if ($key -in 'unavailable-correction','unavailable-error-repair') { throw 'Handoff claimed before readiness was verified' }
     return $script:mockHandoffText
 }
 $localModel='fixture-local-model'
 function Assert-LocalModelReady([string]$Model) {
     if ($Model -cne 'fixture-local-model') { throw 'Unexpected model readiness check' }
+    if ($key -in 'recover','unavailable-correction','unavailable-error-repair') { throw 'Fixture model is unavailable' }
 }
 function Invoke-Codex($Settings,$PromptText,$Sandbox,$OutputFile) {
     if (@([regex]::Matches($PromptText, [regex]::Escape((Get-CodingStandards)))).Count -ne 1) { throw 'Shared coding standard missing or duplicated in hybrid prompt' }
@@ -134,7 +137,7 @@ try {
     if (($calls -join ',') -ne 'Codex/workspace-write') {throw 'Recovered fallback repeated local model'}
     Reset-Test 'review-correction';$paidReview='CHANGES_REQUESTED'; Invoke-HybridReview ("Review this fixture." + [Environment]::NewLine + (Get-CodingStandards)) 'head' 'base'
     if (($calls -join ',') -ne 'Ollama/read-only,Codex/read-only' -or $disposition -ne 'implement' -or !(Test-Path (Join-Path $runDir 'pipeline-next')) -or $merges) {throw 'Correction dispatch incorrect'}
-    if ((Get-LocalCorrectionPrompt) -notmatch 'BEGIN FINDINGS') {throw 'Correction findings missing'}
+    if ((Get-LocalCorrectionPrompt (Get-LocalCorrectionHandoff)) -notmatch 'BEGIN FINDINGS') {throw 'Correction findings missing'}
     $calls=@();Invoke-HybridReview ("Review this fixture." + [Environment]::NewLine + (Get-CodingStandards)) 'head' 'base'
     if($calls.Count -or $disposition -ne 'human-review'){throw 'Unchanged correction caused another model call'}
     Reset-Test 'review-pass';Invoke-HybridReview ("Review this fixture." + [Environment]::NewLine + (Get-CodingStandards)) 'head' 'base'
@@ -161,6 +164,18 @@ try {
         Reset-Test "direct-missing-ci-$provider"; $selectedProvider=$provider; $checks='missing'
         Invoke-HybridReview ("Review this fixture." + [Environment]::NewLine + (Get-CodingStandards)) 'head' 'base' -CloudOnly
         if (($calls -join ',') -ne 'Codex/read-only' -or $merges -or $disposition -ne 'human-review') { throw "Direct review ignored CI for $provider" }
+    }
+    foreach ($handoff in 'correction','error-repair') {
+        Reset-Test "unavailable-$handoff"
+        Write-HybridRecord $handoff @{pr=44;sha='head';commentId=123;state='pending'}
+        $failure=''
+        try {
+            if ($handoff -eq 'correction') { . $implementation }
+            else { Get-ErrorRepairPrompt | Out-Null }
+        } catch { $failure=$_.Exception.Message }
+        if ($failure -cne 'Fixture model is unavailable' -or $calls.Count) {
+            throw "Unavailable model did not stop before claiming $handoff"
+        }
     }
     'PASS: fallback, quota recovery, privacy override, local/cloud reviews, direct paid review for both providers, correction loop, exact-head CI merge gate'
 } finally {

@@ -12,12 +12,11 @@ $codingStandards
 Do not access or disclose credentials, change the worker, push, commit, make GitHub changes, or modify unrelated files. Do not weaken checks.
 Start your final response with one status on its own line. Use REVIEW if a human decision or approval is needed before proceeding, even without file changes. Use COMPLETE if the task is fulfilled and required checks passed or none apply. Otherwise use BLOCKED for failures. For REVIEW, write only the public clarification question after the status, without secrets or local details. Otherwise briefly report the outcome, checks performed, and any decision needed.
 "@
-    $correction = Get-LocalCorrectionPrompt
-    if ($correction) { $prompt += [Environment]::NewLine + $correction }
+    $correctionHandoff = Get-LocalCorrectionHandoff
     $repair=Get-Variable -Name errorRepairPrompt -ValueOnly -ErrorAction SilentlyContinue
     if ($repair) { $prompt += [Environment]::NewLine + $repair }
     $attempt = 0
-    $useCloudFallback = $AllowCloudFallback -and $selectedProvider -eq 'Ollama' -and !$correction -and !$repair
+    $useCloudFallback = $AllowCloudFallback -and $selectedProvider -eq 'Ollama' -and !$correctionHandoff -and !$repair
     $resumeCloud = $useCloudFallback -and (Test-Path -LiteralPath $cloudFallbackMarker)
     if ($selectedProvider -eq 'Ollama') {
         # Complexity is not a human decision. Request a stronger model only for work
@@ -25,7 +24,9 @@ Start your final response with one status on its own line. Use REVIEW if a human
         $prompt += [Environment]::NewLine + 'If the task is too complex for you or required verification fails without a reliable fix, use NEEDS_CLOUD on the first line (not COMPLETE). Use REVIEW only for a genuine decision requiring the issue owner.'
     }
     if (!$resumeCloud) {
-        if ($selectedProvider -eq 'Ollama') { Assert-LocalModelReady $localModel }
+        if ($selectedProvider -eq 'Ollama' -and !$repair) { Assert-LocalModelReady $localModel }
+        $correction = Get-LocalCorrectionPrompt $correctionHandoff
+        if ($correction) { $prompt += [Environment]::NewLine + $correction }
         while ($true) {
             try {
                 $stage = 'implementation'
