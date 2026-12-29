@@ -91,26 +91,34 @@ Run `pwsh -NoProfile -File tests/coding-standards.ps1` when changing the schema 
 
 Run `pwsh -NoProfile -File tests/integration.ps1` in a separate process. It uses a temporary local Git remote and substitutes GitHub and Codex commands. Run `pwsh -NoProfile -File tests/worktree-cleanup.ps1` for the real-Git submodule and retained-worktree regression; it uses only disposable local repositories.
 
-### Prioritized merge-conflict repair
+Run `tests/merge-conflict-queue.ps1`, `tests/merge-conflict.ps1` and
+`tests/hybrid-workflow.ps1` separately with `pwsh -NoProfile -File` to check
+dispatch priority, real Git integration, and the independent review and CI gates.
 
-In Implement, All, and Pipeline mode, a confirmed GitHub conflict on a managed,
-in-scope PR is queued ahead of ordinary implementation (after error triage and
-repair). The dispatcher uses the existing exclusive implementation slot. It
-does not treat unknown mergeability or other merge blockers as a conflict.
-Human-review holds and open dependencies continue to apply.
+### Prioritized branch integration
 
-Git first integrates the current target commit in an isolated worktree. Only
-if the merge has actual unresolved files does IssuePilot invoke the configured
-local Ollama model, in a fresh bounded workspace-write session, even if Codex
-is the implementation provider. Both the sandbox and local model must be ready;
-there is no cloud fallback for this operation. The model cannot publish the
-result. IssuePilot checks the conflict set, exact merge parents, current PR
-head/base, issue status and dependencies before a normal push to the existing
-PR. Existing pending implementation remains queued rather than being declared
-complete by a conflict repair. CI and ordinary review/merge gates still apply.
+In Implement, All, and Pipeline mode, eligible managed PRs that need base
+integration are queued ahead of ordinary implementation, after error triage and
+repair. Integration uses the existing exclusive implementation slot and honors
+human-review holds and open dependencies.
 
-Failed or interrupted conflict repairs retain their isolated worktree and log.
-An unchanged interrupted attempt will require human review rather than another
-model call. Inspect retained work before clearing the per-issue
-`merge-conflict.json` attempt record for a deliberate retry. Never force-delete
-or force-push a conflict repair.
+IssuePilot compares the named base and head on GitHub even when a mergeable
+PR reports `CLEAN`. Both tips must match the fetched Git commits. The PR's
+base SHA must match the live tip or the Git common ancestor. Git integrates
+the verified base in an isolated worktree. An up-to-date head needs no model
+call. If Git leaves unresolved paths, IssuePilot
+runs the configured local Ollama model in a bounded workspace-write session,
+scoped to those paths. The conflict model defaults to `gpt-oss:20b` when
+`ollamaModel` is omitted. The local model and sandbox must pass preflight.
+Conflict resolution has no cloud fallback.
+
+The dispatcher checks the merge parents, issue eligibility, PR identity, and
+live refs before publishing normally to the existing PR. Publication clears the
+previous approval. Automatic merge requires a fresh independent cloud review
+and passing required CI checks on the new head. Any queued implementation
+work remains pending.
+
+Failed or interrupted integrations retain their isolated worktree and
+`merge-conflict.json` attempt record. An unresolved record blocks another
+integration even when a branch has moved. Inspect both before clearing the
+record for a deliberate retry. Never force-delete or force-push a repair.

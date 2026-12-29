@@ -8,11 +8,22 @@ $cfg.provider='Codex';$cfg.cloneRoot="$dir/clones";$cfg.stateDirectory="$dir/sta
 $cfg | ConvertTo-Json -Depth 8 | Set-Content "$dir/config.json"
 'agent-review','implement','human-review','agent-approved','changes-requested','agent-review','implement' | ForEach-Object -Begin {$i=0} -Process { $i++; $_ | Set-Content "$dir/$i" }
 foreach ($id in 1,3,4,5,6,7) {
-    $mergeable=if ($id -eq 6) {'UNKNOWN'} elseif ($id -eq 5) {'MERGEABLE'} else {'CONFLICTING'}
-    @{number=$id;body="Closes #$id";state='OPEN';headRefOid='a';baseRefName='main';headRefName="readypilot/issue-$id";url="pr$id";isCrossRepository=$false;mergeable=$mergeable} | ConvertTo-Json -Compress | Set-Content "$dir/pr$id"
+    $mergeable=if ($id -eq 6) {'UNKNOWN'} elseif ($id -in 4,5) {'MERGEABLE'} else {'CONFLICTING'}
+    @{number=$id;body="Closes #$id";state='OPEN';headRefOid=("$id"*40);baseRefName='main';headRefName="readypilot/issue-$id";url="https://github.com/fixture/project/pull/$id";isCrossRepository=$false;mergeable=$mergeable;mergeStateStatus=$(if ($id -eq 4) {'BEHIND'} else {'UNKNOWN'})} | ConvertTo-Json -Compress | Set-Content "$dir/pr$id"
 }
 # Function resolution is inherited by implement.ps1 (no external gh here).
-function gh { & "$PSScriptRoot/fixtures/gh.ps1" @args }
+function gh {
+    if ($args[1] -match '^repos/fixture/project/git/ref/heads/(main|readypilot/issue-(\d))$') {
+        $sha=if ($Matches[1] -eq 'main') { 'a'*40 } else { $Matches[2]*40 }
+        return @{ref="refs/heads/$($Matches[1])";object=@{type='commit';sha=$sha}} | ConvertTo-Json -Compress
+    }
+    if ($args[1] -match '^repos/fixture/project/compare/(a{40})\.\.\.(\d)') {
+        $behind=$Matches[2] -ne '5'
+        $status=if ($behind) { 'diverged' } else { 'ahead' }
+        return @{base_commit=@{sha=$Matches[1]};status=$status;behind_by=[int]$behind} | ConvertTo-Json -Compress
+    }
+    & "$PSScriptRoot/fixtures/gh.ps1" @args
+}
 $before=Get-ChildItem -LiteralPath $dir -File | Get-FileHash
 $output=(& "$PSScriptRoot/../implement.ps1" -ConfigPath "$dir/config.json" -Repo fixture/project -Mode Pipeline -DryRun 6>&1 | Out-String)
 Write-Host $output

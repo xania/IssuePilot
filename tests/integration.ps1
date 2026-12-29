@@ -203,6 +203,25 @@ try {
     $calls = @(Get-Content "$dir/codex15")
     if ($calls.Count -ne 2 -or $calls[1] -notlike 'review *' -or (Get-Content "$dir/15") -ne 'agent-approved') { throw 'Independent review was not completed exactly once' }
     'PASS: default defer, review-only, and mode isolation'
+    # An already approved, apparently CLEAN PR still needs the new base.
+    $oldHead=& $env:REAL_GIT -C "$dir/remote" rev-parse refs/heads/readypilot/issue-15
+    & $env:REAL_GIT -C "$dir/source" commit -qm advance --allow-empty
+    & $env:REAL_GIT -C "$dir/remote" fetch -q "$dir/source" refs/heads/main:refs/heads/main
+    $tip=& $env:REAL_GIT -C "$dir/source" rev-parse HEAD
+    $cfg.hybridReview=$true; $cfg.autoMerge=$true
+    $cfg | ConvertTo-Json -Depth 8 | Set-Content "$dir/config.json"
+    & "$PSScriptRoot/../implement.ps1" -Mode Pipeline -ConfigPath "$dir/config.json" -Repo fixture/project -IssueNumber 15
+    $integrated=& $env:REAL_GIT -C "$dir/remote" rev-parse refs/heads/readypilot/issue-15
+    if ((& $env:REAL_GIT -C "$dir/remote" show -s --format=%P $integrated) -cne "$oldHead $tip") { throw 'Wrong integration parents' }
+    $calls=@(Get-Content "$dir/codex15")
+    if ($calls.Count -ne 3 -or $calls[2] -notlike 'review *' -or
+        (Get-Content (Join-Path $locks 'fixture!project!15.approved')) -cne "15:$integrated" -or
+        (Get-Content "$dir/required15" -Tail 1) -cne $integrated -or (Get-Content "$dir/merged15") -cne $integrated) {
+        throw 'Integration must get exactly one fresh paid review and required CI on the published commit.'
+    }
+    'PASS: clean integration, fresh approval, required CI and normal merge on the exact new head'
+    $cfg.hybridReview=$false; $cfg.autoMerge=$false
+    $cfg | ConvertTo-Json -Depth 8 | Set-Content "$dir/config.json"
     # Run only against the isolated copy whose Ollama preflights and agent process
     # environment are stubbed. The normal fixture uses the mock executable.
     if ($env:ISSUEPILOT_HYBRID_TEST -eq '1') {

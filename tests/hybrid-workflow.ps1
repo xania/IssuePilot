@@ -34,6 +34,15 @@ function Test-Cancellation {}
 function Test-UsagePauseError($ErrorRecord) { return [bool]$ErrorRecord.Exception.Data['test-quota'] }
 function Get-BlockingUsagePause { return $null }
 function Save-IssueChanges($Message) { $script:saved=$true }
+function Get-LiveBranchCommit($Repository,$Name) {
+    if ($Name -eq 'main') {
+        if ($key -eq 'advanced-base') { return 'new-base' }
+        return 'base'
+    }
+    if ($Name -eq $branch -and $key -eq 'advanced-head') { return 'new-head' }
+    if ($Name -eq $branch) { return $script:head }
+    throw 'Unexpected branch queried'
+}
 function Get-OpenPR($Repo,$Number) { return $pr }
 function Request-Human($Message) { $script:disposition='human-review'; $script:reason=$Message }
 function Set-IssueStatus($Label,$Color) { $script:disposition=$Label }
@@ -126,6 +135,15 @@ try {
     if($calls.Count -or $disposition -ne 'human-review'){throw 'Unchanged correction caused another model call'}
     Reset-Test 'review-pass';Invoke-HybridReview ("Review this fixture." + [Environment]::NewLine + (Get-CodingStandards)) 'head' 'base'
     if ($merges -ne 1 -or $prState -ne 'MERGED') {throw 'Verified approved review did not merge exact head'}
+    foreach ($race in 'advanced-base','advanced-head') {
+        Reset-Test $race
+        Invoke-HybridReview ("Review this fixture." + [Environment]::NewLine + (Get-CodingStandards)) 'head' 'base' -CloudOnly
+        if ($merges -or $disposition -ne 'human-review') {throw "Stale PR metadata allowed a merge after $race"}
+    }
+    Reset-Test 'stale-approval'
+    '44:previous-head' | Set-Content (Join-Path $locks "$key.approved")
+    Invoke-HybridAutoMerge 'head' 'base'
+    if ($merges -or $disposition -ne 'human-review') {throw 'Previous-head approval permitted a merge'}
     Reset-Test 'hard-rule-review';$paidReview='HUMAN_REVIEW';Invoke-HybridReview ("Review this fixture." + [Environment]::NewLine + (Get-CodingStandards)) 'head' 'base'
     if ($merges -or $disposition -ne 'human-review' -or (Test-Path (Join-Path $runDir 'pipeline-next'))) {throw 'Confirmed hard-rule violation permitted automatic merge or correction'}
     Reset-Test 'no-ci';$checks='missing';Invoke-HybridReview ("Review this fixture." + [Environment]::NewLine + (Get-CodingStandards)) 'head' 'base'

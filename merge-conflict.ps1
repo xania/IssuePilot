@@ -1,7 +1,30 @@
 # The dispatcher owns issue and implementation-slot locks. No model selects
 # work, changes labels, commits, or publishes the result.
 function Get-ConflictPR($Url) {
-    Invoke-Checked gh @('pr','view',$Url,'--json','number,url,state,headRefOid,baseRefOid,headRefName,baseRefName,isCrossRepository,mergeable') | ConvertFrom-Json
+    Invoke-Checked gh @('pr','view',$Url,'--json','number,url,state,headRefOid,baseRefOid,headRefName,baseRefName,isCrossRepository,mergeable,mergeStateStatus') | ConvertFrom-Json
+}
+function Assert-IntegrationWorkspace([string]$Checkout,[string]$Branch,[string]$Head,[string]$IssuePath) {
+    $ref="refs/heads/$Branch"
+    $tip=Invoke-Checked git @('-C',$Checkout,'for-each-ref','--format=%(objectname)',$ref)
+    if ($tip -and $tip -cne $Head) {
+        $ancestor=Invoke-NativeCaptured git @('-C',$Checkout,'merge-base','--is-ancestor',$tip,$Head)
+        if ($ancestor.exitCode -ne 0) { throw 'Unpublished or divergent commits exist on the issue branch.' }
+    }
+    $existing=Invoke-Checked git @('-C',$Checkout,'for-each-ref','--format=%(worktreepath)',$ref)
+    if (Test-Path -LiteralPath (Join-Path $IssuePath '.git')) {
+        if (!$existing -or [IO.Path]::GetFullPath($existing) -ne [IO.Path]::GetFullPath($IssuePath)) {
+            throw 'The retained issue worktree is detached or registered on a different branch.'
+        }
+    }
+    if ($existing -and (Invoke-Checked git @('-C',$existing,'status','--porcelain','--untracked-files=all'))) {
+        throw 'An existing worktree contains unpublished changes.'
+    }
+}
+function Test-IntegrationIssue($Item,$Labels,[int]$Number) {
+    $names=@($Item.labels | ForEach-Object { $_.name })
+    return ($Item.number -eq $Number -and $Item.state -eq 'open' -and
+        $Labels.human -notin $names -and $Labels.error -notin $names -and $Labels.inProgress -notin $names -and
+        ($Labels.implement -in $names -or $Labels.review -in $names -or $Labels.changes -in $names -or $Labels.approved -in $names))
 }
 function Get-ConflictPaths([string]$Tree) {
     $raw = Invoke-Checked git @('-C',$Tree,'-c','core.quotepath=false','diff','--name-only','--diff-filter=U','-z')
@@ -27,6 +50,7 @@ function Assert-ConflictScope([string]$Tree,[string[]]$Paths,[string[]]$Index) {
 function Invoke-LocalConflictAgent([string[]]$Paths) {
     # Override only within this session. Cloud provider defaults are untouched.
     $selectedProvider = 'Ollama'
+    $localModel = if ($cfg.PSObject.Properties['ollamaModel']) { [string]$cfg.ollamaModel } else { 'gpt-oss:20b' }
     if ($localModel -notmatch '^[A-Za-z0-9][A-Za-z0-9_.:/-]*$' -or $localModel -match '(?i)(:cloud$|-cloud$)') { throw 'Configure a local Ollama model for conflict repair.' }
     Assert-LocalModelReady
     Assert-LocalSandboxReady
@@ -58,13 +82,12 @@ First line must be COMPLETE, REVIEW, or BLOCKED. COMPLETE means every conflict h
 
 }
 function Invoke-MergeConflictRepair {
-    $pr=Get-OpenPR $repo $n
-    if (!(Test-ManagedMergeConflict $pr $n)) { return }
-    $pr=Get-ConflictPR $pr.url
-    if (!(Test-ManagedMergeConflict $pr $n)) { return }
+    $listed=Get-OpenPR $repo $n
+    if (!(Test-IntegrationPR $listed $listed $repo $n)) { return }
+    $pr=Get-ConflictPR $listed.url
+    if (!(Test-IntegrationPR $pr $listed $repo $n)) { return }
     $base=$pr.baseRefName
     $head=$pr.headRefOid
-    $baseSha=$pr.baseRefOid
     $worktree=Join-Path $runDir 'merge-conflict-tree'
     $local=$null
     $published=$false
@@ -74,31 +97,25 @@ function Invoke-MergeConflictRepair {
     Set-RunStage $stage
     try {
         Test-Cancellation
-        $null=Invoke-Checked git @('check-ref-format','--branch',$base)
-        if ($head -notmatch '^[a-f0-9]{40}$' -or $baseSha -notmatch '^[a-f0-9]{40}$') { throw 'PR commit IDs could not be verified.' }
-        if (Test-Path -LiteralPath $attemptPath) {
-            $previous=Get-Content -LiteralPath $attemptPath -Raw | ConvertFrom-Json
-            if ($previous.pr -eq $pr.number -and $previous.head -eq $head -and $previous.base -eq $baseSha) {
-                Request-Human "A prior merge-conflict attempt for $($pr.url) remains unresolved. Inspect its retained work before requesting another attempt."
-                return
-            }
-        }
+        $baseSha=Get-LiveBranchCommit $repo $base
+        if ((Get-LiveBranchCommit $repo $pr.headRefName) -cne $head) { return }
         $local=Sync-Repository
-        $actualBase=Invoke-Checked git @('-C',$local,'rev-parse',"refs/remotes/origin/$base")
-        if ($actualBase -cne $baseSha) { throw 'The PR base changed during preparation; recheck before attempting repair.' }
+        $actualBase=Invoke-Checked git @('-C',$local,'rev-parse','--verify',"refs/remotes/origin/$base")
         $null=Invoke-Checked git @('-C',$local,'fetch','--no-tags','origin',"refs/heads/$($pr.headRefName):refs/remotes/origin/$($pr.headRefName)")
-        $actualHead=Invoke-Checked git @('-C',$local,'rev-parse',"refs/remotes/origin/$($pr.headRefName)")
-        if ($actualHead -cne $head) { throw 'The PR head changed during preparation.' }
-        $localTip=Invoke-Checked git @('-C',$local,'for-each-ref','--format=%(objectname)',"refs/heads/$($pr.headRefName)")
-        if ($localTip -and $localTip -cne $head) {
-            # Only accept an older local ref, not unpublished commits or divergent changes.
-            $ancestor=Invoke-NativeCaptured git @('-C',$local,'merge-base','--is-ancestor',$localTip,$head)
-            if ($ancestor.exitCode -ne 0) { throw 'Unpublished or divergent commits exist on the issue branch.' }
+        $actualHead=Invoke-Checked git @('-C',$local,'rev-parse','--verify',"refs/remotes/origin/$($pr.headRefName)")
+        if ($actualBase -cne $baseSha -or $actualHead -cne $head) { return }
+        $ancestry=Invoke-NativeCaptured git @('-C',$local,'merge-base','--is-ancestor',$baseSha,$head)
+        if ($ancestry.exitCode -eq 0) { return }
+        if ($ancestry.exitCode -ne 1) { throw 'Could not verify base ancestry.' }
+        $common=Invoke-Checked git @('-C',$local,'merge-base',$head,$baseSha)
+        if ($listed.baseRefOid -cnotin $baseSha,$common -or $pr.baseRefOid -cnotin $baseSha,$common) {
+            throw 'PR base metadata matches neither the verified tip nor the common ancestor.'
         }
-        $existing=Invoke-Checked git @('-C',$local,'for-each-ref','--format=%(worktreepath)',"refs/heads/$($pr.headRefName)")
-        if ($existing -and (Invoke-Checked git @('-C',$existing,'status','--porcelain','--untracked-files=all'))) {
-            throw 'An existing worktree contains unpublished changes.'
+        if (Test-Path -LiteralPath $attemptPath) {
+            Request-Human "A prior branch integration attempt for $($pr.url) remains unresolved. Inspect its retained work before requesting another attempt."
+            return
         }
+        Assert-IntegrationWorkspace $local $pr.headRefName $head $managedPath
         $null=Invoke-Checked git @('-C',$local,'worktree','add','--detach',$worktree,$head)
         $prepared=$true
         @{pr=$pr.number;head=$head;base=$baseSha;run=$runDir} | ConvertTo-Json -Compress | Set-Content -LiteralPath $attemptPath
@@ -113,7 +130,7 @@ function Invoke-MergeConflictRepair {
             $result=Invoke-LocalConflictAgent $paths
             if ($result.Outcome -eq 'REVIEW') {
                 $currentIssue=Get-Issue $n
-                if ($currentIssue.state -eq 'OPEN' -and @($currentIssue.labels.name | Where-Object { $_ -in @($labels.implement,$labels.review,$labels.changes,$labels.approved) }).Count) {
+                if (Test-IntegrationIssue $currentIssue $labels $n) {
                     $question=if ($result.Question.Trim()) { $result.Question } else { 'The local agent needs a design decision on the conflicting changes.' }
                     Request-Human "Conflict repair requires a human decision for $($pr.url):`n`n$question"
                 }
@@ -129,57 +146,67 @@ function Invoke-MergeConflictRepair {
         if ($mergeHead.exitCode -ne 0 -or $mergeHead.output -cne $baseSha) { throw 'Expected merge state missing; check stale GitHub mergeability.' }
         $null=Invoke-Checked git @('-C',$worktree,'diff','--cached','--check')
         $expectedTree=Invoke-Checked git @('-C',$worktree,'write-tree')
-        $null=Invoke-Checked git @('-C',$worktree,'commit','-m',"Resolve merge conflicts for issue #$n")
-        if ((Invoke-Checked git @('-C',$worktree,'rev-parse','HEAD^{tree}')) -cne $expectedTree) { throw 'The committed tree differs from the verified conflict resolution.' }
-        $parents=(Invoke-Checked git @('-C',$worktree,'show','-s','--format=%P','HEAD')) -split ' '
+        $null=Invoke-Checked git @('-C',$worktree,'commit','-m',"Integrate $base for issue #$n")
+        $newHead=Invoke-Checked git @('-C',$worktree,'rev-parse','HEAD')
+        if ((Invoke-Checked git @('-C',$worktree,'rev-parse',"${newHead}^{tree}")) -cne $expectedTree) { throw 'The committed tree differs from the verified conflict resolution.' }
+        $parents=(Invoke-Checked git @('-C',$worktree,'show','-s','--format=%P',$newHead)) -split ' '
         if ($parents.Count -ne 2 -or $parents[0] -cne $head -or $parents[1] -cne $baseSha) { throw 'Unexpected merge commit parents.' }
         Test-Cancellation
-        $latest=Get-ConflictPR $pr.url
+        Assert-IntegrationWorkspace $local $pr.headRefName $head $managedPath
         $currentIssue=Invoke-Checked gh @('api',"repos/$repo/issues/$n") | ConvertFrom-Json
-        if ($latest.state -ne 'OPEN' -or $latest.headRefOid -cne $head -or $latest.baseRefOid -cne $baseSha -or
-            $latest.isCrossRepository -or $latest.headRefName -cne $pr.headRefName -or $latest.baseRefName -cne $base -or
-            $currentIssue.state -ne 'open' -or $labels.human -in $currentIssue.labels.name -or
-            $labels.error -in $currentIssue.labels.name -or (Test-Blocked $currentIssue $repo) -or
-            @($currentIssue.labels.name | Where-Object { $_ -in @($labels.implement,$labels.review,$labels.changes,$labels.approved) }).Count -eq 0) {
-            throw 'Issue or PR changed during repair; publication withheld.'
-        }
+        if (!(Test-IntegrationIssue $currentIssue $labels $n) -or (Test-Blocked $currentIssue $repo)) { return }
         $stage='merge conflict publication'
         Set-RunStage $stage
-        $newHead=Invoke-Checked git @('-C',$worktree,'rev-parse','HEAD')
-        $null=Invoke-Checked git @('-C',$worktree,'push','origin',"HEAD:refs/heads/$($pr.headRefName)")
+        $latest=Get-ConflictPR $pr.url
+        if (!(Test-IntegrationPR $latest $pr $repo $n) -or $latest.baseRefOid -cnotin $baseSha,$common -or
+            (Get-LiveBranchCommit $repo $base) -cne $baseSha -or
+            (Get-LiveBranchCommit $repo $pr.headRefName) -cne $head) {
+            throw 'PR identity or named branch changed during integration. Publication withheld.'
+        }
+        Assert-PushDestination $worktree $repo
+        $headRef="refs/heads/$($pr.headRefName)"
+        $baseRef="refs/heads/$base"
+        $advertised=(Invoke-Checked git @('-C',$worktree,'ls-remote','--refs','origin',$baseRef,$headRef)) -split '\r?\n'
+        if ($advertised.Count -ne 2 -or "$baseSha`t$baseRef" -cnotin $advertised -or "$head`t$headRef" -cnotin $advertised) {
+            throw 'Git no longer advertises the verified base and head; publication withheld.'
+        }
+        Test-Cancellation
+        $null=Invoke-Checked git @('-C',$worktree,'push','origin',"${newHead}:$headRef")
         $remote=Invoke-Checked git @('-C',$worktree,'ls-remote','--heads','origin',"refs/heads/$($pr.headRefName)")
-        if (($remote -split '\s+')[0] -cne $newHead) { throw 'Updated PR head could not be confirmed.' }
+        if ($remote -cne "$newHead`t$headRef") { throw 'Updated PR head could not be confirmed.' }
         $published=$true
+        $approval=Join-Path $locks "$key.approved"
+        if (Test-Path -LiteralPath $approval) { Remove-Item -LiteralPath $approval }
         # GitHub may need a short interval to expose the pushed head. Do not
         # review the previously observed head if that update is still pending.
+        $expected=[pscustomobject]@{number=$pr.number;baseRefName=$base;headRefOid=$newHead}
         $confirmed=$false
         for ($i=0;$i -lt 6;$i++) {
             $latest=Get-ConflictPR $pr.url
-            if ($latest.state -eq 'OPEN' -and $latest.headRefOid -ceq $newHead) { $confirmed=$true; break }
+            if (Test-IntegrationPR $latest $expected $repo $n) { $confirmed=$true; break }
             if ($i -lt 5) { Start-Sleep -Seconds 1 }
         }
         if (!$confirmed) { throw 'GitHub did not confirm the published PR head.' }
         # If implementation was pending it must still run; a conflict-only
         # task must never silently discharge unrelated implementation work.
-        if ($labels.implement -in $issue.labels.name) { Set-IssueStatus $labels.implement '1D76DB' }
+        $currentIssue=Get-Issue $n
+        if (!(Test-IntegrationIssue $currentIssue $labels $n)) { return }
+        if ($labels.implement -in $currentIssue.labels.name) { Set-IssueStatus $labels.implement '1D76DB' }
         else { Set-IssueStatus $labels.review '5319E7' }
         Remove-Item -LiteralPath $attemptPath -ErrorAction SilentlyContinue
         Set-Content -LiteralPath (Join-Path $runDir 'pipeline-next') 'review'
-        Write-Host "Conflict repair published to existing PR $($pr.url); normal CI and review remain required."
+        Write-Host "Published branch integration to $($pr.url). Fresh review and CI remain required."
     } catch {
         Add-Content -LiteralPath $script:LogFile -Value "Merge conflict repair failed: $_"
         $currentIssue=Get-Issue $n
         # A user may have removed queue labels or closed the issue while the
         # local agent was working. Do not reverse that action on failure.
-        if ($currentIssue.state -ne 'OPEN' -or
-            @($currentIssue.labels.name | Where-Object { $_ -in @($labels.implement,$labels.review,$labels.changes,$labels.approved) }).Count -eq 0) {
-            return
-        }
+        if (!(Test-IntegrationIssue $currentIssue $labels $n)) { return }
         if ($published) {
             # Publication is not undone by a later status-update failure.
-            Request-Human "Conflict repair was published to $($pr.url), but workflow continuation could not be confirmed. Recheck the new head and CI."
+            Request-Human "Branch integration was published to $($pr.url), but workflow continuation could not be confirmed. Recheck the new head and CI."
         } else {
-            Request-Human "Automatic merge-conflict repair stopped for $($pr.url). Existing work is preserved; inspect the local conflict report and worktree before retrying."
+            Request-Human "Automatic branch integration stopped for $($pr.url). Existing work is preserved. Inspect the integration log and any retained worktree before retrying."
         }
     } finally {
         if ($prepared -and $published) { $null=Remove-WorktreeSafely $worktree }
