@@ -61,9 +61,9 @@ function Get-ImplementationFallbackReason([string] $Report, [string] $Failure) {
     }
     $evidence += $terminalErrors
     $evidence += @($commands.Values)
-    # A terminal report may describe a recovered historical failure. When command
-    # evidence exists, prefer the unresolved command diagnostics to narrative.
-    if (!$sequence -and $lines.Count -gt 1) { $evidence += @($lines | Select-Object -Skip 1 | Where-Object {$_ -notmatch '(?i)\b(?:resolved|recovered|succeeded|fixed)\b'}) }
+    # An unrelated successful command must not suppress a current terminal error.
+    # Exclude explicit historical recovery rather than discarding terminal evidence.
+    if ($lines.Count -gt 1) { $evidence += @($lines | Select-Object -Skip 1 | Where-Object {$_ -notmatch '(?i)\b(?:resolved|recovered|succeeded|fixed)\b'}) }
     if (Test-ImplementationInfrastructureDiagnostic ($evidence -join "`n")) { return 'infrastructure-or-verification' }
     if ($verdict -ceq 'NEEDS_CLOUD' -or $verdict -ceq 'CODE_FAILURE') { return 'substantive-code-failure' }
     if ($verdict -ceq 'COMPLETE' -and $jsonl -and (Test-UnresolvedLocalVerificationFailure $jsonl)) { return 'substantive-code-failure' }

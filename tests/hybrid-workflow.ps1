@@ -179,6 +179,9 @@ try {
         '{"type":"item.completed","item":{"type":"command_execution","command":"dotnet test","exit_code":1,"aggregated_output":"Expected access denied but received success"}}'
     ) | Set-Content -LiteralPath "$report.jsonl"
     if ((Get-ImplementationFallbackReason $report '') -ne 'substantive-code-failure') {throw 'Recovered infrastructure or test assertion prevented substantive fallback'}
+    'NEEDS_CLOUD','Strict MXC probe access denied (1101753)' | Set-Content -LiteralPath $report
+    '{"type":"item.completed","item":{"type":"command_execution","command":"git status","exit_code":0,"aggregated_output":"clean"}}' | Set-Content -LiteralPath "$report.jsonl"
+    if ((Get-ImplementationFallbackReason $report '') -ne 'infrastructure-or-verification') {throw 'Unrelated successful command suppressed terminal infrastructure evidence'}
     $cfg.codex.fallback.model=$null
     Reset-Test 'recover';'pending' | Set-Content $cloudFallbackMarker; . $implementation
     if (($calls -join ',') -ne 'Codex/workspace-write') {throw 'Recovered fallback repeated local model'}
