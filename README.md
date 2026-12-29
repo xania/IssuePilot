@@ -106,12 +106,14 @@ human-review holds and open dependencies.
 IssuePilot compares the named base and head on GitHub even when a mergeable
 PR reports `CLEAN`. Both tips must match the fetched Git commits. The PR's
 base SHA must match the live tip or the Git common ancestor. Git integrates
-the verified base in an isolated worktree. An up-to-date head needs no model
-call. If Git leaves unresolved paths, IssuePilot
-runs the configured local Ollama model in a bounded workspace-write session,
-scoped to those paths. The conflict model defaults to `gpt-oss:20b` when
-`ollamaModel` is omitted. The local model and sandbox must pass preflight.
-Conflict resolution has no cloud fallback.
+the verified base in an isolated worktree. Conflict-free integration needs no
+model call. If Git leaves unresolved paths, IssuePilot uses the selected
+implementation provider in a workspace-write session scoped to those paths.
+Both providers must pass the sandbox preflight. Codex uses the configured
+implementation model and reasoning effort and waits at the shared quota gate
+during a quota pause. Ollama alone requires a local model preflight, defaults
+to `gpt-oss:20b` when `ollamaModel` is omitted, and has a 20-minute conflict
+repair timeout. Conflict repair does not switch providers.
 
 The dispatcher checks the merge parents, issue eligibility, PR identity, and
 live refs before publishing normally to the existing PR. Publication clears the
