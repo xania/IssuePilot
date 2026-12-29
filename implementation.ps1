@@ -37,8 +37,8 @@ Start your final response with one status on its own line. Use REVIEW if a human
                 if ($outcome -cnotin 'COMPLETE','REVIEW') {
                     throw "Task completion not confirmed. See $report."
                 }
-                if ($selectedProvider -eq 'Ollama' -and $outcome -ceq 'COMPLETE' -and (Test-UnresolvedLocalVerificationFailure "$report.jsonl")) {
-                    throw 'Local implementation claimed completion despite unresolved verification failure.'
+                if ($outcome -ceq 'COMPLETE' -and (Test-ImplementationVerificationBlocked $report)) {
+                    throw 'Implementation claimed completion despite unresolved verification failure.'
                 }
                 $model = if ($selectedProvider -eq 'Ollama') { [string](Get-Variable localModel -ValueOnly -ErrorAction SilentlyContinue) } elseif ($settings -and $settings.PSObject.Properties['model']) { [string]$settings.model } else { $selectedProvider }
                 Write-ImplementationAttemptMetric $report $model $outcome

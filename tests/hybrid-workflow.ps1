@@ -89,8 +89,13 @@ function Invoke-Codex($Settings,$PromptText,$Sandbox,$OutputFile) {
         elseif($verdict -eq 'CHANGES_REQUESTED'){ $verdict,'Fix fixture source.' | Set-Content -LiteralPath $OutputFile }
         elseif($verdict -eq 'REVIEW'){ $verdict,'Proposed shared mutable state requires explicit human approval.' | Set-Content -LiteralPath $OutputFile }
         else { $verdict | Set-Content -LiteralPath $OutputFile }
-        if($selectedProvider -eq 'Ollama' -and $script:testFailure) {
-            '{"type":"item.completed","item":{"type":"command_execution","command":"dotnet test","exit_code":1}}' | Set-Content -LiteralPath "$OutputFile.jsonl"
+        if(($script:testFailure -and $script:calls.Count -eq 1) -or ($script:fallbackTestFailure -and $script:calls.Count -eq 2)) {
+            $output=if($script:testInfra){'CreateProcessSecurityEnvironment: Access denied'}else{'Expected access denied but received success'}
+            @{type='item.completed';item=@{type='command_execution';command='dotnet test';exit_code=1;aggregated_output=$output}} | ConvertTo-Json -Compress | Set-Content -LiteralPath "$OutputFile.jsonl"
+        }
+        if($script:stderrFailure -and $script:calls.Count -eq 1) {
+            'CreateProcessSecurityEnvironment: Access denied (1101753)' | Set-Content -LiteralPath "$OutputFile.stderr"
+            throw "Agent exited with code 1. See $OutputFile.stderr"
         }
     }
 }
@@ -101,7 +106,7 @@ function Reset-Test($Name) {
     $script:cloudFallbackMarker=Join-Path $locks "$key.cloud-fallback"
     $script:calls=@();$script:saved=$false;$script:disposition='';$script:reason='';$script:comment='';$script:merges=0
     $script:head='head';$script:prState='OPEN';$script:draft=$true;$script:checks='passed';$script:localVerdict='COMPLETE';$script:paidReview='APPROVED'
-    $script:testFailure=$false;$script:quotaOnce=$false;$script:primaryVerdict='';$script:diagnostic=''
+    $script:testFailure=$false;$script:fallbackTestFailure=$false;$script:testInfra=$false;$script:stderrFailure=$false;$script:quotaOnce=$false;$script:primaryVerdict='';$script:diagnostic=''
     $script:selectedProvider='Ollama'; $script:AllowCloudFallback=$true
 }
 $implementation=Join-Path $PSScriptRoot '../implementation.ps1'
@@ -139,6 +144,24 @@ try {
         . $implementation
         if ($calls.Count -ne 2 -or !$saved) { throw "Known code failure did not trigger configured fallback for $provider" }
     }
+    foreach($provider in 'Ollama','Codex') {
+        Reset-Test "complete-code-failure-$provider"; $selectedProvider=$provider
+        $cfg.codex.fallback.model='fixture-strong-model';$testFailure=$true
+        . $implementation
+        if($calls.Count -ne 2 -or !$saved){throw "Unresolved code verification did not fallback for $provider"}
+        Reset-Test "complete-infra-failure-$provider";$selectedProvider=$provider
+        $cfg.codex.fallback.model='fixture-strong-model';$testFailure=$true;$testInfra=$true
+        $failed=$false;try{. $implementation}catch{$failed=$true}
+        if(!$failed -or $calls.Count -ne 1 -or $saved){throw "False COMPLETE or paid fallback for $provider infrastructure"}
+        Reset-Test "stderr-infra-$provider";$selectedProvider=$provider
+        $cfg.codex.fallback.model='fixture-strong-model';$localVerdict='NEEDS_CLOUD';$primaryVerdict='NEEDS_CLOUD';$stderrFailure=$true
+        $failed=$false;try{. $implementation}catch{$failed=$true}
+        if(!$failed -or $calls.Count -ne 1 -or $saved){throw "Stderr infrastructure triggered fallback for $provider"}
+        Reset-Test "fallback-invalid-complete-$provider";$selectedProvider=$provider
+        $cfg.codex.fallback.model='fixture-strong-model';$localVerdict='NEEDS_CLOUD';$primaryVerdict='NEEDS_CLOUD';$fallbackTestFailure=$true
+        $failed=$false;try{. $implementation}catch{$failed=$true}
+        if(!$failed -or $calls.Count -ne 2 -or $saved){throw "Cloud fallback accepted unresolved verification for $provider"}
+    }
     Reset-Test 'infra-structured-tool-event'
     $report=Join-Path $runDir 'diagnostic.txt'
     'NEEDS_CLOUD' | Set-Content -LiteralPath $report
@@ -148,6 +171,14 @@ try {
     if ((Get-ImplementationFallbackReason $report '') -ne 'infrastructure-or-verification') {throw 'Structured turn failure missed'}
     '{"type":"item.completed","item":{"type":"reasoning","text":"Access denied"}}' | Set-Content -LiteralPath "$report.jsonl"
     if ((Get-ImplementationFallbackReason $report '') -ne 'substantive-code-failure') {throw 'Unrelated reasoning altered fallback'}
+    # A successful retry clears its prior failed command; application assertions
+    # mentioning authorization are code defects, not OS/agent permissions.
+    @(
+        '{"type":"item.completed","item":{"type":"command_execution","command":"dotnet restore","exit_code":1,"aggregated_output":"NU1301 unable to load the service index"}}'
+        '{"type":"item.completed","item":{"type":"command_execution","command":"dotnet restore","exit_code":0,"aggregated_output":"Success"}}'
+        '{"type":"item.completed","item":{"type":"command_execution","command":"dotnet test","exit_code":1,"aggregated_output":"Expected access denied but received success"}}'
+    ) | Set-Content -LiteralPath "$report.jsonl"
+    if ((Get-ImplementationFallbackReason $report '') -ne 'substantive-code-failure') {throw 'Recovered infrastructure or test assertion prevented substantive fallback'}
     $cfg.codex.fallback.model=$null
     Reset-Test 'recover';'pending' | Set-Content $cloudFallbackMarker; . $implementation
     if (($calls -join ',') -ne 'Codex/workspace-write') {throw 'Recovered fallback repeated local model'}
