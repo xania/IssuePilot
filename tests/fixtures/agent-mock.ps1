@@ -36,7 +36,10 @@ if ($prompt -match '^Analyze approved GitHub issue') {
     '{"objective":"Implement fixture","findings":"Existing worktree","constraints":"Preserve edits","acceptance":"Check fixture"}' | Set-Content $file
     exit 0
 }
-if ($id -eq '15' -and 'workspace-write' -in $args -and ($args[-3..-1] -join ' ') -ne 'resume 8f473ad4-b289-4912-8567-15c245fe1194 -') { throw 'Expected explicit analysis thread' }
+if ($id -eq '15' -and 'workspace-write' -in $args -and ('resume' -in $args -or
+    $prompt -notmatch 'Issue specification' -or $prompt -notmatch 'findings: Existing worktree')) {
+    throw 'Expected fresh implementation with the specification and brief'
+}
 if ($id -eq '24') {
     if ($args -notcontains '--oss' -or $args -contains 'read-only') { throw 'Shared-state human review must not launch cloud fallback or review' }
     'Ollama/implementation' | Add-Content "$env:FIXTURE/codex24"

@@ -52,16 +52,18 @@ Review mode (or explicit combined mode) checks pending reviews, approvals and re
 
 ## Codex implementation sessions
 
-Direct Codex implementation runs begin with read-only analysis. The implementation runs in the same worktree, either resuming that exact thread or starting fresh with the original specification and, when valid, a compact brief covering the objective, findings, constraints and acceptance checks. Both receive the mandatory rules and any correction or repair instructions. Analysis can stop for human clarification. Configured retries start fresh after an analysis or implementation failure. Local Ollama runs, their single paid fallback, triage and independent reviews keep their existing call counts.
+Direct Codex implementation runs begin with read-only analysis and start a fresh workspace-write session in the same worktree. The fresh prompt includes the complete original specification and, when valid, a compact brief covering the objective, findings, constraints and acceptance checks. Implementation receives the mandatory rules and any correction or repair instructions. Analysis can stop for human clarification. Configured retries start fresh after an analysis or implementation failure. Local Ollama runs, their single paid fallback, triage and independent reviews keep their existing call counts.
 
-Under `codex.session`, `mode` defaults to `Auto`. Use `Resume` or `Fresh` for controlled comparisons. A missing or invalid thread ID always selects fresh. With a valid thread and unavailable usage, Auto resumes.
+Under `codex.session`, `mode` defaults to `Auto`. Resume requires a valid thread and proof that the session already has the requested authorized permissions. Read-only or unknown permissions select Fresh for workspace-write implementation, including under forced `Resume`. A compatible thread with unavailable usage resumes in Auto.
 
-Auto estimates the cost of carrying context as analysis input minus reported cached input plus output. This is a proxy because tool rounds can count input repeatedly. The full fresh prompt is estimated at four characters per token. Both inclusive thresholds must hold for a fresh session.
+If a compatible Resume fails because the sandbox cannot launch or the permissions are incompatible, ReadyPilot tries Fresh once with the same model and workspace-write policy. Both results appear under the same attempt number. A second sandbox failure stops the run even when model retries are configured. Ordinary failures still follow the configured retry policy.
+
+For compatible sessions, Auto estimates the cost of carrying context as analysis input minus reported cached input plus output. This is a proxy because tool rounds can count input repeatedly. The full fresh prompt is estimated at four characters per token. Both inclusive thresholds must hold for Auto to choose Fresh on token cost.
 
 - `minRatio` defaults to 2. The context estimate must be at least twice the fresh prompt estimate.
 - `minSavingsTokens` defaults to 4096. This avoids switching for small absolute gains even with a high ratio.
 
-Run `pwsh -NoProfile -File tests/session.ps1` for mock cases covering short and long issues, boundaries and missing data. These defaults are starting points. Compare similar issues under both modes using each run's `sessions.jsonl`. Group by strategy and outcome, count analysis once per run and add implementation input and output across attempts. Cached input is a subset of input. Missing counters are unknown. The decision and its reason also appear in `run.log`. The `usedBrief` field indicates whether the prompt included the brief.
+Run `pwsh -NoProfile -File tests/session.ps1` for mock cases covering permissions, threshold boundaries, missing data and one-time recovery. The thresholds are starting points. For runs with compatible sessions, compare similar issues using each run's `sessions.jsonl`. Group by actual strategy and outcome, count analysis once per run and add implementation input and output across attempts. Cached input is a subset of input. Missing counters are unknown. The decision and its reason also appear in `run.log`. The `usedBrief` field indicates whether the implementation prompt included the brief.
 
 ## Editing coding and review standards
 
