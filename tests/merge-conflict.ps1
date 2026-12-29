@@ -21,13 +21,13 @@ function Assert-True($condition,[string]$message) { if (!$condition) { throw $me
 function Test-Cancellation {}
 function Test-RecordedProcess($Path) { return $false }
 function Test-PendingErrorRepair($Key) { return $false }
-function Test-UnresolvedLocalVerificationFailure($Path) { return $false }
+function Test-UnresolvedLocalVerificationFailure($Path) { return $script:scenario -eq 'cloud-failed-verification' }
 function Invoke-RestMethod($Uri,$TimeoutSec) {
-    if ($script:scenario -eq 'clean') { throw 'Ollama is unavailable for clean integration' }
+    if ($script:scenario -eq 'clean' -or $script:scenario -like 'cloud-*') { throw 'Ollama must not be probed in clean or cloud integration' }
     $expectedModel=if ($cfg.PSObject.Properties['ollamaModel']) { $cfg.ollamaModel } else { 'gpt-oss:20b' }
     return @{models=@(@{name=$expectedModel})}
 }
-function Assert-LocalSandboxReady { Assert-True ($selectedProvider -eq 'Ollama') 'Local sandbox used wrong provider' }
+function Assert-LocalSandboxReady { $expected = if ($script:scenario -like 'cloud-*') { 'Codex' } else { 'Ollama' }; Assert-True ($selectedProvider -eq $expected) 'Sandbox used wrong provider' }
 function Get-OpenPR($Name,$Number) { return $script:prFixture }
 function Get-TrackedPR($Name,$Number) { return $script:prFixture }
 function Get-ConflictPR($Url) {
@@ -85,9 +85,15 @@ function Invoke-Checked([string]$File,[string[]]$Arguments) {
 }
 function Invoke-Codex($Settings,$PromptText,$Sandbox,$OutputFile) {
     $script:agentCalls++
-    Assert-True ($selectedProvider -eq 'Ollama') 'Paid implementation provider leaked into repair'
-    $expectedModel=if ($cfg.PSObject.Properties['ollamaModel']) { $cfg.ollamaModel } else { 'gpt-oss:20b' }
-    Assert-True ($localModel -ceq $expectedModel) 'Wrong local conflict model'
+    $expectedProvider=if ($script:scenario -like 'cloud-*') { 'Codex' } else { 'Ollama' }
+    Assert-True ($selectedProvider -eq $expectedProvider) 'Wrong conflict provider'
+    if ($expectedProvider -eq 'Ollama') {
+        $expectedModel=if ($cfg.PSObject.Properties['ollamaModel']) { $cfg.ollamaModel } else { 'gpt-oss:20b' }
+        Assert-True ($localModel -ceq $expectedModel) 'Wrong local conflict model'
+    } else {
+        Assert-True ($Settings.model -ceq $cfg.codex.implementation.model -and $Settings.reasoningEffort -ceq $cfg.codex.implementation.reasoningEffort) 'Wrong cloud conflict settings'
+        if ($script:scenario -eq 'cloud-cancelled') { throw [OperationCanceledException]::new('Synthetic cancellation') }
+    }
     Assert-True ($Sandbox -eq 'workspace-write') 'Incorrect sandbox'
     Assert-True ($PromptText -match 'conflict.txt') 'Missing conflict context'
     if ($script:scenario -eq 'human') { 'REVIEW'|Set-Content $OutputFile; return }
@@ -111,7 +117,7 @@ function New-Scenario([string]$Scenario) {
     $null=Invoke-Checked git @('-C',$source,'commit','-qam','topic')
     $head=Invoke-Checked git @('-C',$source,'rev-parse','HEAD')
     $null=Invoke-Checked git @('-C',$source,'switch','-q','main')
-    if ($Scenario -in 'clean','base-race','head-race','retarget','invalid-pr','invalid-base','divergent','push-delete','push-rewind','push-change') { 'base'|Set-Content "$source/base.txt" }
+    if ($Scenario -in 'clean','cloud-clean','base-race','head-race','retarget','invalid-pr','invalid-base','divergent','push-delete','push-rewind','push-change') { 'base'|Set-Content "$source/base.txt" }
     else { 'base'|Set-Content "$source/conflict.txt" }
     $null=Invoke-Checked git @('-C',$source,'add','.')
     $null=Invoke-Checked git @('-C',$source,'commit','-qm','base')
@@ -124,6 +130,7 @@ function New-Scenario([string]$Scenario) {
     return $remote
 }
 try {
+    $selectedProvider='Ollama'
     $remote=New-Scenario 'conflict'
     Assert-True ((Get-JobKind $issue $repo) -eq 'merge-conflict') 'Queue did not detect conflict'
     Assert-True ((Get-JobPriority 'triage') -lt (Get-JobPriority 'repair')) 'Triage priority'
@@ -141,6 +148,22 @@ try {
     Assert-True ($script:agentCalls -eq 1 -and $script:status -eq $labels.review) "Expected one local repair, got $script:agentCalls / $script:status / $script:humanReason"
     Assert-True ((Invoke-Checked git @('-C',$remote,'show','readypilot/issue-1:conflict.txt')) -eq 'base and topic') 'Resolved content not pushed'
     Assert-True ((Invoke-Checked git @('-C',$remote,'show','-s','--format=%P','readypilot/issue-1')) -eq "$($prFixture.headRefOid) $baseTip") 'Bad parents'
+    $selectedProvider='Codex'
+    $remote=New-Scenario 'cloud-conflict'
+    Invoke-MergeConflictRepair
+    Assert-True ($script:agentCalls -eq 1 -and $script:status -eq $labels.review) "Cloud repair did not publish: $script:humanReason"
+    Assert-True ((Invoke-Checked git @('-C',$remote,'show','readypilot/issue-1:conflict.txt')) -eq 'base and topic') 'Cloud conflict content not pushed'
+    $remote=New-Scenario 'cloud-clean'
+    Invoke-MergeConflictRepair
+    Assert-True ($script:agentCalls -eq 0 -and $script:status -eq $labels.review) 'Cloud clean merge invoked model or failed'
+    foreach ($scenario in 'cloud-failed-verification','cloud-cancelled') {
+        $remote=New-Scenario $scenario
+        Invoke-MergeConflictRepair
+        Assert-True ($script:agentCalls -eq 1 -and $script:status -eq $labels.human) "$scenario did not stop safely"
+        Assert-True ((Invoke-Checked git @('-C',$remote,'rev-parse','refs/heads/readypilot/issue-1')) -eq $prFixture.headRefOid) "$scenario incorrectly published"
+        Assert-True (Test-Path "$runDir/merge-conflict-tree/.git") "$scenario lost retained work"
+    }
+    $selectedProvider='Ollama'
     $remote=New-Scenario 'clean'
     $selectedProvider='Ollama'
     $prFixture.mergeable='MERGEABLE'
@@ -218,7 +241,7 @@ try {
         Assert-True ($script:status -eq $labels.human -and $script:agentCalls -eq 1) 'Unchanged failure retried'
         Assert-True ((Get-Content $record -Raw) -ceq $attempt) 'Unresolved attempt was overwritten'
     }
-    'PASS: confirmed conflict priority, real Git clean/conflicting merges, local-only provider, scope restrictions, retained work and bounded retry.'
+    'PASS: confirmed conflict priority, real Git clean/conflicting merges, selected local/cloud provider, scope restrictions, retained work and bounded retry.'
 } finally {
     # Test sandbox only. No user checkout or remote is touched.
     Write-Host "Test fixture: $dir"

@@ -47,12 +47,14 @@ function Assert-ConflictScope([string]$Tree,[string[]]$Paths,[string[]]$Index) {
     $currentIndex = @(Get-IndexOutsideConflicts $Tree $Paths)
     if (($currentIndex -join "`n") -cne ($Index -join "`n")) { throw 'Agent staged changes outside the conflict set.' }
 }
-function Invoke-LocalConflictAgent([string[]]$Paths) {
-    # Override only within this session. Cloud provider defaults are untouched.
-    $selectedProvider = 'Ollama'
-    $localModel = if ($cfg.PSObject.Properties['ollamaModel']) { [string]$cfg.ollamaModel } else { 'gpt-oss:20b' }
-    if ($localModel -notmatch '^[A-Za-z0-9][A-Za-z0-9_.:/-]*$' -or $localModel -match '(?i)(:cloud$|-cloud$)') { throw 'Configure a local Ollama model for conflict repair.' }
-    Assert-LocalModelReady $localModel
+function Invoke-ConflictAgent([string[]]$Paths) {
+    # Honor the dispatcher-selected implementation provider. Only an explicit
+    # local run requires Ollama; cloud repair uses the usual Codex quota gate.
+    if ($selectedProvider -eq 'Ollama') {
+        $localModel = if ($cfg.PSObject.Properties['ollamaModel']) { [string]$cfg.ollamaModel } else { 'gpt-oss:20b' }
+        if ($localModel -notmatch '^[A-Za-z0-9][A-Za-z0-9_.:/-]*$' -or $localModel -match '(?i)(:cloud$|-cloud$)') { throw 'Configure a local Ollama model for conflict repair.' }
+        Assert-LocalModelReady $localModel
+    } elseif ($selectedProvider -ne 'Codex') { throw 'Invalid conflict repair provider.' }
     Assert-LocalSandboxReady
     $stage='merge conflict repair'
     $report=Join-Path $runDir 'merge-conflict.txt'
@@ -69,14 +71,14 @@ Restrict edits to these conflict files. Do not stage unrelated files, commit, ab
 First line must be COMPLETE, REVIEW, or BLOCKED. COMPLETE means every conflict has been resolved and required verification passed or does not apply. REVIEW means a human decision is needed: explain the specific decision in a concise public question, with no secrets or local details. BLOCKED means other failures. No unsupported completion claims.
 "@
     Invoke-Codex -Settings $cfg.codex.implementation -PromptText $prompt -Sandbox 'workspace-write' -OutputFile $report
-    if (!(Test-Path -LiteralPath $report)) { throw 'Local agent returned no conflict repair report.' }
+    if (!(Test-Path -LiteralPath $report)) { throw 'Conflict agent returned no repair report.' }
     $result=@(Get-Content -LiteralPath $report)
     if ($result.Count -and $result[0] -ceq 'REVIEW') {
         $question=($result | Select-Object -Skip 1) -join [Environment]::NewLine
         return [pscustomobject]@{Outcome='REVIEW';Question=$question}
     }
     if (!$result.Count -or $result[0] -cne 'COMPLETE' -or (Test-UnresolvedLocalVerificationFailure "$report.jsonl")) {
-        throw 'Local agent did not confirm a verified conflict resolution; inspect its report.'
+        throw 'Conflict agent did not confirm a verified resolution; inspect its report.'
     }
     return [pscustomobject]@{Outcome='COMPLETE';Question=''}
 
@@ -127,11 +129,11 @@ function Invoke-MergeConflictRepair {
             if (!$paths.Count) { throw 'Git merge failed without resolvable conflict paths.' }
             if (@($paths | Where-Object { $_ -match "[\r\n\t]" }).Count -gt 0) { throw 'Unsupported unusual conflict path.' }
             $index=@(Get-IndexOutsideConflicts $worktree $paths)
-            $result=Invoke-LocalConflictAgent $paths
+            $result=Invoke-ConflictAgent $paths
             if ($result.Outcome -eq 'REVIEW') {
                 $currentIssue=Get-Issue $n
                 if (Test-IntegrationIssue $currentIssue $labels $n) {
-                    $question=if ($result.Question.Trim()) { $result.Question } else { 'The local agent needs a design decision on the conflicting changes.' }
+                    $question=if ($result.Question.Trim()) { $result.Question } else { 'The conflict agent needs a design decision on the conflicting changes.' }
                     Request-Human "Conflict repair requires a human decision for $($pr.url):`n`n$question"
                 }
                 return
@@ -202,7 +204,7 @@ function Invoke-MergeConflictRepair {
         Add-Content -LiteralPath $script:LogFile -Value "Merge conflict repair failed: $_"
         $currentIssue=Get-Issue $n
         # A user may have removed queue labels or closed the issue while the
-        # local agent was working. Do not reverse that action on failure.
+        # conflict agent was working. Do not reverse that action on failure.
         if (!(Test-IntegrationIssue $currentIssue $labels $n)) { return }
         if ($published) {
             # Publication is not undone by a later status-update failure.
