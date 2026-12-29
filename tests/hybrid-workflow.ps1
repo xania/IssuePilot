@@ -81,10 +81,12 @@ function Invoke-Codex($Settings,$PromptText,$Sandbox,$OutputFile) {
     if ($Sandbox -eq 'read-only') {
         if ($selectedProvider -eq 'Codex' -and $PromptText -notmatch 'BEGIN LOCAL REVIEW|CI required checks:') {throw 'Paid reviewer did not receive review evidence'}
         $verdict=if($selectedProvider -eq 'Codex'){$script:paidReview}else{'APPROVED'}
-        if($verdict -eq 'CHANGES_REQUESTED'){ $verdict,'Fix fixture source.' | Set-Content -LiteralPath $OutputFile } else { $verdict | Set-Content -LiteralPath $OutputFile }
+        if($script:diagnostic){ $verdict,$script:diagnostic | Set-Content -LiteralPath $OutputFile }
+        elseif($verdict -eq 'CHANGES_REQUESTED'){ $verdict,'Fix fixture source.' | Set-Content -LiteralPath $OutputFile } else { $verdict | Set-Content -LiteralPath $OutputFile }
     } else {
-        $verdict=if($selectedProvider -eq 'Codex'){'COMPLETE'}else{$script:localVerdict}
-        if($verdict -eq 'CHANGES_REQUESTED'){ $verdict,'Fix fixture source.' | Set-Content -LiteralPath $OutputFile }
+        $verdict=if($selectedProvider -eq 'Codex'){if($script:primaryVerdict -and $script:calls.Count -eq 1){$script:primaryVerdict}else{'COMPLETE'}}else{$script:localVerdict}
+        if($script:diagnostic){ $verdict,$script:diagnostic | Set-Content -LiteralPath $OutputFile }
+        elseif($verdict -eq 'CHANGES_REQUESTED'){ $verdict,'Fix fixture source.' | Set-Content -LiteralPath $OutputFile }
         elseif($verdict -eq 'REVIEW'){ $verdict,'Proposed shared mutable state requires explicit human approval.' | Set-Content -LiteralPath $OutputFile }
         else { $verdict | Set-Content -LiteralPath $OutputFile }
         if($selectedProvider -eq 'Ollama' -and $script:testFailure) {
@@ -99,7 +101,7 @@ function Reset-Test($Name) {
     $script:cloudFallbackMarker=Join-Path $locks "$key.cloud-fallback"
     $script:calls=@();$script:saved=$false;$script:disposition='';$script:reason='';$script:comment='';$script:merges=0
     $script:head='head';$script:prState='OPEN';$script:draft=$true;$script:checks='passed';$script:localVerdict='COMPLETE';$script:paidReview='APPROVED'
-    $script:testFailure=$false;$script:quotaOnce=$false
+    $script:testFailure=$false;$script:quotaOnce=$false;$script:primaryVerdict='';$script:diagnostic=''
     $script:selectedProvider='Ollama'; $script:AllowCloudFallback=$true
 }
 $implementation=Join-Path $PSScriptRoot '../implementation.ps1'
@@ -112,11 +114,41 @@ try {
     if ($calls.Count -ne 1 -or $outcome -ne 'REVIEW' -or (Get-Content $report -Raw) -notmatch 'shared mutable state requires explicit human approval') {throw 'Shared-state human decision launched paid fallback or lost its rationale'}
     Reset-Test 'verification';$testFailure=$true; . $implementation
     if ($calls.Count -ne 2 -or $calls[1] -ne 'Codex/workspace-write') {throw 'Unresolved verification did not use fallback'}
-    Reset-Test 'quota';$localVerdict='BLOCKED';$quotaOnce=$true;. $implementation
+    Reset-Test 'quota';$localVerdict='NEEDS_CLOUD';$quotaOnce=$true;. $implementation
     if (($calls -join ',') -ne 'Ollama/workspace-write,Codex/workspace-write,Codex/workspace-write') {throw 'Quota retry repeated local model'}
     Reset-Test 'disabled';$localVerdict='BLOCKED';$AllowCloudFallback=$false;$failed=$false
     try {. $implementation} catch {$failed=$true}
     if (!$failed -or $calls.Count -ne 1) {throw 'Cloud-disable switch failed'}
+    foreach ($provider in 'Ollama','Codex') {
+        foreach ($status in 'BLOCKED','INFRASTRUCTURE','NEEDS_CLOUD') {
+            Reset-Test "no-fallback-$provider-$status"
+            $selectedProvider=$provider
+            $localVerdict=$status
+            $primaryVerdict=$status
+            if ($status -eq 'NEEDS_CLOUD') { $diagnostic='Strict MXC probe access denied (1101753) before analysis' }
+            $cfg.codex.fallback.model='fixture-strong-model'
+            $failed=$false
+            try { . $implementation } catch { $failed=$true }
+            if (!$failed -or $calls.Count -ne 1 -or $saved -or (Test-Path $cloudFallbackMarker)) { throw "Unsafe fallback for $provider/$status" }
+        }
+        Reset-Test "code-failure-$provider"
+        $selectedProvider=$provider
+        $localVerdict='NEEDS_CLOUD'
+        $primaryVerdict='NEEDS_CLOUD'
+        $cfg.codex.fallback.model='fixture-strong-model'
+        . $implementation
+        if ($calls.Count -ne 2 -or !$saved) { throw "Known code failure did not trigger configured fallback for $provider" }
+    }
+    Reset-Test 'infra-structured-tool-event'
+    $report=Join-Path $runDir 'diagnostic.txt'
+    'NEEDS_CLOUD' | Set-Content -LiteralPath $report
+    '{"type":"item.completed","item":{"type":"command_execution","exit_code":1,"aggregated_output":"CreateProcessSecurityEnvironment: Access denied"}}' | Set-Content -LiteralPath "$report.jsonl"
+    if ((Get-ImplementationFallbackReason $report '') -ne 'infrastructure-or-verification') {throw 'Failed command infrastructure evidence missed'}
+    '{"type":"turn.failed","error":{"message":"CreateProcessSecurityEnvironment: Access denied"}}' | Set-Content -LiteralPath "$report.jsonl"
+    if ((Get-ImplementationFallbackReason $report '') -ne 'infrastructure-or-verification') {throw 'Structured turn failure missed'}
+    '{"type":"item.completed","item":{"type":"reasoning","text":"Access denied"}}' | Set-Content -LiteralPath "$report.jsonl"
+    if ((Get-ImplementationFallbackReason $report '') -ne 'substantive-code-failure') {throw 'Unrelated reasoning altered fallback'}
+    $cfg.codex.fallback.model=$null
     Reset-Test 'recover';'pending' | Set-Content $cloudFallbackMarker; . $implementation
     if (($calls -join ',') -ne 'Codex/workspace-write') {throw 'Recovered fallback repeated local model'}
     Reset-Test 'review-correction';$paidReview='CHANGES_REQUESTED'; Invoke-HybridReview ("Review this fixture." + [Environment]::NewLine + (Get-CodingStandards)) 'head' 'base'
