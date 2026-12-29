@@ -231,18 +231,6 @@ try {
         Invoke-HybridReview ("Review this fixture." + [Environment]::NewLine + (Get-CodingStandards)) 'head' 'base' -CloudOnly
         if (($calls -join ',') -ne 'Codex/read-only' -or $merges -or $disposition -ne 'human-review') { throw "Direct review ignored CI for $provider" }
     }
-    foreach ($handoff in 'correction','error-repair') {
-        Reset-Test "unavailable-$handoff"
-        Write-HybridRecord $handoff @{pr=44;sha='head';commentId=123;state='pending'}
-        $failure=''
-        try {
-            if ($handoff -eq 'correction') { . $implementation }
-            else { Get-ErrorRepairPrompt | Out-Null }
-        } catch { $failure=$_.Exception.Message }
-        if ($failure -cne 'Fixture model is unavailable' -or $calls.Count) {
-            throw "Unavailable model did not stop before claiming $handoff"
-        }
-    }
     'PASS: fallback, quota recovery, privacy override, local/cloud reviews, direct paid review for both providers, correction loop, exact-head CI merge gate'
 } finally {
     $resolved=[IO.Path]::GetFullPath($root)

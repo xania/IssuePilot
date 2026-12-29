@@ -98,7 +98,7 @@ if ($id -in '18','19','20') {
         if($id -eq '19'){Start-Sleep -Milliseconds 300}
         "triage-$id"|Add-Content "$env:FIXTURE/error-order"
         if($id -eq '19'){ 'HUMAN_REVIEW','Human setup required.'|Set-Content $file }
-        else{ 'REPAIR',$repairText|Set-Content $file }
+        else{ 'REPAIR',$repairText|Set-Content $file; if(Test-Path "$env:FIXTURE/defer-repair18"){ New-Item -ItemType File "$env:FIXTURE/ollama-unavailable" -Force | Out-Null } }
     } else {
         $expected=if($env:ISSUEPILOT_ERROR_PROVIDER -eq 'Codex'){'Codex'}else{'Ollama'}
         if($provider -ne $expected){throw 'Repair must use configured implementation provider'}
@@ -122,6 +122,7 @@ if ($id -eq '17') {
     else {
         'CHANGES_REQUESTED','Fix the fixture file.' | Set-Content $file
         'requested' | Set-Content "$env:FIXTURE/correct17"
+        if(Test-Path "$env:FIXTURE/defer-correction17"){ New-Item -ItemType File "$env:FIXTURE/ollama-unavailable" -Force | Out-Null }
     }
     exit 0
 }

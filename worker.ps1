@@ -237,6 +237,20 @@ try {
         $freshKind=Get-JobKind $issue $repo
         if ($freshKind -ne $kind -or (Test-Blocked $issue $repo)) { return }
     }
+    # Determine provider readiness before claiming issue, recovery markers or handoffs.
+    # Only the recover path can retain a previously queued cloud fallback. Corrections
+    # and error repairs always use the configured implementation provider.
+    if ($selectedProvider -eq 'Ollama' -and $kind -in 'implement','recover','repair','repair-recover') {
+        $resumeCloud = $kind -eq 'recover' -and $AllowCloudFallback -and
+            (Test-Path -LiteralPath $cloudFallbackMarker) -and !(Get-LocalCorrectionHandoff)
+        if (!$resumeCloud) {
+            try { Assert-LocalModelReady $localModel }
+            catch {
+                Write-Host "$repo#$n deferred before claim: $($_.Exception.Message)"
+                return
+            }
+        }
+    }
     $reason = Join-Path $locks "$key.closed-pr"
     $claimed = $true
     if ($kind -eq 'triage') { Invoke-ErrorTriage; return }

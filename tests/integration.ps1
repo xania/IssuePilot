@@ -248,7 +248,7 @@ try {
     $cfg | ConvertTo-Json -Depth 8 | Set-Content "$dir/config.json"
     # Run only against the isolated copy whose Ollama preflights and agent process
     # environment are stubbed. The normal fixture uses the mock executable.
-    if ($env:ISSUEPILOT_HYBRID_TEST -eq '1') {
+    if ($env:ISSUEPILOT_HYBRID_TEST -ne '0') {
         'implement' | Set-Content "$dir/17"
         $cfg.provider='Ollama'
         $cfg.cloudFallback=$true
@@ -256,6 +256,17 @@ try {
         $cfg.hybridReview=$true
         $cfg.autoMerge=$true
         $cfg | ConvertTo-Json -Depth 8 | Set-Content "$dir/config.json"
+        New-Item -ItemType File "$dir/defer-correction17" | Out-Null
+        & $dispatcher -ConfigPath "$dir/config.json" -Repo fixture/project -IssueNumber 17
+        if ((Get-Content "$dir/17") -ne 'implement' -or (@(Get-Content "$dir/codex17") -join ',') -ne 'Ollama/implementation,Codex/review' -or (Test-Path "$dir/merged17")) { throw 'Correction was consumed or escalated during Ollama outage' }
+        $recordPath=Join-Path $locks 'fixture!project!17.correction.json'
+        $recordBefore=Get-Content $recordPath -Raw
+        $commentPath="$dir/handoff-$((ConvertFrom-Json $recordBefore).commentId).json"
+        $commentBefore=Get-Content $commentPath -Raw
+        if ($commentBefore -notmatch 'state=pending') { throw 'Expected pending review handoff' }
+        & $dispatcher -ConfigPath "$dir/config.json" -Repo fixture/project -IssueNumber 17
+        if ((Get-Content "$dir/17") -ne 'implement' -or (Get-Content $recordPath -Raw) -cne $recordBefore -or (Get-Content $commentPath -Raw) -cne $commentBefore -or @(Get-Content "$dir/codex17").Count -ne 2) { throw 'Correction status or handoff changed despite unavailable model' }
+        Remove-Item -LiteralPath "$dir/ollama-unavailable","$dir/defer-correction17"
         & $dispatcher -ConfigPath "$dir/config.json" -Repo fixture/project -IssueNumber 17
         $calls=@(Get-Content "$dir/codex17")
         if (($calls -join ',') -ne 'Ollama/implementation,Codex/review,Ollama/implementation,Codex/review') { throw "Unexpected hybrid pipeline calls: $calls" }
@@ -266,14 +277,28 @@ try {
         if ($LASTEXITCODE -ne 0 -or (Get-Content "$dir/24") -ne 'human-review' -or @(Get-Content "$dir/codex24").Count -ne 1 -or (Test-Path "$dir/pr24") -or !(Test-Path "$dir/comments24")) {throw 'Unavoidable shared state did not require human review without fallback'}
         'PASS: hard shared-state exception routed to human review without cloud fallback or PR'
     }
-    if ($env:ISSUEPILOT_ERROR_TEST -eq '1') {
+    if ($env:ISSUEPILOT_ERROR_TEST -ne '0') {
+        $env:ISSUEPILOT_ERROR_TEST='1'
         'error'|Set-Content "$dir/18"
         'error'|Set-Content "$dir/19"
         'implement'|Set-Content "$dir/20"
         $cfg.provider=if($env:ISSUEPILOT_ERROR_PROVIDER -eq 'Codex'){'Codex'}else{'Ollama'};$cfg.cloudFallback=$true;$cfg.errorTriage=$true
         $cfg.workflowMode='Pipeline';$cfg.hybridReview=$true;$cfg.autoMerge=$true
         $cfg|ConvertTo-Json -Depth 8|Set-Content "$dir/config.json"
+        if ($cfg.provider -eq 'Ollama') { New-Item -ItemType File "$dir/defer-repair18" | Out-Null }
         & $dispatcher -Mode Implement -ConfigPath "$dir/config.json" -Repo fixture/project
+        if ($cfg.provider -eq 'Ollama') {
+            if ((Get-Content "$dir/18") -ne 'implement' -or 'implement-18' -in @(Get-Content "$dir/error-order")) { throw 'Repair consumed or escalated during model outage' }
+            $recordPath=Join-Path $locks 'fixture!project!18.error-repair.json'
+            $recordBefore=Get-Content $recordPath -Raw
+            $commentPath="$dir/handoff-$((ConvertFrom-Json $recordBefore).commentId).json"
+            $commentBefore=Get-Content $commentPath -Raw
+            if ($commentBefore -notmatch 'state=pending') { throw 'Expected pending error-repair handoff' }
+            & $dispatcher -Mode Implement -ConfigPath "$dir/config.json" -Repo fixture/project -IssueNumber 18
+            if ((Get-Content "$dir/18") -ne 'implement' -or (Get-Content $recordPath -Raw) -cne $recordBefore -or (Get-Content $commentPath -Raw) -cne $commentBefore -or 'implement-18' -in @(Get-Content "$dir/error-order")) { throw 'Error repair status or handoff changed during outage' }
+            Remove-Item -LiteralPath "$dir/ollama-unavailable","$dir/defer-repair18"
+            & $dispatcher -Mode Implement -ConfigPath "$dir/config.json" -Repo fixture/project
+        }
         $order=@(Get-Content "$dir/error-order")
         if($order.Count -ne 4 -or 'triage-18' -notin $order -or 'triage-19' -notin $order -or $order[-1] -ne 'implement-20' -or [array]::IndexOf($order,'implement-18') -gt [array]::IndexOf($order,'implement-20')){throw "Incorrect priority order: $order"}
         if((Get-Content "$dir/18") -ne 'agent-review' -or (Get-Content "$dir/19") -ne 'human-review' -or (Get-Content "$dir/20") -ne 'agent-review'){throw 'Wrong recovery/human status'}

@@ -24,7 +24,6 @@ Start your final response with one status on its own line. Use REVIEW if a human
         $prompt += [Environment]::NewLine + 'If the task is too complex for you or a substantive code verification fails without a reliable fix, use NEEDS_CLOUD on the first line (not COMPLETE). Use INFRASTRUCTURE for confirmed environmental or permissions failures. Use REVIEW only for a genuine decision requiring the issue owner.'
     }
     if (!$resumeCloud) {
-        if ($selectedProvider -eq 'Ollama' -and !$repair) { Assert-LocalModelReady $localModel }
         $correction = Get-LocalCorrectionPrompt $correctionHandoff
         if ($correction) { $prompt += [Environment]::NewLine + $correction }
         while ($true) {
