@@ -14,6 +14,11 @@ function Get-ErrorDiagnostic {
     foreach($file in Get-ChildItem -LiteralPath $latest.FullName -File -Filter '*.stderr' | Select-Object -First 8) {
         $diagnostics+= @(Get-Content -LiteralPath $file.FullName -Tail 30)
     }
+    # Consume only the bounded reason recorded by the fallback classifier, not raw agent text.
+    $attempts=@(Get-Content -LiteralPath (Join-Path $latest.FullName 'run.log') -Tail 120 | Where-Object { $_.StartsWith('Implementation attempt ') })
+    $fallbackReason = if ($attempts.Count) {
+        try { ($attempts[-1].Substring('Implementation attempt '.Length) | ConvertFrom-Json -ErrorAction Stop).reason } catch { '' }
+    }
     $text=$diagnostics -join [Environment]::NewLine
     $reasons=@()
     if($text -match 'Invalid base branch'){$reasons+='Repository has no valid base branch.'}
@@ -24,6 +29,8 @@ function Get-ErrorDiagnostic {
     if($text -match 'sandbox failed|Access is denied|CreateProcessAsUserW|CreateProcessWithLogonW'){$reasons+='Sandbox or process launch failed.'}
     if($text -match 'worktree remove|submodule|worktree.*dirty'){$reasons+='Worktree cleanup may be involved; local state must be preserved.'}
     if($text -match 'usage_limit_reached|usage limit has been reached'){$reasons+='Hosted model quota exhausted.'}
+    if ($fallbackReason -eq 'infrastructure-or-verification') { $reasons+='Known infrastructure or verification blocker; stronger implementation fallback was intentionally withheld. Do not retry unchanged failures.' }
+    if ($fallbackReason -eq 'unknown-incomplete') { $reasons+='Implementation failure is ambiguous; stronger fallback was withheld pending concrete evidence.' }
     if(!$reasons.Count){$reasons+='No recognized failure category; do not invent a diagnosis.'}
     return "Previous stage: $safeStage. Observed categories: $($reasons -join ' ')"
 }

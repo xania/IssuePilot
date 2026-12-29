@@ -19,6 +19,78 @@ function Test-UnresolvedLocalVerificationFailure([string] $Jsonl) {
     return ($verifications.Values -contains $false)
 }
 
+# Recognize tool/OS diagnostics, not ordinary authorization-test assertions.
+function Test-ImplementationInfrastructureDiagnostic([string] $Diagnostic) {
+    foreach ($line in ($Diagnostic -split '\r?\n')) {
+        if ($line -match '(?i)\b(?:assert(?:ion|ed)?|expected|actual|should|test case)\b') { continue }
+        if ($line -match '(?i)\b(?:CreateProcessSecurityEnvironment|CreateProcessAsUserW|CreateProcessWithLogonW|0x800706D9|1101753|NU1301|ENETUNREACH|ECONNREFUSED|ETIMEDOUT)\b|sandbox (?:failed|is read-only|.*(?:preflight|probe).*(?:failed|denied))|cannot change sandbox permissions on resume|unsupported noninteractive approval|unable to load the service index|not logged in|is not recognized as the name of a cmdlet|pending (?:GitHub )?(?:publication|CI)|(?:GitHub )?CI .* (?:outstanding|not yet run)|publication.*dispatcher responsibility|^\s*(?:error:\s*)?(?:access (?:is )?denied|permission denied|authentication (?:failed|required)|command not found)(?:[.:!]|\s*$)') { return $true }
+    }
+    return $false
+}
+
+# Only current terminal diagnostics and unresolved failed tool commands qualify.
+function Get-ImplementationFallbackReason([string] $Report, [string] $Failure) {
+    $lines = @(if ($Report -and (Test-Path -LiteralPath $Report)) { Get-Content -LiteralPath $Report })
+    $verdict = if ($lines.Count) { [string]$lines[0] } else { '' }
+    if ($verdict -ceq 'REVIEW') { return 'human-decision' }
+    if ($verdict -ceq 'INFRASTRUCTURE') { return 'infrastructure-or-verification' }
+    $evidence = @($Failure)
+    # A nonzero agent process can report launch/permission failures exclusively on stderr.
+    if ($Report -and (Test-Path -LiteralPath "$Report.stderr")) {
+        $evidence += @(Get-Content -LiteralPath "$Report.stderr" -Tail 80)
+    }
+    $terminalErrors = @()
+    $commands = @{}
+    $sequence = 0
+    $jsonl = if ($Report) { "$Report.jsonl" }
+    if ($jsonl -and (Test-Path -LiteralPath $jsonl)) {
+        foreach ($line in Get-Content -LiteralPath $jsonl) {
+            try { $event = $line | ConvertFrom-Json -ErrorAction Stop } catch { continue }
+            if (!$event.PSObject.Properties['type']) { continue }
+            if ($event.type -eq 'turn.completed') { $terminalErrors = @() }
+            if ($event.type -in 'error','turn.failed' -and $event.PSObject.Properties['message']) { $terminalErrors += [string]$event.message }
+            if ($event.type -eq 'turn.failed' -and $event.PSObject.Properties['error'] -and $event.error -and $event.error.PSObject.Properties['message']) { $terminalErrors += [string]$event.error.message }
+            if ($event.type -ne 'item.completed' -or !$event.PSObject.Properties['item'] -or !$event.item) { continue }
+            $item = $event.item
+            if (!$item.PSObject.Properties['type'] -or $item.type -ne 'command_execution' -or !$item.PSObject.Properties['exit_code'] -or $null -eq $item.exit_code) { continue }
+            $sequence++
+            $key = if ($item.PSObject.Properties['command'] -and $item.command) { [string]$item.command } else { "unknown-$sequence" }
+            if ($item.exit_code -eq 0) { [void]$commands.Remove($key); continue }
+            if ($item.PSObject.Properties['aggregated_output']) { $commands[$key] = [string]$item.aggregated_output }
+        }
+    }
+    $evidence += $terminalErrors
+    $evidence += @($commands.Values)
+    # An unrelated successful command must not suppress a current terminal error.
+    # Exclude explicit historical recovery rather than discarding terminal evidence.
+    if ($lines.Count -gt 1) { $evidence += @($lines | Select-Object -Skip 1 | Where-Object {$_ -notmatch '(?i)\b(?:resolved|recovered|succeeded|fixed)\b'}) }
+    if (Test-ImplementationInfrastructureDiagnostic ($evidence -join "`n")) { return 'infrastructure-or-verification' }
+    if ($verdict -ceq 'NEEDS_CLOUD' -or $verdict -ceq 'CODE_FAILURE') { return 'substantive-code-failure' }
+    if ($verdict -ceq 'COMPLETE' -and $jsonl -and (Test-UnresolvedLocalVerificationFailure $jsonl)) { return 'substantive-code-failure' }
+    return 'unknown-incomplete'
+}
+
+function Test-ImplementationVerificationBlocked([string] $Report) {
+    return (Get-ImplementationFallbackReason $Report '') -in 'infrastructure-or-verification','substantive-code-failure'
+}
+function Write-ImplementationAttemptMetric([string] $Report, [string] $Model, [string] $Reason) {
+    $inputTokens = $cachedTokens = $outputTokens = 0L
+    $turns = 0
+    if ($Report -and (Test-Path -LiteralPath "$Report.jsonl")) {
+        foreach ($line in Get-Content -LiteralPath "$Report.jsonl") {
+            try { $event = $line | ConvertFrom-Json -ErrorAction Stop } catch { continue }
+            if (!$event.PSObject.Properties['type'] -or $event.type -ne 'turn.completed' -or !$event.PSObject.Properties['usage'] -or !$event.usage) { continue }
+            $usage = $event.usage
+            if ($usage.PSObject.Properties['input_tokens']) { $inputTokens += [long]$usage.input_tokens }
+            if ($usage.PSObject.Properties['cached_input_tokens']) { $cachedTokens += [long]$usage.cached_input_tokens }
+            if ($usage.PSObject.Properties['output_tokens']) { $outputTokens += [long]$usage.output_tokens }
+            $turns++
+        }
+    }
+    $record = @{phase='implementation';model=$Model;reason=$Reason;turns=$turns;input_tokens=$null;cached_input_tokens=$null;output_tokens=$null}
+    if ($turns) { $record.input_tokens=$inputTokens; $record.cached_input_tokens=$cachedTokens; $record.output_tokens=$outputTokens }
+    Add-Content -LiteralPath $script:LogFile -Value ('Implementation attempt ' + ($record | ConvertTo-Json -Compress))
+}
 function Invoke-PaidAgent($Settings,$Prompt,$Sandbox,[string]$Prefix,[string]$StageName) {
     $selectedProvider='Codex'
     $stage=$StageName
@@ -49,6 +121,9 @@ function Invoke-CloudImplementationFallback($Prompt) {
     $task=$Prompt+[Environment]::NewLine+'A previous local model attempt was incomplete. Inspect all existing changes and verification failures. Correct or preserve prior work as appropriate; do not assume COMPLETE was accurate.'
     $report=Invoke-PaidAgent $cfg.codex.fallback $task 'workspace-write' 'implementation-cloud' 'implementation cloud fallback'
     $outcome=if (Test-Path -LiteralPath $report) { Get-Content -LiteralPath $report -TotalCount 1 }
+    $model = if ($cfg.codex.fallback -and $cfg.codex.fallback.PSObject.Properties['model']) { [string]$cfg.codex.fallback.model } else { 'Codex' }
+    Write-ImplementationAttemptMetric $report $model ([string]$outcome)
     if ($outcome -cnotin 'COMPLETE','REVIEW') { throw 'Codex fallback did not confirm task completion.' }
+    if ($outcome -ceq 'COMPLETE' -and (Test-ImplementationVerificationBlocked $report)) { throw 'Codex fallback claimed completion despite unresolved verification failure.' }
     return [pscustomobject]@{Report=$report;Outcome=$outcome}
 }
