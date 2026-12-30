@@ -25,7 +25,8 @@ function Open-IssueWorktree {
             if ($dir -ne $commonDir -or $head -ne 'HEAD') {
                 throw "Unexpected checkout in $DefaultPath."
             }
-            $null = Invoke-Checked git @('-C',$DefaultPath,'merge','--ff-only','--no-autostash',$baseSha)
+            # The locked implementation integration step verifies ancestry
+            # and preserves dirty work before any base update.
         } else {
             $null = New-Item -ItemType Directory -Path (Split-Path -Parent $DefaultPath) -Force
             $add=$git+@('worktree','add')

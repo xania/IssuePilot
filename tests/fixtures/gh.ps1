@@ -7,7 +7,7 @@ function Get-Sample([int]$id) {
 }
 function Read-FixturePR($Id) {
     $p=Get-Content "$dir/pr$Id" -Raw | ConvertFrom-Json
-    if ($Id -in '15','17') {
+    if ($Id -in '15','17','32') {
         $head = & $env:REAL_GIT -C "$dir/remote" rev-parse "refs/heads/$($p.headRefName)"
         $p.headRefOid=$head
         $p | Add-Member -NotePropertyName baseRefOid -NotePropertyValue (& $env:REAL_GIT -C "$dir/remote" merge-base refs/heads/main $head) -Force
@@ -102,14 +102,14 @@ elseif ($args[0] -eq 'issue') {
         $id = ($branch -split '-')[-1]
         $sha = & $env:REAL_GIT -C "$dir/remote" rev-parse "refs/heads/$branch"
         & $env:REAL_GIT -C "$dir/remote" update-ref "refs/pull/$id/head" $sha
-        $url=if ($id -in '15','17') { "https://github.com/fixture/project/pull/$id" } else { "pr$id" }
+        $url="https://github.com/fixture/project/pull/$id"
         @{number=[int]$id;body=$args[[array]::IndexOf($args,'--body')+1];state='OPEN';headRefOid=$sha;baseRefName='main';headRefName=$branch;url=$url;isCrossRepository=$false} | ConvertTo-Json -Compress | Set-Content "$dir/pr$id"
         $url
     } elseif ($args[1] -eq 'view') {
         if (Test-Path "$dir/archived$id") { Get-Content "$dir/archived$id" }
         else { Read-FixturePR $id | ConvertTo-Json -Compress }
     } elseif ($args[1] -eq 'edit') {
-        $file = "$dir/$($args[2])"
+        $file = "$dir/pr$id"
         $pr = Get-Content $file -Raw | ConvertFrom-Json
         $pr.body = Get-Content $args[[array]::IndexOf($args,'--body-file')+1] -Raw
         $pr | ConvertTo-Json -Compress | Set-Content $file

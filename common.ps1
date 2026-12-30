@@ -483,7 +483,7 @@ function Get-JobKind($Item,$Name) {
     $key = Get-Key $Name $Item.number
     if ($Item.state -ne 'open') { return }
     # A terminal local safety hold takes priority over stale remote labels.
-    if ((Test-Path -LiteralPath (Join-Path $locks "$key.isolation-hold")) -or (Test-Path -LiteralPath (Join-Path $locks "$key.handoff-hold"))) { return }
+    if ((Test-Path -LiteralPath (Join-Path $locks "$key.isolation-hold")) -or (Test-Path -LiteralPath (Join-Path $locks "$key.handoff-hold")) -or (Test-Path -LiteralPath (Join-Path $locks "$key.integration-hold"))) { return }
     if (Test-RecordedProcess (Join-Path $locks "$key.agent")) { return }
     if ($names -contains $labels.error -and (Get-Variable -Name AllowErrorTriage -ValueOnly -ErrorAction SilentlyContinue)) { return 'triage' }
     if ($names -contains $labels.inProgress) {
@@ -495,7 +495,8 @@ function Get-JobKind($Item,$Name) {
     }
     if ($names -contains $labels.implement -and $names -notcontains $labels.review -and $names -notcontains $labels.human) {
         if (Test-PendingErrorRepair $key $Name $Item.number) { return 'repair' }
-        if (Test-ManagedIntegrationCandidate (Get-OpenPR $Name $Item.number) $Item.number $Name) { return 'merge-conflict' }
+        # Pending implementation integrates its own base. The review path
+        # retains post-publication branch integration as a safety net.
         return 'implement'
     }
     if ($names -contains $labels.human) {

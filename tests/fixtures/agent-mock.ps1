@@ -34,6 +34,46 @@ if ($prompt -notmatch 'Diagnose failed approved issue') {
         if (@([regex]::Matches($normalizedPrompt, [regex]::Escape($rendered))).Count -ne 1) { throw "Missing or duplicated coding standard in agent prompt: $($rule.id)" }
     }
 }
+
+if ($id -eq '32') {
+    if($prompt -match 'Resolve ONLY'){
+        'combined fixture'|Set-Content 'conflict32.txt'
+        'conflict'|Add-Content "$env:FIXTURE/codex32"
+        '{"type":"turn.started"}'
+        '{"type":"turn.completed"}'
+        'COMPLETE'|Set-Content $file;exit 0
+    }
+    if((Get-Content 'conflict32.txt') -cne 'combined fixture'){throw 'Implementation did not see resolved conflict'}
+    'implementation'|Add-Content "$env:FIXTURE/codex32"
+    'new issue change'|Set-Content 'task-32.txt'
+    'COMPLETE'|Set-Content $file;exit 0
+}
+if ($id -in '28','29','31') {
+    if ($prompt -match 'Verify the final integrated candidate') {
+        if (!(Test-Path "base-$id.txt") -or !(Test-Path "task-$id.txt")) { throw 'Final verification did not see both sides of the merge' }
+        if($prompt -notmatch 'Verify the final integrated candidate ([a-f0-9]{40})'){throw 'Missing exact verification head'};$head=$Matches[1]
+        "verified $head"|Set-Content "$env:FIXTURE/verified$id"
+        if ($id -eq '29') { 'BLOCKED','Fixture verification failed'|Set-Content $file;exit 0 }
+        '{"type":"turn.started"}'
+        '{"type":"item.started","item":{"id":"check","type":"command_execution","command":"fixture-check"}}'
+        '{"type":"item.completed","item":{"id":"check","type":"command_execution","command":"fixture-check","exit_code":0}}'
+        '{"type":"turn.completed"}'
+        'COMPLETE','Fixture check passed'|Set-Content $file;exit 0
+    }
+    if ($prompt -match 'Resolve ONLY') { throw 'Clean base integration invoked a model to resolve conflicts' }
+    if($id -eq '28' -and (!(Test-Path 'prior28.txt') -or !(Test-Path 'start28.txt'))) {throw 'Implementation did not start on integrated base'}
+    "task-$id"|Set-Content "task-$id.txt"
+    'implementation'|Add-Content "$env:FIXTURE/codex$id"
+    'advance'|Set-Content "$env:FIXTURE/advance$id"
+    $deadline=[datetime]::UtcNow.AddSeconds(30)
+    while(!(Test-Path "$env:FIXTURE/advanced$id")){
+        if([datetime]::UtcNow -gt $deadline){throw 'Independent fixture ref update timed out'}
+        Start-Sleep -Milliseconds 100
+    }
+    'COMPLETE'|Set-Content $file
+    exit 0
+}
+
 if ($id -eq '24') {
     if ($args -notcontains '--oss' -or $args -contains 'read-only') { throw 'Shared-state human review must not launch cloud fallback or review' }
     'Ollama/implementation' | Add-Content "$env:FIXTURE/codex24"
