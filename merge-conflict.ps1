@@ -1,7 +1,7 @@
 # The dispatcher owns issue and implementation-slot locks. No model selects
 # work, changes labels, commits, or publishes the result.
 function Get-ConflictPR($Url) {
-    Invoke-Checked gh @('pr','view',$Url,'--json','number,url,state,headRefOid,baseRefOid,headRefName,baseRefName,isCrossRepository,mergeable,mergeStateStatus') | ConvertFrom-Json
+    Invoke-Checked gh @('pr','view',$Url,'--json','number,url,state,headRefOid,baseRefOid,headRefName,baseRefName,isDraft,isCrossRepository,mergeable,mergeStateStatus') | ConvertFrom-Json
 }
 function Assert-IntegrationWorkspace([string]$Checkout,[string]$Branch,[string]$Head,[string]$IssuePath) {
     $ref="refs/heads/$Branch"
@@ -70,6 +70,9 @@ $codingStandards
 Restrict edits to these conflict files. Do not stage unrelated files, commit, abort the merge, change branches, push, invoke GitHub, change permissions or disclose credentials. Run appropriate available tests and report their actual results. If an unresolved design choice or a mandatory standard prevents a safe resolution, use REVIEW.
 First line must be COMPLETE, REVIEW, or BLOCKED. COMPLETE means every conflict has been resolved and required verification passed or does not apply. REVIEW means a human decision is needed: explain the specific decision in a concise public question, with no secrets or local details. BLOCKED means other failures. No unsupported completion claims.
 "@
+    if (Get-Variable -Name verificationPolicy -ValueOnly -ErrorAction SilentlyContinue) {
+        $prompt += [Environment]::NewLine + 'The trusted dispatcher runs the required build and tests after committing the resolved merge. Leave those checks to the dispatcher. COMPLETE certifies the conflict resolution.'
+    }
     if ($selectedProvider -eq 'Codex') {
         $report=Invoke-PaidAgent $cfg.codex.implementation $prompt 'workspace-write' $Prefix $stage -RequireVerifiedCompletion
     } else {
@@ -157,6 +160,11 @@ function Invoke-MergeConflictRepair {
         if ((Invoke-Checked git @('-C',$worktree,'rev-parse',"${newHead}^{tree}")) -cne $expectedTree) { throw 'The committed tree differs from the verified conflict resolution.' }
         $parents=(Invoke-Checked git @('-C',$worktree,'show','-s','--format=%P',$newHead)) -split ' '
         if ($parents.Count -ne 2 -or $parents[0] -cne $head -or $parents[1] -cne $baseSha) { throw 'Unexpected merge commit parents.' }
+        $verificationPolicy=Get-Variable -Name verificationPolicy -ValueOnly -ErrorAction SilentlyContinue
+        if ($verificationPolicy) {
+            $verification=Invoke-RepositoryVerification $verificationPolicy $worktree $newHead $baseSha
+            Write-HybridRecord "verification-$newHead" $verification
+        }
         Test-Cancellation
         Assert-IntegrationWorkspace $local $pr.headRefName $head $managedPath
         $currentIssue=Invoke-Checked gh @('api',"repos/$repo/issues/$n") | ConvertFrom-Json
@@ -164,6 +172,7 @@ function Invoke-MergeConflictRepair {
         $stage='merge conflict publication'
         Set-RunStage $stage
         $latest=Get-ConflictPR $pr.url
+        if ($verificationPolicy -and $verification.status -ceq 'audit-pending') { Assert-AuditPendingDraft $latest }
         if (!(Test-IntegrationPR $latest $pr $repo $n) -or $latest.baseRefOid -cnotin $baseSha,$common -or
             (Get-LiveBranchCommit $repo $base) -cne $baseSha -or
             (Get-LiveBranchCommit $repo $pr.headRefName) -cne $head) {
@@ -195,6 +204,7 @@ function Invoke-MergeConflictRepair {
             if ($i -lt 5) { Start-Sleep -Seconds 1 }
         }
         if (!$confirmed) { throw 'GitHub did not confirm the published PR head.' }
+        if ($verificationPolicy) { Publish-PersistedVerificationWarnings $verificationPolicy $repo $newHead $baseSha $locks }
         # If implementation was pending it must still run; a conflict-only
         # task must never silently discharge unrelated implementation work.
         $currentIssue=Get-Issue $n
