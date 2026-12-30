@@ -24,6 +24,11 @@ try {
     $config=[pscustomobject]@{owners=@('xania');windowsSandbox='mxc';selfMaintenanceRepositories=@('xania/IssuePilot');codex=[pscustomobject]@{profile=$null}}
     if (!(Test-SelfMaintenanceEnabled $config 'xania/IssuePilot') -or (Test-SelfMaintenanceEnabled $config 'xania/ObjectMapper') -or (Test-SelfMaintenanceEnabled ([pscustomobject]@{}) 'xania/IssuePilot')) {throw 'Trusted repository opt-in rejected or leaked'}
     Assert-Rejected {Test-SelfMaintenanceEnabled ([pscustomobject]@{selfMaintenanceRepositories=@('xania/Other');owners=@('xania')}) 'xania/IssuePilot'}
+    $malformed=[pscustomobject]@{selfMaintenanceRepositories='xania/IssuePilot';owners=@('xania')}
+    foreach($unrelated in 'xania/RouteControl','xania/ObjectMapper','xania/Xania.IoC'){
+        if(Test-SelfMaintenanceEnabled $malformed $unrelated){throw 'Unrelated repository enabled self-maintenance'}
+    }
+    Assert-Rejected {Test-SelfMaintenanceEnabled $malformed 'xania/IssuePilot'}
     $live=Join-Path $fixture 'live'
     $state=Join-Path $fixture 'state'
     $candidate=Join-Path $state 'worktrees/xania_IssuePilot/issue-11'
@@ -49,6 +54,53 @@ try {
         $null=New-Item -ItemType Junction -Path $next -Target $live
         try {Assert-Rejected {Assert-SelfMaintenanceLocationBeforeOpen $config 'xania/IssuePilot' 12 $state $next $live $live $baseSha}}
         finally {Remove-Item -LiteralPath $next -Force}
+        # Conditional Git configuration can activate only after registration.
+        # Exercise the actual opening function with real disposable Git, fake
+        # only GitHub ls-remote; the unknown smudge filter must never execute.
+        & {
+            $conditionalLive=Join-Path $fixture 'conditional-live'
+            $conditionalState=Join-Path $fixture 'conditional-state'
+            $conditionalRun=Join-Path $fixture 'conditional-run'
+            $newCandidate=Join-Path $conditionalState 'worktrees/xania_IssuePilot/issue-12'
+            $positiveCandidate=Join-Path $conditionalState 'worktrees/xania_IssuePilot/issue-13'
+            $null=New-Item -ItemType Directory -Path $conditionalLive,$conditionalRun,(Split-Path -Parent $newCandidate) -Force
+            function Invoke-Checked($Command,$Arguments) {
+                if($Command -ne 'git'){throw 'Nonfixture command'}
+                if('ls-remote' -in $Arguments){return ''}
+                $result=@(& git @Arguments);if($LASTEXITCODE){throw 'Fixture Git command failed'};return ($result -join [Environment]::NewLine)
+            }
+            $local=$conditionalLive
+            $null=Invoke-Checked git @('-C',$local,'init')
+            [IO.File]::WriteAllText((Join-Path $local '.gitattributes'),"*.txt filter=fixture`n")
+            [IO.File]::WriteAllText((Join-Path $local 'data.txt'),'fixture')
+            $null=Invoke-Checked git @('-C',$local,'add','.gitattributes','data.txt')
+            $null=Invoke-Checked git @('-C',$local,'-c','user.name=Fixture','-c','user.email=fixture@example.invalid','commit','-m','conditional fixture')
+            $null=Invoke-Checked git @('-C',$local,'remote','add','origin','https://github.com/xania/IssuePilot.git')
+            $baseSha=Invoke-Checked git @('-C',$local,'rev-parse','HEAD')
+            $commonDir=Invoke-Checked git @('-C',$local,'rev-parse','--path-format=absolute','--git-common-dir')
+            $null=Invoke-Checked git @('-C',$local,'update-ref','refs/remotes/origin/main',$baseSha)
+            $sentinel=Join-Path $conditionalRun 'unexpected-filter'
+            $filterScript=Join-Path $conditionalRun 'smudge.sh'
+            [IO.File]::WriteAllText($filterScript,("#!/bin/sh`n"+"echo unexpected > '"+$sentinel.Replace('\','/')+"'`ncat`n"))
+            $include=Join-Path $conditionalRun 'conditional.config'
+            $null=Invoke-Checked git @('config','--file',$include,'filter.fixture.smudge',("sh '"+$filterScript.Replace('\','/')+"'"))
+            $includeKey='includeIf.gitdir:**/worktrees/issue-12.path'
+            $null=Invoke-Checked git @('-C',$local,'config',$includeKey,$include)
+            $held=$false
+            try {Open-VerifiedSelfMaintenanceWorktree $config 'xania/IssuePilot' 12 $conditionalState $newCandidate $local $local $baseSha 'readypilot/issue-12'|Out-Null}
+            catch {if(!(Test-SelfMaintenanceIsolationError $_)){throw};$held=$true}
+            if(!$held -or !(Test-Path (Join-Path $newCandidate '.git')) -or (Test-Path (Join-Path $newCandidate 'data.txt')) -or (Test-Path $sentinel)){throw 'Conditional filter was not held before population'}
+            if(!(Invoke-Checked git @('-C',$newCandidate,'config','--get','filter.fixture.smudge'))){throw 'Conditional config was not active in the rejected worktree'}
+            # Even after correction of the conditional config, an incomplete
+            # retained registration may not be mistaken for a normal checkout.
+            $null=Invoke-Checked git @('-C',$local,'config','--unset',$includeKey)
+            Assert-Rejected {Open-VerifiedSelfMaintenanceWorktree $config 'xania/IssuePilot' 12 $conditionalState $newCandidate $local $local $baseSha 'readypilot/issue-12'}
+            if((Test-Path (Join-Path $newCandidate 'data.txt')) -or (Test-Path $sentinel)){throw 'Incomplete retained registration was silently populated'}
+            # A different, ordinary named issue branch still populates normally.
+            $null=Invoke-Checked git @('-C',$local,'branch','readypilot/issue-13',$baseSha)
+            $opened=Open-VerifiedSelfMaintenanceWorktree $config 'xania/IssuePilot' 13 $conditionalState $positiveCandidate $local $local $baseSha 'readypilot/issue-13'
+            if($opened -cne $positiveCandidate -or [IO.File]::ReadAllText((Join-Path $opened 'data.txt')) -cne 'fixture' -or (Invoke-Checked git @('-C',$opened,'status','--porcelain')).Trim() -or (Test-Path $sentinel)){throw 'Verified named worktree did not populate cleanly'}
+        }
         $link=Join-Path $candidate 'escape'
         $null=New-Item -ItemType Junction -Path $link -Target $live
         Assert-Rejected {Get-VerifiedSelfMaintenanceRoot $config 'xania/IssuePilot' 11 $state $candidate $live $live $baseSha}

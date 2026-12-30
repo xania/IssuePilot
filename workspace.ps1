@@ -1,5 +1,15 @@
+function Complete-NewIssueWorktree([string]$Path,[scriptblock]$VerifyBeforePopulate) {
+    if (!$VerifyBeforePopulate) {return}
+    # New candidates are registered without checkout. Only a successful
+    # verification of the actual candidate may authorize populating files.
+    $null=& $VerifyBeforePopulate $Path
+    if (@(Get-ChildItem -LiteralPath $Path -Force | Where-Object Name -cne '.git').Count) {
+        throw 'New candidate is unexpectedly populated; preserve it for review.'
+    }
+    $null=Invoke-Checked git @('-C',$Path,'restore','--source=HEAD','--staged','--worktree','--','.')
+}
 function Open-IssueWorktree {
-    param([string] $BranchName, [string] $DefaultPath)
+    param([string] $BranchName, [string] $DefaultPath, [scriptblock]$VerifyBeforePopulate)
     $ref = "refs/heads/$BranchName"
     $git = @('-C',$local)
     $localTip = Invoke-Checked git ($git + @('for-each-ref','--format=%(objectname)',$ref))
@@ -15,7 +25,10 @@ function Open-IssueWorktree {
             $null = Invoke-Checked git @('-C',$DefaultPath,'merge','--ff-only','--no-autostash',$baseSha)
         } else {
             $null = New-Item -ItemType Directory -Path (Split-Path -Parent $DefaultPath) -Force
-            $null = Invoke-Checked git ($git + @('worktree','add','--detach',$DefaultPath,$baseSha))
+            $add=$git+@('worktree','add')
+            if ($VerifyBeforePopulate) {$add+=@('--no-checkout')}
+            $null = Invoke-Checked git ($add + @('--detach',$DefaultPath,$baseSha))
+            Complete-NewIssueWorktree $DefaultPath $VerifyBeforePopulate
         }
         return $DefaultPath
     }
@@ -34,11 +47,13 @@ function Open-IssueWorktree {
         $path = $DefaultPath
         $null = New-Item -ItemType Directory -Path (Split-Path -Parent $path) -Force
         $add = $git + @('worktree','add')
+        if ($VerifyBeforePopulate) {$add+=@('--no-checkout')}
         if ($localTip) {
             $null = Invoke-Checked git ($add + @($path,$BranchName))
         } else {
             $null = Invoke-Checked git ($add + @('-b',$BranchName,$path,"refs/remotes/origin/$BranchName"))
         }
+        Complete-NewIssueWorktree $path $VerifyBeforePopulate
     }
     $dir = Invoke-Checked git @('-C',$path,'rev-parse','--path-format=absolute','--git-common-dir')
     if ($dir -ne $commonDir -or (Invoke-Checked git @('-C',$path,'symbolic-ref','HEAD')) -cne $ref) {
@@ -225,12 +240,14 @@ function Remove-PublishedBranch {
 
 # Opt-in is read from the trusted dispatcher configuration, never issue data.
 function Test-SelfMaintenanceEnabled($Config,[string]$Repository) {
+    # Unrelated repositories do not consult self-maintenance configuration.
+    if ($Repository -ine 'xania/IssuePilot') { return $false }
     if (!$Config.PSObject.Properties['selfMaintenanceRepositories']) { return $false }
     $allowed=$Config.selfMaintenanceRepositories
     if ($allowed -isnot [array] -or @($allowed | Where-Object { $_ -isnot [string] -or $_ -cne 'xania/IssuePilot' }).Count -or $allowed.Count -gt 1) {
         throw (New-SelfMaintenanceIsolationError)
     }
-    return ($Repository -ieq 'xania/IssuePilot' -and 'xania/IssuePilot' -cin $allowed -and 'xania' -cin $Config.owners)
+    return ('xania/IssuePilot' -cin $allowed -and 'xania' -cin $Config.owners)
 }
 function Get-PlainAbsolutePath([string]$Path) {
     if (![IO.Path]::IsPathFullyQualified($Path)) { throw 'Unqualified self-maintenance path.' }
@@ -438,6 +455,10 @@ function Assert-SelfMaintenanceLocationBeforeOpen($Config,[string]$Repository,[i
     Assert-SelfMaintenanceGitExecution $Checkout $expected
     if ($cursor -ceq $expected) {
         $null=Get-VerifiedSelfMaintenanceRoot $Config $Repository $IssueNumber $StateDirectory $Candidate $Checkout $Installation $VerifiedBase
+        # An earlier rejected no-checkout registration has no index. Never
+        # let an existing incomplete tree look like intentional deletions.
+        $index=Invoke-Checked git @('-C',$expected,'rev-parse','--path-format=absolute','--git-path','index')
+        if (!(Test-Path -LiteralPath $index -PathType Leaf)) {throw 'Retained candidate has no index; preserve it for inspection.'}
     } else {
         $registered=Invoke-Checked git @('-C',$Checkout,'worktree','list','--porcelain')
         $pathLine='worktree '+$expected.Replace('\','/')
@@ -447,7 +468,11 @@ function Assert-SelfMaintenanceLocationBeforeOpen($Config,[string]$Repository,[i
 function Open-VerifiedSelfMaintenanceWorktree($Config,[string]$Repository,[int]$IssueNumber,[string]$StateDirectory,[string]$Candidate,[string]$Checkout,[string]$Installation,[string]$VerifiedBase,[string]$BranchName) {
     try {
         Assert-SelfMaintenanceLocationBeforeOpen $Config $Repository $IssueNumber $StateDirectory $Candidate $Checkout $Installation $VerifiedBase
-        $opened=Open-IssueWorktree $BranchName $Candidate
+        $verifyCandidate={
+            param([string]$NewPath)
+            Get-VerifiedSelfMaintenanceRoot $Config $Repository $IssueNumber $StateDirectory $NewPath $Checkout $Installation $VerifiedBase
+        }
+        $opened=Open-IssueWorktree $BranchName $Candidate $verifyCandidate
         return Get-VerifiedSelfMaintenanceRoot $Config $Repository $IssueNumber $StateDirectory $opened $Checkout $Installation $VerifiedBase
     } catch {throw (New-SelfMaintenanceIsolationError)}
 }

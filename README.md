@@ -152,7 +152,9 @@ agent must not install or execute candidate code as a new dispatcher.
 Review and required exact-head CI remain mandatory.
 
 Self-maintenance uses the existing verified installation checkout directly;
-it never clones a missing installation or searches other checkouts. A
+it never clones a missing installation or searches other checkouts. Fresh
+self-maintenance worktrees are registered without checkout, verified using
+their effective Git configuration, then populated only after verification. A
 retained detached worktree must be at or behind the trusted remote base,
 never at an unrelated or ahead commit. The separate conflict-worktree
 route is deliberately held for human review for opted-in self-maintenance
