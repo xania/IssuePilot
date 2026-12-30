@@ -41,10 +41,10 @@ function Test-UnresolvedLocalVerificationFailure([string[]] $Jsonl,[switch]$Exac
                 }
                 continue
             }
-            if (!$item.PSObject.Properties['exit_code'] -or $null -eq $item.exit_code) {
-                if ($trackInterruptedCommands) { return $true }
-                continue
-            }
+            # JSON booleans, strings, null, fractional numbers and missing
+            # exit codes cannot establish successful process completion.
+            $exitCode=if ($item.PSObject.Properties['exit_code']) { $item.exit_code }
+            $validExitCode=$exitCode -is [int] -or $exitCode -is [long]
             if ($trackInterruptedCommands -and $id -and $pending.ContainsKey($id)) {
                 if ($pending[$id] -cne $command) { return $true }
                 [void]$pending.Remove($id)
@@ -58,7 +58,7 @@ function Test-UnresolvedLocalVerificationFailure([string[]] $Jsonl,[switch]$Exac
             $scriptVerification=$ExactCommand -and $command -match '(?i)\.ps1\b'
             if ($family -or $scriptVerification -or $trackInterruptedCommands) {
                 $key=if ($ExactCommand) { $command } else { $family }
-                $verifications[$key]=($item.exit_code -eq 0)
+                $verifications[$key]=($validExitCode -and $exitCode -eq 0)
             }
         }
         # A started command without completion may have been killed. Its

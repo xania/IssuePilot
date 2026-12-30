@@ -33,7 +33,7 @@ function Get-QuotaVerificationCommand([string]$Scenario) {
         default { return 'dotnet test' }
     }
 }
-function Write-VerificationFixture([string]$Report,[string]$Command,[int]$ExitCode) {
+function Write-VerificationFixture([string]$Report,[string]$Command,$ExitCode) {
     @{type='item.completed';item=@{type='command_execution';command=$Command;exit_code=$ExitCode}} |
         ConvertTo-Json -Depth 5 -Compress | Add-Content -LiteralPath "$Report.jsonl"
 }
@@ -144,6 +144,15 @@ function Invoke-Codex($Settings,$PromptText,$Sandbox,$OutputFile) {
                 Write-VerificationFixture $OutputFile $verifiedCommand 0
             }
             if ($script:scenario -like 'cloud-quota*-unverified') {
+                if ($script:scenario -eq 'cloud-quota-malformed-unverified') {
+                    Write-VerificationFixture $OutputFile 'dotnet test' $false
+                    Write-VerificationFixture $OutputFile 'dotnet test' '0'
+                    Write-VerificationFixture $OutputFile 'dotnet test' 0.0
+                    Write-VerificationFixture $OutputFile 'dotnet test' $null
+                }
+                if ($script:scenario -eq 'cloud-quota-bool-unverified') {
+                    Write-VerificationFixture $OutputFile 'dotnet test' $false
+                }
                 Write-VerificationFixture $OutputFile 'dotnet build' 0
                 Write-VerificationFixture $OutputFile 'dotnet test OtherProject.csproj' 0
                 Write-VerificationFixture $OutputFile 'pwsh -NoProfile -NonInteractive -File tests/other.ps1' 0
@@ -151,6 +160,12 @@ function Invoke-Codex($Settings,$PromptText,$Sandbox,$OutputFile) {
         }
         if ($script:scenario -eq 'cloud-failed-verification') {
             Write-VerificationFixture $OutputFile 'dotnet test' 1
+        }
+        if ($script:scenario -eq 'cloud-null-verification') {
+            Write-VerificationFixture $OutputFile 'dotnet test' $null
+        }
+        if ($script:scenario -eq 'cloud-bool-verification') {
+            Write-VerificationFixture $OutputFile 'dotnet test' $false
         }
     }
     Assert-True ($Sandbox -eq 'workspace-write') 'Incorrect sandbox'
@@ -217,7 +232,7 @@ try {
     Assert-True ($script:agentCalls -eq 2 -and $script:status -eq $labels.review) "Quota resume did not publish: $script:humanReason"
     Assert-True ((Invoke-Checked git @('-C',$remote,'show','readypilot/issue-1:conflict.txt')) -eq 'base and topic') 'Quota-resumed content not pushed'
     Assert-True (!(Test-Path (Join-Path $locks "$key.merge-conflict.json"))) 'Successful publication did not clear attempt'
-    foreach ($scenario in 'cloud-quota-unverified','cloud-quota-pwsh-unverified','cloud-quota-pwsh-command-unverified','cloud-quota-pwsh-quoted-unverified','cloud-quota-custom-unverified','cloud-quota-truncated-unverified','cloud-quota-capture-unverified','cloud-quota-missing-unverified','cloud-quota-unfinished-unverified') {
+    foreach ($scenario in 'cloud-quota-unverified','cloud-quota-pwsh-unverified','cloud-quota-pwsh-command-unverified','cloud-quota-pwsh-quoted-unverified','cloud-quota-custom-unverified','cloud-quota-truncated-unverified','cloud-quota-capture-unverified','cloud-quota-missing-unverified','cloud-quota-unfinished-unverified','cloud-quota-malformed-unverified','cloud-quota-bool-unverified') {
         $remote=New-Scenario $scenario
         Invoke-MergeConflictRepair
         Assert-True ($script:agentCalls -eq 2 -and $script:status -eq $labels.human) "$scenario previous failed test was lost across quota retries"
@@ -234,7 +249,7 @@ try {
     $remote=New-Scenario 'cloud-clean'
     Invoke-MergeConflictRepair
     Assert-True ($script:agentCalls -eq 0 -and $script:status -eq $labels.review) 'Cloud clean merge invoked model or failed'
-    foreach ($scenario in 'cloud-failed-verification','cloud-cancelled') {
+    foreach ($scenario in 'cloud-failed-verification','cloud-null-verification','cloud-bool-verification','cloud-cancelled') {
         $remote=New-Scenario $scenario
         Invoke-MergeConflictRepair
         Assert-True ($script:agentCalls -eq 1 -and $script:status -eq $labels.human) "$scenario did not stop safely"
