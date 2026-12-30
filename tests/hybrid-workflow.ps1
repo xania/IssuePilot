@@ -189,6 +189,15 @@ try {
                     Write-FixtureCommand 'two' 'Set-Content fixture' 0 'Retried command' $log
                 } elseif($key -like '*-zeroexit-*'){
                     Write-FixtureCommand 'one' 'Set-Content fixture' 0 ([char]27+'[31;1m'+"Set-Content: Access to the path 'C:\candidate\worker.ps1' is denied."+[char]27+'[0m') $log
+                } elseif($key -like '*-unknownrecord-*'){
+                    '{"type":"unrecognized.event"}'|Set-Content -LiteralPath $log
+                    throw 'Agent exited with code 1'
+                } elseif($key -like '*-updatederror-*'){
+                    Write-FixtureRecord 'item.updated' @{type='error';message='MXC denied write'} $log
+                } elseif($key -like '*-updatedcommand-*'){
+                    Write-FixtureRecord 'item.started' @{type='command_execution';id='one';command='native fixture'} $log
+                    Write-FixtureRecord 'item.updated' @{type='command_execution';id='one';command='native fixture';aggregated_output='Access is denied.'} $log
+                    Write-FixtureRecord 'item.completed' @{type='command_execution';id='one';command='native fixture';exit_code=0;aggregated_output=''} $log
                 } elseif($key -like '*-structureditem-*'){
                     Write-FixtureRecord 'item.completed' @{type='error';message='MXC denied write'} $log
                 } elseif($key -like '*-genericcmdlet-*'){
@@ -240,7 +249,7 @@ try {
             $e.Data['test-quota']=$true
             throw $e
         }
-        foreach($evidence in 'native','zeroexit','structureditem','genericcmdlet','plaindenial','stderr','exception','malformed','missingoutput','invalidoutput','invalidexit','missingitem','unmatched','unmatchedcompletion','mismatch','duplicate','missinglog','emptylog','incompleteturn'){
+        foreach($evidence in 'native','zeroexit','unknownrecord','updatederror','updatedcommand','structureditem','genericcmdlet','plaindenial','stderr','exception','malformed','missingoutput','invalidoutput','invalidexit','missingitem','unmatched','unmatchedcompletion','mismatch','duplicate','missinglog','emptylog','incompleteturn'){
             foreach($verdict in 'CODE_FAILURE','REVIEW'){
                 Reset-Test "self-maintenance-evidence-$evidence-$verdict"
                 $held=$false

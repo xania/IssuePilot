@@ -167,17 +167,19 @@ function Test-SelfMaintenanceEvidence([string]$Report,[string]$Failure) {
         if ([string]::IsNullOrWhiteSpace($line)) {continue}
         $event=$line | ConvertFrom-Json -NoEnumerate -ErrorAction Stop
         if ($event -isnot [pscustomobject] -or !$event.PSObject.Properties['type'] -or $event.type -isnot [string]) {throw 'Invalid agent evidence record'}
+        if ($event.type -cnotin 'thread.started','turn.started','turn.completed','turn.failed','error','item.started','item.updated','item.completed') {throw 'Unrecognized agent evidence record'}
         $seenEvent=$true
         switch -CaseSensitive ($event.type) {
             'turn.started' {if($turnState -ceq 'started' -or $pending.Count){throw 'Overlapping agent turns'};$turnState='started';$completed.Clear()}
             'turn.completed' {if($turnState -cne 'started' -or $pending.Count){throw 'Turn completed without complete command evidence'};$turnState='completed'}
             'turn.failed' {$turnState='failed'}
+            'error' {if($turnState -ceq 'completed'){$turnState='failed'}}
         }
         if ($event.type -in 'error','turn.failed') {
             if ($event.PSObject.Properties['message'] -and (Test-SelfMaintenanceDenial ([string]$event.message))) {return $true}
             if ($event.PSObject.Properties['error'] -and $event.error -and $event.error.PSObject.Properties['message'] -and (Test-SelfMaintenanceDenial ([string]$event.error.message))) {return $true}
         }
-        if ($event.type -cnotin 'item.started','item.completed') {continue}
+        if ($event.type -cnotin 'item.started','item.updated','item.completed') {continue}
         if (!$event.PSObject.Properties['item'] -or $event.item -isnot [pscustomobject] -or !$event.item.PSObject.Properties['type'] -or $event.item.type -isnot [string]) {throw 'Invalid agent evidence item'}
         $item=$event.item
         if ($item.type -ceq 'error') {
@@ -193,6 +195,16 @@ function Test-SelfMaintenanceEvidence([string]$Report,[string]$Failure) {
         if ($event.type -ceq 'item.started') {
             if ($pending.ContainsKey($item.id) -or $completed.Contains($item.id)) {throw 'Duplicate command start'}
             $pending.Add($item.id,$item.command)
+            if ($item.PSObject.Properties['aggregated_output']) {
+                if ($item.aggregated_output -isnot [string]) {throw 'Invalid started command output'}
+                if (Test-SelfMaintenanceSuccessfulCommandDiagnostic $item.aggregated_output) {return $true}
+            }
+            continue
+        }
+        if ($event.type -ceq 'item.updated') {
+            if (!$pending.ContainsKey($item.id) -or $pending[$item.id] -cne $item.command -or
+                !$item.PSObject.Properties['aggregated_output'] -or $item.aggregated_output -isnot [string]) {throw 'Invalid updated command evidence'}
+            if (Test-SelfMaintenanceSuccessfulCommandDiagnostic $item.aggregated_output) {return $true}
             continue
         }
         if (!$pending.ContainsKey($item.id) -or $pending[$item.id] -cne $item.command -or
@@ -211,7 +223,7 @@ function Test-SelfMaintenanceEvidence([string]$Report,[string]$Failure) {
             if (Test-SelfMaintenanceSuccessfulCommandDiagnostic $item.aggregated_output) {return $true}
         }
     }
-    if (!$seenEvent -or $pending.Count) {throw 'Empty evidence or unmatched command start'}
+    if (!$seenEvent -or $pending.Count -or ($Failure -and $turnState -ceq 'none')) {throw 'Empty evidence, unstarted attempt or unmatched command start'}
     if (!$Failure -and $turnState -cne 'completed') {throw 'Agent returned without a completed turn'}
     return $false
 }
