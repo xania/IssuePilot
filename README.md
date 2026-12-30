@@ -134,7 +134,10 @@ to permit issue-relevant source edits, including candidate worker.ps1, only in
 the exact managed linked worktree. The default is disabled, and other
 repositories retain their existing restrictions. Issue text cannot enable it.
 Strict Windows MXC, verified repository/branch identity and non-linked
-candidate paths are required. Before a workspace-write model invocation,
+candidate paths are required. Effective Git hook directories must be
+verifiable, plain, and disjoint from the writable candidate; relative hook
+overrides or overlapping/linked hook locations are rejected, not disabled.
+Before a workspace-write model invocation,
 a no-model sandbox probe must demonstrate allowed candidate writes and denied
 writes to a disposable file outside the candidate. It never touches live
 source. If isolation cannot be proved, implementation stops without fallback

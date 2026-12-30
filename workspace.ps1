@@ -265,6 +265,37 @@ function Test-PathContainedIn([string]$Path,[string]$Root) {
     $rootFull=[IO.Path]::GetFullPath($Root).TrimEnd([IO.Path]::DirectorySeparatorChar)
     return ($pathFull -ieq $rootFull -or $pathFull.StartsWith($rootFull+[IO.Path]::DirectorySeparatorChar,[StringComparison]::OrdinalIgnoreCase))
 }
+function Assert-SelfMaintenanceGitHooks([string]$Path,[string]$Candidate) {
+    # Git resolves relative hooks paths differently depending on the command.
+    # Refuse relative overrides rather than guessing their execution location.
+    $configured=@(git -C $Path config --type=path --get core.hooksPath)
+    $code=$LASTEXITCODE
+    if ($code -notin 0,1 -or ($code -eq 0 -and ($configured.Count -ne 1 -or ![IO.Path]::IsPathFullyQualified($configured[0])))) {
+        throw 'Self-maintenance requires a verifiable absolute Git hooks path.'
+    }
+    $effective=Invoke-Checked git @('-C',$Path,'rev-parse','--path-format=absolute','--git-path','hooks')
+    if (![IO.Path]::IsPathFullyQualified($effective)) {throw 'Effective Git hooks path is not absolute.'}
+    $hookRoot=[IO.Path]::GetFullPath($effective)
+    if ((Test-PathContainedIn $hookRoot $Candidate) -or (Test-PathContainedIn $Candidate $hookRoot)) {
+        throw 'Git hooks path overlaps the writable self-maintenance candidate.'
+    }
+    # A missing external hooks directory is permitted only if all existing
+    # prefixes are plain directories. No link may redirect into the candidate.
+    $cursor=$hookRoot
+    while ($cursor) {
+        $existing=try {Get-Item -LiteralPath $cursor -Force -ErrorAction Stop} catch [System.Management.Automation.ItemNotFoundException] {$null}
+        if ($existing) {
+            $null=Get-PlainAbsolutePath $cursor
+            if (!$existing.PSIsContainer) {throw 'Git hooks path is not a directory.'}
+            if ($cursor -ceq $hookRoot) {Assert-PlainCandidateTree $hookRoot}
+            return
+        }
+        $parent=Split-Path -Parent $cursor
+        if (!$parent -or $parent -eq $cursor) {throw 'Git hooks path could not be verified.'}
+        $cursor=$parent
+    }
+    throw 'Git hooks path could not be verified.'
+}
 function Assert-SelfMaintenanceRemote([string]$Path,[string]$Repository) {
     # Resolve effective remotes from the actual worktree, not only its common checkout.
     $urls=@(git -C $Path remote get-url --all origin)
@@ -305,6 +336,8 @@ function Get-VerifiedSelfMaintenanceRoot($Config,[string]$Repository,[int]$Issue
     }
     Assert-SelfMaintenanceRemote $checkoutPath $Repository
     Assert-SelfMaintenanceRemote $rootPath $Repository
+    Assert-SelfMaintenanceGitHooks $checkoutPath $rootPath
+    Assert-SelfMaintenanceGitHooks $rootPath $rootPath
     Assert-PlainCandidateTree $rootPath -CandidateRoot
     return $rootPath
 }
@@ -368,6 +401,7 @@ function Assert-SelfMaintenanceLocationBeforeOpen($Config,[string]$Repository,[i
     $null=Get-PlainAbsolutePath $Checkout
     $null=Get-PlainAbsolutePath $Installation
     Assert-SelfMaintenanceRemote $Checkout $Repository
+    Assert-SelfMaintenanceGitHooks $Checkout $expected
     if ($cursor -ceq $expected) {
         $null=Get-VerifiedSelfMaintenanceRoot $Config $Repository $IssueNumber $StateDirectory $Candidate $Checkout $Installation $VerifiedBase
     } else {

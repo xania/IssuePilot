@@ -143,6 +143,47 @@ try {
         $null=Invoke-Checked git @('-C',$candidate,'config','--worktree','remote.origin.url','https://github.com/xania/Other.git')
         Assert-Rejected {Get-VerifiedSelfMaintenanceRoot $config 'xania/IssuePilot' 11 $state $candidate $live $live $baseSha}
         $null=Invoke-Checked git @('-C',$candidate,'config','--worktree','--unset','remote.origin.url')
+        # Effective hook paths must be proven outside the candidate before
+        # opening, authorizing, staging, committing, cleanup or publication.
+        $hooks=Join-Path $candidate 'candidate-hooks'
+        $null=New-Item -ItemType Directory -Path $hooks
+        $sentinel=Join-Path $run 'hook-executed'
+        $hookTarget=$sentinel.Replace('\','/')
+        [IO.File]::WriteAllText((Join-Path $hooks 'pre-commit'),("#!/bin/sh`n" + "echo unexpected > '$hookTarget'`n"))
+        $null=Invoke-Checked git @('-C',$candidate,'config','--worktree','core.hooksPath','candidate-hooks')
+        Assert-Rejected {Assert-SelfMaintenanceLocationBeforeOpen $config 'xania/IssuePilot' 11 $state $candidate $live $live $baseSha}
+        Assert-Rejected {Get-VerifiedSelfMaintenanceRoot $config 'xania/IssuePilot' 11 $state $candidate $live $live $baseSha}
+        Assert-Rejected {Assert-SelfMaintenanceAgentPreflight $config 'xania/IssuePilot' 11 $state $candidate $live $live $baseSha $verified $run 'Codex'}
+        & {
+            $cfg=$config;$repo='xania/IssuePilot';$n=11;$worktree=$candidate;$local=$live;$selfMaintenanceRoot=$verified;$branch='readypilot/issue-11'
+            $held=$false
+            try {Save-IssueChanges 'Must not execute hook'} catch {if(!(Test-SelfMaintenanceIsolationError $_)){throw};$held=$true}
+            if(!$held -or (Test-Path $sentinel) -or (Invoke-Checked git @('-C',$candidate,'diff','--cached','--name-only')).Trim()){throw 'Candidate hook path reached staging or execution'}
+        }
+        $null=Invoke-Checked git @('-C',$candidate,'config','--worktree','core.hooksPath',$hooks)
+        Assert-Rejected {Get-VerifiedSelfMaintenanceRoot $config 'xania/IssuePilot' 11 $state $candidate $live $live $baseSha}
+        Assert-Rejected {Assert-SelfMaintenanceCandidateIdentity $config 'xania/IssuePilot' 11 $state $candidate $live $live $baseSha $verified}
+        $null=Invoke-Checked git @('-C',$candidate,'config','--worktree','--unset','core.hooksPath')
+        $null=Invoke-Checked git @('-C',$live,'config','core.hooksPath',$hooks)
+        Assert-Rejected {Assert-SelfMaintenanceLocationBeforeOpen $config 'xania/IssuePilot' 11 $state $candidate $live $live $baseSha}
+        $null=Invoke-Checked git @('-C',$live,'config','--unset','core.hooksPath')
+        $externalHooks=Join-Path $run 'trusted-hooks'
+        $null=New-Item -ItemType Directory -Path $externalHooks
+        $null=Invoke-Checked git @('-C',$candidate,'config','--worktree','core.hooksPath',$externalHooks)
+        $null=Get-VerifiedSelfMaintenanceRoot $config 'xania/IssuePilot' 11 $state $candidate $live $live $baseSha
+        $null=Invoke-Checked git @('-C',$candidate,'config','--worktree','--unset','core.hooksPath')
+        $linkedHooks=Join-Path $run 'redirected-hooks'
+        $null=New-Item -ItemType Junction -Path $linkedHooks -Target $hooks
+        try {
+            $null=Invoke-Checked git @('-C',$candidate,'config','--worktree','core.hooksPath',$linkedHooks)
+            Assert-Rejected {Get-VerifiedSelfMaintenanceRoot $config 'xania/IssuePilot' 11 $state $candidate $live $live $baseSha}
+        } finally {
+            $null=Invoke-Checked git @('-C',$candidate,'config','--worktree','--unset','core.hooksPath')
+            Remove-Item -LiteralPath $linkedHooks -Force
+        }
+        $hookResolved=[IO.Path]::GetFullPath($hooks)
+        if(!$hookResolved.StartsWith($candidate+[IO.Path]::DirectorySeparatorChar,[StringComparison]::OrdinalIgnoreCase)){throw 'Invalid fixture cleanup'}
+        Remove-Item -LiteralPath $hookResolved -Recurse -Force
         $nested=Join-Path $candidate 'protected-installation'
         $null=New-Item -ItemType Directory -Path $nested
         Assert-Rejected {Assert-SelfMaintenanceLocationBeforeOpen $config 'xania/IssuePilot' 11 $state $candidate $live $nested $baseSha}
