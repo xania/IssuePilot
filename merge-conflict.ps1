@@ -244,7 +244,7 @@ function Invoke-MergeConflictRepair {
             Request-Human "Branch integration was published to $($pr.url), but workflow continuation could not be confirmed. Recheck the new head and CI."
         } elseif (Test-SubmoduleInfrastructureError $_) {
             $_.Exception.Message | Set-Content -LiteralPath (Join-Path $locks "$key.integration-hold") -ErrorAction Stop
-            Request-Human (Get-SubmodulePublicReason $_ $repo $branch)
+            Request-Human (Get-SubmodulePublicReason $_ $repo $pr.headRefName)
         } else {
             Request-Human "Automatic branch integration stopped for $($pr.url). Existing work is preserved. Inspect the integration log and any retained worktree before retrying."
         }

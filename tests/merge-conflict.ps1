@@ -347,6 +347,9 @@ try {
         Assert-True ([string]$actual -ceq [string]$expected) "$scenario resurrected or overwrote the remote head"
         Assert-True ($script:agentCalls -eq 0 -and $script:status -eq $labels.human) "$scenario did not stop safely"
         Assert-True (Test-Path "$runDir/merge-conflict-tree/.git") "$scenario lost unpublished integration"
+        if (Test-Path (Join-Path $locks "$key.integration-hold")) {
+            Assert-True ($script:humanReason -clike 'Repository fixture/project; branch readypilot/issue-1. *') "$scenario trust hold omitted the verified branch"
+        }
     }
     foreach ($scenario in 'base-race','head-race','retarget','invalid-pr','invalid-base','divergent','wrong-ref','fetch-mismatch','retained') {
         $remote=New-Scenario $scenario
@@ -365,6 +368,9 @@ try {
         Assert-True ((Invoke-Checked git @('-C',$remote,'rev-parse','refs/heads/readypilot/issue-1')) -eq $expected) "$scenario incorrectly published"
         if ($scenario -in 'base-race','head-race','retarget') {
             Assert-True (Test-Path "$runDir/merge-conflict-tree/.git") "$scenario lost unpublished integration"
+        if (Test-Path (Join-Path $locks "$key.integration-hold")) {
+            Assert-True ($script:humanReason -clike 'Repository fixture/project; branch readypilot/issue-1. *') "$scenario trust hold omitted the verified branch"
+        }
         }
         if ($scenario -eq 'retained') {
             Assert-True ((Get-Content "$managedPath/pending.txt") -eq 'pending') 'Detached work was lost'
