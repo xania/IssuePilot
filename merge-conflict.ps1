@@ -27,6 +27,7 @@ function Assert-IntegrationWorkspace([string]$Checkout,[string]$Branch,[string]$
         }
         Prepare-WorktreeSubmodules $existing $Config $tip -VerifyOnly
         Assert-AuthorizedCheckoutIdentity $existing $authorization
+        Assert-NestedCheckoutIdentities $existing $authorization
     }
 }
 function Test-IntegrationIssue($Item,$Labels,[int]$Number) {
@@ -400,7 +401,7 @@ First line COMPLETE only if required checks actually passed (or no checks apply 
     if((Invoke-Checked git @('-C',$Tree,'rev-parse','HEAD')) -cne $Sha -or
         (Invoke-GuardedCheckoutGit $Tree @('status','--porcelain','--untracked-files=all','--ignore-submodules=all'))){throw 'Verification altered the integrated candidate.'}
 }
-function Publish-VerifiedImplementation([string]$Tree,[string]$Branch,[string]$ExpectedHead,[string]$CandidateHead,[string]$Base,[string]$BaseSha) {
+function Publish-VerifiedImplementation([string]$Tree,[string]$Branch,[string]$ExpectedHead,[string]$CandidateHead,[string]$Base,[string]$BaseSha,$Config,$Authorization) {
     $ref="refs/heads/$Branch"
     $baseRef="refs/heads/$Base"
     $head=Invoke-Checked git @('-C',$Tree,'rev-parse','HEAD')
@@ -413,6 +414,7 @@ function Publish-VerifiedImplementation([string]$Tree,[string]$Branch,[string]$E
     if($ExpectedHead -and (Invoke-NativeCaptured git @('-C',$Tree,'merge-base','--is-ancestor',$ExpectedHead,$head)).exitCode -ne 0){
         throw 'Publication would not be a fast-forward.'
     }
+    Assert-AgentWorktreeSubmodules $Tree $Config $Authorization
     # Exact lease plus ancestry proof allows only a fast-forward or creation.
     $null=Invoke-GuardedCheckoutGit $Tree @('-c','remote.origin.mirror=false','push','--no-follow-tags','--recurse-submodules=no',"--force-with-lease=$($ref):$ExpectedHead",'origin',"$($head):$ref")
     if((Invoke-GuardedCheckoutGit $Tree @('ls-remote','--refs','origin',$ref)) -cne "$head$([char]9)$ref"){throw 'Published issue branch was not confirmed.'}

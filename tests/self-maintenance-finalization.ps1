@@ -127,6 +127,45 @@ try {
             throw 'Checkout changed while waiting for provider capacity but process was not prevented'
         }
     }
+    # Exercise the actual protected process-start gate after capacity wait.
+    # A linked candidate's own hooks directory is outside its writable tree.
+    & {
+        $repoRoot=Join-Path $root 'protected-source';$candidate=Join-Path $root 'protected-lock-race'
+        $null=Invoke-Checked git @('init','-q','-b','main',$repoRoot)
+        $null=Invoke-Checked git @('-C',$repoRoot,'config','user.name','Fixture')
+        $null=Invoke-Checked git @('-C',$repoRoot,'config','user.email','fixture@example.invalid')
+        $null=Invoke-Checked git @('-C',$repoRoot,'config','commit.gpgsign','false')
+        $null=Invoke-Checked git @('-C',$repoRoot,'commit','-qm','initial','--allow-empty')
+        $head=Invoke-Checked git @('-C',$repoRoot,'rev-parse','HEAD')
+        $null=Invoke-Checked git @('-C',$repoRoot,'worktree','add','--detach',$candidate,$head)
+        Assert-SelfMaintenanceGitExecution $repoRoot $candidate
+        Assert-SelfMaintenanceGitExecution $candidate $candidate
+        $worktree=$candidate;$local=$repoRoot;$runDir=$root;$state=$root;$locks=$root
+        $selfMaintenanceRoot=$candidate;$stage='fixture';$selectedProvider='Codex';$repo='fixture/project';$n=100;$key='protected-lock-race'
+        $cfg=[pscustomobject]@{codex=[pscustomobject]@{executable='pwsh'}}
+        $agentCheckoutAuthorization=New-AgentCheckoutAuthorization $worktree $head
+        $PSScriptRoot=$root
+        [IO.File]::Delete((Join-Path $root 'unexpected-agent-start'))
+        function Test-Cancellation {}
+        function Set-RunStage {}
+        function Get-AgentArguments {return @('-NoProfile','-NonInteractive')}
+        function Set-LocalAgentEnvironment {}
+        function Enter-UsageLock {
+            $null=Invoke-Checked git @('-C',$candidate,'config','core.fsmonitor','true')
+            [IO.MemoryStream]::new()
+        }
+        function Reserve-UsageProbe {return $null}
+        function Complete-UsageProbe {}
+        $out=Join-Path $root 'protected-lock-race-result'
+        $held=$false
+        try {Invoke-CodexProcess @{} 'fixture' 'workspace-write' $out $agentCheckoutAuthorization} catch {$held=Test-SelfMaintenanceIsolationError $_}
+        if(!$held -or (Test-Path (Join-Path $root 'unexpected-agent-start')) -or
+            (Get-Item -LiteralPath "$out.jsonl").Length -or (Test-Path (Join-Path $locks "$key.agent"))){
+            throw 'Protected checkout configured executable monitor while waiting but process was not prevented'
+        }
+        $null=Invoke-Checked git @('-C',$candidate,'config','--unset','core.fsmonitor')
+    }
+
     # A real disposable remote proves tags are not published even if config
     # ordinarily follows them or mirrors all references.
     $publication=Join-Path $root 'publication'

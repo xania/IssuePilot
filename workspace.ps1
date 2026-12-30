@@ -49,7 +49,7 @@ function Confirm-GuardedWorktree([string]$Path,[string]$Head,$Config) {
         $null=Get-PlainAbsolutePath $Path
         Assert-SubmoduleGitConfig (Get-GuardedCheckoutArguments $Path)
         Assert-GuardedCheckoutPopulation $Path
-        $authorization=New-AgentCheckoutAuthorization $Path $Head
+        $authorization=New-AgentCheckoutAuthorization $Path $Head -BeforePopulation
         if ((Invoke-Checked git @('-C',$Path,'rev-parse','HEAD')) -cne $Head) {throw 'Guarded checkout identity changed.'}
         Prepare-WorktreeSubmodules $Path $Config $Head
         Assert-AuthorizedCheckoutIdentity $Path $authorization
@@ -63,7 +63,7 @@ function New-GuardedWorktree([string]$Checkout,[string]$Path,[string]$Head,$Conf
     if ($Head -cnotmatch '^[a-f0-9]{40,64}$') {throw 'Invalid exact checkout identity.'}
     $null=Invoke-GuardedCheckoutGit $Checkout (@('worktree','add','--no-checkout')+$Registration)
     if ((Invoke-Checked git @('-C',$Path,'rev-parse','HEAD')) -cne $Head) {throw 'Guarded checkout identity changed before population.'}
-    $authorization=New-AgentCheckoutAuthorization $Path $Head
+    $authorization=New-AgentCheckoutAuthorization $Path $Head -BeforePopulation
     Complete-NewIssueWorktree $Path $authorization $VerifyBeforePopulate
     Assert-AuthorizedCheckoutIdentity $Path $authorization
     Confirm-GuardedWorktree $Path $Head $Config
@@ -464,6 +464,7 @@ function Assert-SelfMaintenanceCandidateIdentity($Config,[string]$Repository,[in
 function Assert-SelfMaintenanceTree([string]$Root,$Config,[switch]$StructuralOnly,[string[]]$VerifiedSubmoduleRoots) {
     if ($StructuralOnly) {
         Assert-PlainCandidateTree $Root -CandidateRoot -VerifiedSubmoduleRoots $VerifiedSubmoduleRoots
+        foreach($child in $VerifiedSubmoduleRoots){Assert-SelfMaintenanceGitExecution $child $Root}
         return
     }
     try { Assert-PlainCandidateTree $Root -CandidateRoot } catch {
@@ -471,6 +472,7 @@ function Assert-SelfMaintenanceTree([string]$Root,$Config,[switch]$StructuralOnl
         Prepare-WorktreeSubmodules $Root $Config $candidateHead -VerifyOnly
         $verified=@(Get-VerifiedSubmoduleRoots $Root $candidateHead)
         Assert-PlainCandidateTree $Root -CandidateRoot -VerifiedSubmoduleRoots $verified
+        foreach($child in $verified){Assert-SelfMaintenanceGitExecution $child $Root}
     }
 }
 function Get-VerifiedSelfMaintenanceRoot($Config,[string]$Repository,[int]$IssueNumber,[string]$StateDirectory,[string]$Candidate,[string]$Checkout,[string]$Installation,[string]$VerifiedBase,[switch]$StructuralOnly,[string[]]$VerifiedSubmoduleRoots) {

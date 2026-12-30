@@ -125,9 +125,28 @@ function Assert-CompleteSubmoduleCheckout([string[]]$Git,[switch]$ChangingPin) {
     }
 }
 
+function Assert-SubmoduleDestinations([string]$Child,[string]$Metadata) {
+    foreach ($destination in @($Child,$Metadata)) {
+        $cursor=$destination
+        while (!(Get-Item -LiteralPath $cursor -Force -ErrorAction SilentlyContinue)) {
+            $parent=Split-Path -Parent $cursor
+            if (!$parent -or $parent -ceq $cursor){throw 'Submodule destination ancestry is unavailable.'}
+            $cursor=$parent
+        }
+        $null=Get-PlainAbsolutePath $cursor
+        if (!(Get-Item -LiteralPath $cursor -Force).PSIsContainer){throw 'Submodule destination prefix is not a directory.'}
+    }
+}
+function Assert-FreshSubmoduleDestination([string]$Child,[string]$Metadata) {
+    Assert-SubmoduleDestinations $Child $Metadata
+    if ((Test-Path -LiteralPath $Metadata) -or
+        ((Test-Path -LiteralPath $Child) -and @(Get-ChildItem -LiteralPath $Child -Force).Count)) {
+        throw 'Retained partial submodule initialization.'
+    }
+}
 function Update-PinnedSubmodules(
     [string]$Tree,[string[]]$ApprovedUrls,[string]$ExpectedHead,
-    [switch]$VerifyOnly,[switch]$LocalFixture,$Owner,[switch]$LocalRecheck,[switch]$Nested
+    [switch]$VerifyOnly,[switch]$LocalFixture,$Owner,[switch]$LocalRecheck,[switch]$Nested,$VerifiedIdentities
 ) {
     if ($LocalRecheck -and !$VerifyOnly){throw 'Local recheck cannot initialize or fetch.'}
     $protocol=if ($LocalFixture) {'file'} else {'https'}
@@ -141,6 +160,14 @@ function Update-PinnedSubmodules(
     $git=@('-C',$Tree)+$options
     Assert-GuardedCheckoutPopulation $Tree
     $identity=Get-AuthorizedCheckoutIdentity $Tree -Submodule:$Nested
+    if ($Nested -and $null -ne $VerifiedIdentities) {
+        if ($LocalRecheck) {
+            if (!$VerifiedIdentities.ContainsKey($identity.Tree)){throw 'New submodule registration appeared during local verification.'}
+            Assert-AuthorizedCheckoutIdentity $Tree $VerifiedIdentities[$identity.Tree]
+        } else {
+            $VerifiedIdentities.Add($identity.Tree,$identity)
+        }
+    }
     $fingerprint=Get-CheckoutSubmoduleFingerprint $Tree
     $pins=@(Get-SubmodulePins $git)
     if ($ExpectedHead) {
@@ -200,12 +227,7 @@ function Update-PinnedSubmodules(
             $parent=Split-Path -Parent $parent
         }
         # Check even missing destinations' existing ancestors before Git writes.
-        foreach ($destination in @($child,$metadata)) {
-            while (!(Get-Item -LiteralPath $destination -Force -ErrorAction SilentlyContinue)) {
-                $destination=Split-Path -Parent $destination
-            }
-            $null=Get-PlainAbsolutePath $destination
-        }
+        Assert-SubmoduleDestinations $child $metadata
         $childGit=@('-C',$child)+$options
         $pointer=Get-Item -LiteralPath (Join-Path $child '.git') -Force -ErrorAction SilentlyContinue
         $current=''
@@ -222,10 +244,7 @@ function Update-PinnedSubmodules(
             $childIdentity=Get-AuthorizedCheckoutIdentity $child -Submodule
             $current=Invoke-Checked git ($childGit+@('rev-parse','--verify','HEAD'))
             Assert-RetainedSubmodule $child $childGit $childIdentity $current $pin.Commit $url
-        } elseif ((Test-Path -LiteralPath $metadata) -or
-            ((Test-Path -LiteralPath $child) -and @(Get-ChildItem -LiteralPath $child -Force).Count)) {
-            throw 'Retained partial submodule initialization.'
-        }
+        } else {Assert-FreshSubmoduleDestination $child $metadata}
 
         if (!$LocalFixture -and !$LocalRecheck) { $before=Get-VerifiedSubmoduleSnapshot $url $pin.Commit $Owner; if ($before.Base -cne $snapshot.Base -or $before.Default -cne $snapshot.Default -or $before.Repository -cne $snapshot.Repository -or $before.RepositoryId -ne $snapshot.RepositoryId) {throw 'Submodule authorization changed before checkout.'} }
         Assert-AuthorizedCheckoutIdentity $Tree $identity
@@ -233,10 +252,7 @@ function Update-PinnedSubmodules(
         if ((Get-CheckoutSubmoduleFingerprint $Tree) -cne $fingerprint) {throw 'Submodule declarations or pins changed before checkout.'}
         if ($pointer) {
             Assert-RetainedSubmodule $child $childGit $childIdentity $current $pin.Commit $url
-        } elseif ((Test-Path -LiteralPath $metadata) -or
-            ((Test-Path -LiteralPath $child) -and @(Get-ChildItem -LiteralPath $child -Force).Count)) {
-            throw 'Submodule registration changed before checkout.'
-        }
+        } else {Assert-FreshSubmoduleDestination $child $metadata}
         if ($current -cne $pin.Commit) {
             if ($VerifyOnly) { throw 'Submodule checkout does not match its pin.' }
             if ($current -and (Invoke-NativeCaptured git ($childGit+@('cat-file','-e',"$($pin.Commit)^{commit}"))).exitCode) {
@@ -260,10 +276,7 @@ function Update-PinnedSubmodules(
                 Assert-SubmoduleGitConfig $git
                 if ($pointer) {
                     Assert-RetainedSubmodule $child $childGit $childIdentity $current $pin.Commit $url
-                } elseif ((Test-Path -LiteralPath $metadata) -or
-                    ((Test-Path -LiteralPath $child) -and @(Get-ChildItem -LiteralPath $child -Force).Count)) {
-                    throw 'Submodule registration changed before materialization.'
-                }
+                } else {Assert-FreshSubmoduleDestination $child $metadata}
                 $updated=Invoke-PrivateGit ($git+$registration+$update+@('--',$pin.Path)) $privateIndex
                 if($updated.exitCode){throw 'Verified submodule update failed; retain candidate.'}
             } finally {
@@ -273,7 +286,7 @@ function Update-PinnedSubmodules(
             Assert-SubmoduleOrigin $childGit $url
             Assert-CompleteSubmoduleCheckout $childGit
         }
-        Update-PinnedSubmodules $child $ApprovedUrls $pin.Commit -VerifyOnly:$VerifyOnly -LocalFixture:$LocalFixture -Owner $Owner -LocalRecheck:$LocalRecheck -Nested
+        Update-PinnedSubmodules $child $ApprovedUrls $pin.Commit -VerifyOnly:$VerifyOnly -LocalFixture:$LocalFixture -Owner $Owner -LocalRecheck:$LocalRecheck -Nested -VerifiedIdentities $VerifiedIdentities
         if (!$LocalFixture -and !$LocalRecheck) {
             $checked=Get-VerifiedSubmoduleSnapshot $url $pin.Commit $Owner
             if ($checked.Base -cne $snapshot.Base -or $checked.Default -cne $snapshot.Default -or $checked.Repository -cne $snapshot.Repository -or $checked.RepositoryId -ne $snapshot.RepositoryId) {
@@ -290,11 +303,13 @@ function Prepare-WorktreeSubmodules([string]$Tree,$Config,[string]$ExpectedHead,
     try {
         $owner=if ($Config -and $Config.PSObject.Properties['submoduleOwner']) {$Config.submoduleOwner}
         Assert-GuardedCheckoutPopulation $Tree
-        Update-PinnedSubmodules $Tree @() $ExpectedHead -VerifyOnly:$VerifyOnly -Owner $owner
+        $verified=[Collections.Generic.Dictionary[string,object]]::new([StringComparer]::Ordinal)
+        Update-PinnedSubmodules $Tree @() $ExpectedHead -VerifyOnly:$VerifyOnly -Owner $owner -VerifiedIdentities $verified
         # No remote requests or child fetches follow this final recursive local
         # verification. A changed earlier child cannot be hidden by sibling
         # provenance lookups or by the last metadata refresh.
-        Update-PinnedSubmodules $Tree @() $ExpectedHead -VerifyOnly -Owner $owner -LocalRecheck
+        Update-PinnedSubmodules $Tree @() $ExpectedHead -VerifyOnly -Owner $owner -LocalRecheck -VerifiedIdentities $verified
+        foreach($entry in $verified.Values){Assert-AuthorizedCheckoutIdentity $entry.Tree $entry}
     } catch {
         $failure=[InvalidOperationException]::new("Submodule infrastructure preparation failed. $($_.Exception.Message)")
         $failure.Data['issuepilot-submodule-infrastructure']=$true
@@ -381,12 +396,30 @@ function Assert-AuthorizedCheckoutIdentity([string]$Tree,$Authorization) {
         $current.CommonDir -cne $Authorization.CommonDir -or $current.Forward -cne $Authorization.Forward -or
         $current.Reverse -cne $Authorization.Reverse -or $current.ResolvedHead -cne $Authorization.ResolvedHead -or $current.HeadIdentity -cne $Authorization.HeadIdentity){throw 'Checkout registration or symbolic HEAD changed after authorization.'}
 }
-function New-AgentCheckoutAuthorization([string]$Tree,[string]$Head,[string]$MergeHead) {
+function Get-NestedCheckoutIdentities([string]$Tree,[string]$Head) {
+    foreach ($child in @(Get-VerifiedSubmoduleRoots $Tree $Head)) {
+        Get-AuthorizedCheckoutIdentity $child -Submodule
+    }
+}
+function Assert-NestedCheckoutIdentities([string]$Tree,$Authorization) {
+    $head=if ($Authorization.MergeHead){''}else{$Authorization.Head}
+    $actual=@(Get-VerifiedSubmoduleRoots $Tree $head)
+    if ($actual.Count -ne $Authorization.Children.Count){throw 'Authorized submodule topology changed.'}
+    foreach($entry in $Authorization.Children){
+        if($entry.Tree -cnotin $actual){throw 'Authorized submodule registration disappeared.'}
+        Assert-AuthorizedCheckoutIdentity $entry.Tree $entry
+    }
+}
+function New-AgentCheckoutAuthorization([string]$Tree,[string]$Head,[string]$MergeHead,[switch]$BeforePopulation) {
     try {
         if (!$Head) {throw 'Missing trusted checkout HEAD.'}
         $identity=Get-AuthorizedCheckoutIdentity $Tree
         $fingerprint=if($MergeHead){Get-CheckoutSubmoduleFingerprint $Tree}else{''}
-        return [pscustomobject]@{Tree=$identity.Tree;GitDir=$identity.GitDir;CommonDir=$identity.CommonDir;Forward=$identity.Forward;Reverse=$identity.Reverse;Submodule=$false;ResolvedHead=$identity.ResolvedHead;HeadIdentity=$identity.HeadIdentity;Head=$Head;MergeHead=$MergeHead;Fingerprint=$fingerprint}
+        $children=@()
+        if (!$BeforePopulation) {
+            $children=@(Get-NestedCheckoutIdentities $Tree $(if($MergeHead){''}else{$Head}))
+        }
+        return [pscustomobject]@{Tree=$identity.Tree;GitDir=$identity.GitDir;CommonDir=$identity.CommonDir;Forward=$identity.Forward;Reverse=$identity.Reverse;Submodule=$false;ResolvedHead=$identity.ResolvedHead;HeadIdentity=$identity.HeadIdentity;Head=$Head;MergeHead=$MergeHead;Fingerprint=$fingerprint;Children=$children}
     } catch {throw (New-GuardedCheckoutFailure $_)}
 }
 # MERGE_HEAD is a file, not a porcelain single-ref lookup. Git permits
@@ -408,6 +441,7 @@ function Assert-AgentWorktreeSubmodules([string]$Tree,$Config,$Authorization) {
         $actual=Invoke-Checked git ($git+@('rev-parse','HEAD'))
         $merge=Get-ExactMergeHead $Tree
         if ($actual -cne $Authorization.Head) {throw 'Agent checkout HEAD changed after authorization.'}
+        Assert-NestedCheckoutIdentities $Tree $Authorization
         if ($Authorization.MergeHead) {
             if ($merge -cne $Authorization.MergeHead -or
                 (Get-CheckoutSubmoduleFingerprint $Tree) -cne $Authorization.Fingerprint) {throw 'Authorized merge parents or submodule snapshot changed.'}
@@ -418,6 +452,7 @@ function Assert-AgentWorktreeSubmodules([string]$Tree,$Config,$Authorization) {
             Prepare-WorktreeSubmodules $Tree $Config $Authorization.Head -VerifyOnly
         }
         Assert-AuthorizedCheckoutIdentity $Tree $Authorization
+        Assert-NestedCheckoutIdentities $Tree $Authorization
         Assert-GuardedCheckoutPopulation $Tree
         $lastMerge=Get-ExactMergeHead $Tree
         if ((Invoke-Checked git ($git+@('rev-parse','HEAD'))) -cne $Authorization.Head -or

@@ -82,9 +82,18 @@ function Confirm-SelfMaintenanceCapture($OutputCopy,$ErrorCopy) {
 }
 # This is the only model process creation call. The exact saved authorization
 # is verified after execution capacity is acquired, not before an unbounded wait.
-function Start-AuthorizedAgentProcess($Info,[string]$Tree,$Config,$Authorization) {
+function Start-AuthorizedAgentProcess($Info,[string]$Tree,$Config,$Authorization,[switch]$ProtectedAttempt) {
     Test-Cancellation
     Assert-AgentWorktreeSubmodules $Tree $Config $Authorization
+    if ($ProtectedAttempt) {
+        try {
+            Assert-SelfMaintenanceGitExecution $local $Tree
+            Assert-SelfMaintenanceGitExecution $Tree $Tree
+            foreach($child in $Authorization.Children){Assert-SelfMaintenanceGitExecution $child.Tree $Tree}
+            Assert-AuthorizedCheckoutIdentity $Tree $Authorization
+            Assert-NestedCheckoutIdentities $Tree $Authorization
+        } catch {throw (New-SelfMaintenanceIsolationError)}
+    }
     return [Diagnostics.Process]::Start($Info)
 }
 function Invoke-CodexProcess($Settings,$PromptText,$Sandbox,$OutputFile,$Authorization) {
@@ -115,7 +124,7 @@ function Invoke-CodexProcess($Settings,$PromptText,$Sandbox,$OutputFile,$Authori
                 if (!$localGate) { Start-Sleep -Milliseconds 250 }
             }
             Test-Cancellation
-            $proc = Start-AuthorizedAgentProcess $info $worktree $cfg $authorization
+            $proc = Start-AuthorizedAgentProcess $info $worktree $cfg $authorization -ProtectedAttempt:$protectedAttempt
         } else {
             $gate = Enter-UsageLock
             try {
@@ -125,7 +134,7 @@ function Invoke-CodexProcess($Settings,$PromptText,$Sandbox,$OutputFile,$Authori
                     if (Test-UsagePauseError $_) { $_.Exception.Data['IssuePilotPrelaunchQuotaPause']=$true }
                     throw
                 }
-                $proc = Start-AuthorizedAgentProcess $info $worktree $cfg $authorization
+                $proc = Start-AuthorizedAgentProcess $info $worktree $cfg $authorization -ProtectedAttempt:$protectedAttempt
             } finally { $gate.Dispose() }
         }
         $conflictClock = if ($selectedProvider -eq 'Ollama' -and $stage -eq 'merge conflict repair') { [Diagnostics.Stopwatch]::StartNew() }
@@ -512,6 +521,7 @@ try {
             $headBeforePublish=Assert-ImplementationCandidate $worktree $local $branch $initialRefs.Head
             if($headBeforePublish -cne $verifiedHead){throw 'Verified candidate head changed.'}
             Prepare-WorktreeSubmodules $worktree $cfg $verifiedHead -VerifyOnly
+            $publicationAuthorization=New-AgentCheckoutAuthorization $worktree $verifiedHead
             $diff=Invoke-GuardedCheckoutGit $worktree @('diff','--name-only',"$baseSha...HEAD")
             $currentIssue=Get-Issue $n
             if($currentIssue.state -ne 'open' -or $labels.inProgress -notin $currentIssue.labels.name -or (Test-Blocked $currentIssue $repo)){throw 'Issue authorization changed before publication.'}
@@ -540,7 +550,7 @@ try {
             try {
                 Test-Cancellation
                 Assert-PushDestination $worktree $repo
-                $published=Publish-VerifiedImplementation $worktree $branch $initialRefs.Head $verifiedHead $base $baseSha
+                $published=Publish-VerifiedImplementation $worktree $branch $initialRefs.Head $verifiedHead $base $baseSha $cfg $publicationAuthorization
             } catch {
                 if((Test-SelfMaintenanceIsolationError $_) -or (Test-SubmoduleInfrastructureError $_)){throw}
                 throw (New-ImplementationIntegrationError $_.Exception.Message)

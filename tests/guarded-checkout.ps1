@@ -55,6 +55,42 @@ try {
         }
     }
     $null=G @('-C',$child,'update-ref','HEAD',$second)
+    # Preserve the recursive symbolic checkout identity even if SHA is unchanged.
+    $null=G @('-C',$child,'update-ref','refs/heads/replacement-same',$second)
+    & {
+        $state=[pscustomobject]@{Calls=0}
+        function Get-VerifiedSubmoduleSnapshot($Url,$Pin,$Owner) {
+            if(++$state.Calls -eq 3){$null=G @('-C',$child,'symbolic-ref','HEAD','refs/heads/replacement-same')}
+            return [pscustomobject]@{Base=$second;Default='main';Repository='fixture/dependency';RepositoryId=123}
+        }
+        $held=$false
+        try {Prepare-WorktreeSubmodules $source $cfg $head -VerifyOnly} catch {$held=Test-SubmoduleInfrastructureError $_}
+        if(!$held -or $state.Calls -ne 3 -or (G @('-C',$child,'rev-parse','HEAD')) -cne $second){throw 'Same-SHA symbolic child replacement was accepted'}
+    }
+    $null=G @('-C',$child,'update-ref','--no-deref','HEAD',$second)
+    # The saved authorization also holds across provider-capacity waits and
+    # the last publication advertisement, with no new remote branch created.
+    $authorization=New-AgentCheckoutAuthorization $source $head
+    $remote=Join-Path $root 'publication.git'
+    $null=G @('clone','-q','--bare',$source,$remote)
+    $null=G @('-C',$source,'remote','add','origin',$remote)
+    $savedGuard=(Get-Command Invoke-GuardedCheckoutGit -CommandType Function).ScriptBlock
+    & {
+        $state=[pscustomobject]@{Injected=$false}
+        function Invoke-GuardedCheckoutGit([string]$Path,[string[]]$Arguments,[switch]$Capture) {
+            $result=& $savedGuard $Path $Arguments -Capture:$Capture
+            if($Arguments -ccontains 'ls-remote'){
+                $state.Injected=$true
+                $null=G @('-C',$child,'symbolic-ref','HEAD','refs/heads/replacement-same')
+            }
+            return $result
+        }
+        $held=$false
+        try {Publish-VerifiedImplementation $source 'fixture-unpublished' '' $head 'main' $head $cfg $authorization} catch {$held=Test-SubmoduleInfrastructureError $_}
+        if(!$held -or !$state.Injected -or (G @('-C',$remote,'for-each-ref','--format=%(objectname)','refs/heads/fixture-unpublished'))){throw 'Final publication accepted a replacement submodule'}
+    }
+    $null=G @('-C',$child,'update-ref','--no-deref','HEAD',$second)
+
     # The second metadata read must not allow the live index to choose a
     # different commit. Give the child an older authorized-looking checkout,
     # add a distinct third pin available locally, and mutate the parent index.
@@ -135,6 +171,31 @@ try {
         if(!$held -or $state.Calls -ne 2){throw 'Changed reverse registration was accepted'}
     }
     $null=G @('-C',$child,'config','core.worktree',$coreWorktree)
+    # A previously missing metadata ancestor must not become a junction while
+    # the second remote authorization is in flight.
+    $fresh=Join-Path $root 'fresh-redirect'
+    $null=G @('-C',$source,'worktree','add','--detach',$fresh,$head)
+    $gitDir=G @('-C',$fresh,'rev-parse','--absolute-git-dir')
+    $metadataAncestor=Join-Path $gitDir 'modules'
+    $outside=(New-Item -ItemType Directory -Path (Join-Path $root 'redirect-target')).FullName
+    & {
+        $state=[pscustomobject]@{Calls=0}
+        function Get-VerifiedSubmoduleSnapshot($Url,$Pin,$Owner) {
+            if(++$state.Calls -eq 2){
+                if($IsWindows){$null=New-Item -ItemType Junction -Path $metadataAncestor -Target $outside}
+                else {$null=[IO.Directory]::CreateSymbolicLink($metadataAncestor,$outside)}
+            }
+            return [pscustomobject]@{Base=$second;Default='main';Repository='fixture/dependency';RepositoryId=123}
+        }
+        try {
+            $held=$false
+            try {Prepare-WorktreeSubmodules $fresh $cfg $head} catch {$held=Test-SubmoduleInfrastructureError $_}
+            if(!$held -or $state.Calls -ne 2 -or @(Get-ChildItem -LiteralPath $outside -Force).Count -or (Test-Path "$fresh/dep/.git")){throw 'Fresh redirected metadata ancestor was not held'}
+        } finally {
+            if(Test-Path -LiteralPath $metadataAncestor){[IO.Directory]::Delete($metadataAncestor)}
+        }
+    }
+
     # Positive control: ordinary parent status can run a child-local clean
     # filter. The actual retained conflict workspace inspection must not.
     $retained=Join-Path $root 'retained'
@@ -142,6 +203,12 @@ try {
     $null=G @('-C',$retained,'-c','protocol.file.allow=always','-c',"submodule.dep.url=$dep",'submodule','update','--init','--checkout')
     $retainedChild=Join-Path $retained 'dep'
     $null=G @('-C',$retainedChild,'remote','set-url','origin',$url)
+    Assert-SelfMaintenanceTree $retained $cfg -StructuralOnly -VerifiedSubmoduleRoots @($retainedChild)
+    $null=G @('-C',$retainedChild,'config','core.fsmonitor','true')
+    $held=$false
+    try {Assert-SelfMaintenanceTree $retained $cfg -StructuralOnly -VerifiedSubmoduleRoots @($retainedChild)} catch {$held=$_.Exception.Message -like '*filesystem monitor*'}
+    if(!$held){throw 'Protected nested repository executable configuration was not held'}
+    $null=G @('-C',$retainedChild,'config','--unset','core.fsmonitor')
     'changed content'|Set-Content -LiteralPath "$retainedChild/file.txt"
     $marker=Join-Path $root 'child-filter-executed'
     $command="sh -c 'printf unsafe > $($marker.Replace('\','/')); cat'"
