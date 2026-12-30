@@ -23,7 +23,7 @@ function Complete-NewIssueWorktree([string]$Path,[scriptblock]$VerifyBeforePopul
     if (@(Get-ChildItem -LiteralPath $Path -Force | Where-Object Name -cne '.git').Count) {
         throw 'New candidate is unexpectedly populated; preserve it for review.'
     }
-    $null=Invoke-GuardedCheckoutGit $Path @('restore','--no-recurse-submodules','--source=HEAD','--staged','--worktree','--','.')
+    $null=Invoke-GuardedCheckoutGit $Path @('read-tree','--reset','-u','--no-recurse-submodules','--no-sparse-checkout','HEAD')
     if ($VerifyBeforePopulate) {$null=& $VerifyBeforePopulate $Path}
 }
 function Confirm-GuardedWorktree([string]$Path,[string]$Head,$Config,[string]$Repository) {
