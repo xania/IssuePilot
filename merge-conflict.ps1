@@ -349,7 +349,7 @@ First line COMPLETE only if required checks actually passed (or no checks apply 
     Invoke-Codex -Settings $cfg.codex.implementation -PromptText $prompt -Sandbox 'workspace-write' -OutputFile $report
     if(!(Test-Path -LiteralPath $report) -or (Get-Content -LiteralPath $report -TotalCount 1) -cne 'COMPLETE' -or
         (Test-ImplementationVerificationBlocked $report -ExcludeDispatcherHints:([bool]$selfMaintenanceRoot)) -or
-        ($selectedProvider -eq 'Codex' -and (Test-UnresolvedConflictVerificationFailure @("$report.jsonl")))){
+        (Test-UnresolvedConflictVerificationFailure @("$report.jsonl") -AllCommands)){
         throw 'Final integrated candidate verification failed.'
     }
     if((Invoke-Checked git @('-C',$Tree,'rev-parse','HEAD')) -cne $Sha -or
