@@ -92,7 +92,7 @@ function Test-ImplementationInfrastructureDiagnostic([string] $Diagnostic) {
 function Get-ImplementationFallbackReason([string] $Report, [string] $Failure,[switch]$SelfMaintenanceBoundary) {
     $lines = @(if ($Report -and (Test-Path -LiteralPath $Report)) { Get-Content -LiteralPath $Report })
     $verdict = if ($lines.Count) { [string]$lines[0] } else { '' }
-    if ($verdict -ceq 'REVIEW') { return 'human-decision' }
+    if ($verdict -ceq 'REVIEW' -and !$SelfMaintenanceBoundary) { return 'human-decision' }
     if ($verdict -ceq 'INFRASTRUCTURE') { return 'infrastructure-or-verification' }
     $evidence = @($Failure)
     # A nonzero agent process can report launch/permission failures exclusively on stderr.
@@ -133,6 +133,7 @@ function Get-ImplementationFallbackReason([string] $Report, [string] $Failure,[s
             if ($line -match '(?i)\b(?:sandbox|mxc)\b[^\r\n]*\b(?:denied|blocked|read.only|permission failure|access failure)\b|\b(?:denied|blocked)\b[^\r\n]*\b(?:sandbox|mxc)\b') {return 'infrastructure-or-verification'}
         }
     }
+    if ($verdict -ceq 'REVIEW') { return 'human-decision' }
     if ($verdict -ceq 'NEEDS_CLOUD' -or $verdict -ceq 'CODE_FAILURE') { return 'substantive-code-failure' }
     if ($verdict -ceq 'COMPLETE' -and $jsonl -and (Test-UnresolvedLocalVerificationFailure $jsonl)) { return 'substantive-code-failure' }
     return 'unknown-incomplete'
@@ -140,7 +141,11 @@ function Get-ImplementationFallbackReason([string] $Report, [string] $Failure,[s
 
 function Assert-SelfMaintenanceAttemptResult([string]$VerifiedRoot,[string]$Sandbox,[string]$Report) {
     if (!$VerifiedRoot -or $Sandbox -ne 'workspace-write') {return}
-    # Do not start another model to diagnose a self-maintenance boundary denial.
+    # Do not start another model to diagnose a self-maintenance boundary denial
+    # or when interrupted output capture cannot establish the diagnostic result.
+    if ($Report -and (Test-Path -LiteralPath "$Report.jsonl.incomplete")) {
+        throw (New-SelfMaintenanceIsolationError 'Self-maintenance agent output capture was incomplete; no automatic recovery.')
+    }
     try {$reason=Get-ImplementationFallbackReason $Report '' -SelfMaintenanceBoundary}
     catch {throw (New-SelfMaintenanceIsolationError 'Self-maintenance attempt diagnostics could not be verified.')}
     if ($reason -eq 'infrastructure-or-verification') {

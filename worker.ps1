@@ -48,6 +48,7 @@ function Invoke-Codex($Settings,$PromptText,$Sandbox,$OutputFile) {
     foreach ($arg in @('-NoProfile','-File',"$PSScriptRoot/agent.ps1",$request)) { $info.ArgumentList.Add($arg) }
     $agentMarker = Join-Path $locks "$key.agent"
     $proc = $probe = $localGate = $outCopy = $errCopy = $null
+    $agentFailure=$null
     $exitCode = 0
     $stdout = [IO.File]::Create("$OutputFile.jsonl")
     $stderr = [IO.File]::Create("$OutputFile.stderr")
@@ -90,7 +91,7 @@ function Invoke-Codex($Settings,$PromptText,$Sandbox,$OutputFile) {
         $exitCode = $proc.ExitCode
     } catch {
         Complete-UsageProbe $probe
-        throw
+        $agentFailure=$_
     } finally {
         try {
             if ($proc -and !$proc.HasExited) { $proc.Kill($true); $proc.WaitForExit() }
@@ -111,6 +112,13 @@ function Invoke-Codex($Settings,$PromptText,$Sandbox,$OutputFile) {
             if ($localGate) { $localGate.Dispose() }
             Remove-Item -LiteralPath $agentMarker -ErrorAction SilentlyContinue
         }
+    }
+    if ($agentFailure) {
+        # Streams are drained/disposed by the finally block. An external quota
+        # interruption must not hide a captured sandbox denial or incomplete
+        # capture from the terminal safety check before allowing paid recovery.
+        Assert-SelfMaintenanceAttemptResult $selfMaintenanceRoot $Sandbox $OutputFile
+        throw $agentFailure
     }
     if ($exitCode) {
         $quota = if ($selectedProvider -eq 'Codex') { Get-UsageLimit "$OutputFile.jsonl" "$OutputFile.stderr" }

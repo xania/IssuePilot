@@ -90,6 +90,12 @@ function Invoke-Codex($Settings,$PromptText,$Sandbox,$OutputFile) {
     if ($key -eq 'self-maintenance-fallback' -and ($PromptText -notmatch 'including candidate worker.ps1' -or $PromptText -notmatch 'Never modify the live installation' -or $PromptText -match 'Do not change the worker')) { throw 'Self-maintenance scope lost in implementation or fallback' }
     if ($key -eq 'ordinary-restriction' -and $PromptText -notmatch 'Do not change the worker') { throw 'Ordinary restriction lost' }
     $script:calls+= "$selectedProvider/$Sandbox"
+    if ($key -eq 'self-maintenance-quota-denial') {
+        'MXC denied the requested write before an external quota pause.'|Set-Content "$OutputFile.stderr"
+        $agentFailure=[InvalidOperationException]::new('Mock external quota pause')
+        $agentFailure.Data['test-quota']=$true
+        . ([scriptblock]::Create($capturedFailure.Extent.Text))
+    }
     if ($selectedProvider -eq 'Codex' -and $script:quotaOnce) {
         $script:quotaOnce=$false
         $e=[InvalidOperationException]::new('Mock quota pause')
@@ -112,8 +118,8 @@ function Invoke-Codex($Settings,$PromptText,$Sandbox,$OutputFile) {
             @{type='item.completed';item=@{type='command_execution';command='dotnet test';exit_code=1;aggregated_output=$output}} | ConvertTo-Json -Compress | Set-Content -LiteralPath "$OutputFile.jsonl"
         }
         if($key -like 'self-maintenance-mixed-denial-*') {
-            if ($key -eq 'self-maintenance-mixed-denial-cloud' -and $selectedProvider -eq 'Codex') {
-                'BLOCKED','Read succeeded but MXC denied the worker.ps1 write.' | Set-Content -LiteralPath $OutputFile
+            if ($key -like 'self-maintenance-mixed-denial-cloud-*' -and $selectedProvider -eq 'Codex') {
+                ($key.Split('-')[-1]),'Read succeeded but MXC denied the worker.ps1 write.' | Set-Content -LiteralPath $OutputFile
             }
             Assert-SelfMaintenanceAttemptResult $selfMaintenanceRoot $Sandbox $OutputFile
         }
@@ -144,17 +150,27 @@ try {
         $selfMaintenanceRoot='C:\fixture\isolated-candidate'
         Reset-Test 'self-maintenance-fallback'; $script:localVerdict='NEEDS_CLOUD'; . $implementation
         if (($calls -join ',') -ne 'Ollama/workspace-write,Codex/workspace-write' -or !$saved) {throw 'Self-maintenance fallback scope failed'}
-        foreach($verdict in 'BLOCKED','CODE_FAILURE') {
+        foreach($verdict in 'BLOCKED','CODE_FAILURE','REVIEW') {
             Reset-Test "self-maintenance-mixed-denial-$verdict"
             $script:localVerdict=$verdict;$script:diagnostic='Read succeeded but MXC denied the worker.ps1 write.'
             $held=$false
             try {. $implementation} catch {if(!(Test-SelfMaintenanceIsolationError $_)){throw};$held=$true}
             if(!$held -or $calls.Count -ne 1 -or $saved -or (Test-Path $cloudFallbackMarker)){throw 'Mixed denial escaped primary implementation into fallback or commit'}
         }
-        Reset-Test 'self-maintenance-mixed-denial-cloud';$script:localVerdict='NEEDS_CLOUD'
+        foreach($verdict in 'BLOCKED','REVIEW'){
+            Reset-Test "self-maintenance-mixed-denial-cloud-$verdict";$script:localVerdict='NEEDS_CLOUD'
+            $held=$false
+            try {. $implementation} catch {if(!(Test-SelfMaintenanceIsolationError $_)){throw};$held=$true}
+            if(!$held -or ($calls -join ',') -ne 'Ollama/workspace-write,Codex/workspace-write' -or $saved){throw 'Mixed cloud-fallback denial escaped into commit or another model'}
+        }
+        $workerAst=[System.Management.Automation.Language.Parser]::ParseFile((Join-Path $PSScriptRoot '../worker.ps1'),[ref]$null,[ref]$null)
+        $capturedFailure=$workerAst.Find({param($node) $node -is [System.Management.Automation.Language.IfStatementAst] -and $node.Extent.Text.StartsWith('if ($agentFailure)')},$true)
+        if(!$capturedFailure){throw 'Missing captured failure branch'}
+        Reset-Test 'self-maintenance-quota-denial'
         $held=$false
-        try {. $implementation} catch {if(!(Test-SelfMaintenanceIsolationError $_)){throw};$held=$true}
-        if(!$held -or ($calls -join ',') -ne 'Ollama/workspace-write,Codex/workspace-write' -or $saved){throw 'Mixed cloud-fallback denial escaped into commit or another model'}
+        try {Invoke-PaidAgent $cfg.codex.fallback $codingStandards 'workspace-write' 'fixture' 'fixture quota'|Out-Null}
+        catch {if(!(Test-SelfMaintenanceIsolationError $_)){throw};$held=$true}
+        if(!$held -or $calls.Count -ne 1 -or $saved){throw 'Captured denial reached paid quota retry'}
         $handoffId=Publish-AgentHandoff 'error-repair' 'head' 44 1 'Fixture recovery'
         Write-HybridRecord 'error-repair' @{state='pending';sha='head';pr=44;round=1;commentId=$handoffId}
         if ((Get-ErrorRepairPrompt) -notmatch 'including candidate worker.ps1'){throw 'Recovery scope lost'}

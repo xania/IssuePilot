@@ -430,12 +430,35 @@ try {
             # No secondary stderr or JSONL evidence: the mixed report alone
             # must retain the unresolved denial and take the terminal handler.
             "BLOCKED`nRead succeeded but MXC denied the worker.ps1 write."|Set-Content $OutputFile
+            Assert-Rejected {Assert-SelfMaintenanceAttemptResult $selfMaintenanceRoot $Sandbox $OutputFile}
+            "REVIEW`nMXC denied the worker.ps1 write."|Set-Content $OutputFile
             function Complete-AgentHandoffs($State) {if($State -ne 'blocked'){throw 'Wrong handoff'}}
             function Request-Human($Message) {if($worktree){throw 'Rejected worktree still eligible for cleanup'};$Message|Set-Content (Join-Path $run 'denial-human')}
             function Test-UsagePauseError {throw 'Boundary failure was not terminal'}
             function Set-IssueStatus {throw 'Boundary failure reached automatic error triage'}
             . ([scriptblock]::Create('try { Assert-SelfMaintenanceAttemptResult $selfMaintenanceRoot $Sandbox $OutputFile } '+$catchClause.Extent.Text))
             if($worktree -or !(Test-Path (Join-Path $run 'denial-human')) -or (Test-Path (Join-Path $run 'pipeline-next'))){throw 'Agent sandbox denial did not stop automatic recovery'}
+        }
+        # Execute the worker's actual captured-failure branch, then its
+        # outer catch, with quota interruption and captured stderr denial.
+        $interrupted=$workerAst.Find({param($node) $node -is [System.Management.Automation.Language.IfStatementAst] -and $node.Extent.Text.StartsWith('if ($agentFailure)')},$true)
+        if(!$interrupted){throw 'Missing worker captured-failure branch'}
+        & {
+            $cfg=$config;$repo='xania/IssuePilot';$n=11;$local=$live;$worktree=$candidate;$runDir=$run;$selfMaintenanceRoot=$verified;$Sandbox='workspace-write'
+            $AllowErrorTriage=$true;$Mode='Pipeline';$kind='implement';$claimed=$true;$stage='implementation'
+            $OutputFile=Join-Path $run 'interrupted-denied-report'
+            'MXC denied write before the external quota pause.'|Set-Content "$OutputFile.stderr"
+            $agentFailure=[InvalidOperationException]::new('Fixture quota pause')
+            $agentFailure.Data['test-quota']=$true
+            function Complete-AgentHandoffs($State) {if($State -ne 'blocked'){throw 'Wrong handoff'}}
+            function Request-Human($Message) {if($worktree){throw 'Rejected worktree still eligible for cleanup'};$Message|Set-Content (Join-Path $run 'quota-denial-human')}
+            function Test-UsagePauseError {throw 'Boundary denial reached quota recovery'}
+            function Set-IssueStatus {throw 'Boundary denial reached automatic error triage'}
+            . ([scriptblock]::Create('try { '+$interrupted.Extent.Text+' } '+$catchClause.Extent.Text))
+            if($worktree -or !(Test-Path (Join-Path $run 'quota-denial-human')) -or (Test-Path (Join-Path $run 'pipeline-next'))){throw 'Captured denial escaped terminal hold'}
+            'Agent output capture did not finish.'|Set-Content "$OutputFile.jsonl.incomplete"
+            Remove-Item -LiteralPath "$OutputFile.stderr"
+            Assert-Rejected {Assert-SelfMaintenanceAttemptResult $selfMaintenanceRoot $Sandbox $OutputFile}
         }
         # A valid candidate must still reach the existing quota-pause path.
         & {
