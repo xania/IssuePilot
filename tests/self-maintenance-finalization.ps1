@@ -66,6 +66,13 @@ try {
         $cfg=[pscustomobject]@{codex=[pscustomobject]@{executable='pwsh'}}
         function Test-Cancellation {}
         function Assert-SelfMaintenanceAgentPreflight {}
+        # This fixture isolates transport/quota behavior, not a Git checkout.
+        # The real guarded boundary has its own disposable Git fixture.
+        function Assert-AgentWorktreeSubmodules([string]$Tree,$Config,[string]$Repository) {
+            if ($Tree -cne $worktree -or $Repository -cne $repo -or ![object]::ReferenceEquals($Config,$cfg)) {
+                throw 'Unexpected guarded worktree handoff in quota fixture'
+            }
+        }
         function Set-RunStage {}
         function Get-AgentArguments {return @('-NoProfile','-NonInteractive')}
         function Set-LocalAgentEnvironment {}
