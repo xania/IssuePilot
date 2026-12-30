@@ -1,6 +1,7 @@
 # Real Git regression in disposable local repositories; no model or network calls.
 $ErrorActionPreference='Stop'
 $PSNativeCommandUseErrorActionPreference=$false
+. (Join-Path $PSScriptRoot '../native.ps1')
 . (Join-Path $PSScriptRoot '../workspace.ps1')
 $env:GIT_AUTHOR_NAME=$env:GIT_COMMITTER_NAME='Test'
 $env:GIT_AUTHOR_EMAIL=$env:GIT_COMMITTER_EMAIL='test@example.invalid'
@@ -52,8 +53,16 @@ try {
     if (Remove-IssueWorktree) { throw 'Removed a dirty worktree with a submodule' }
     if ((Get-Content $note) -ne 'pending parent work' -or (Get-Content $moduleFile) -ne 'pending module work') { throw 'Retained work lost' }
     if ((Invoke-Checked git @('-C',$worktree,'rev-parse','HEAD')) -ne $published) { throw 'Cleanup committed or reset after publication' }
-    $resumed=Open-IssueWorktree $branch $managedPath
-    if ([IO.Path]::GetFullPath($resumed) -ne [IO.Path]::GetFullPath($worktree)) { throw 'Retained worktree was not resumed' }
+    # A dirty dependency must remain preserved, but cannot be released to a model.
+    function Prepare-WorktreeSubmodules($Tree,$Config,$ExpectedHead,[switch]$VerifyOnly) {
+        Update-PinnedSubmodules $Tree @($Config.fixtureUrls) $ExpectedHead -LocalFixture -VerifyOnly:$VerifyOnly
+    }
+    $held=$false
+    try { Open-IssueWorktree $branch $managedPath $null ([pscustomobject]@{fixtureUrls=@($module)}) } catch {
+        if (!(Test-SubmoduleInfrastructureError $_)) {throw}
+        $held=$true
+    }
+    if (!$held) {throw 'Dirty dependency was released to an agent'}
     if ((Get-Content $note) -ne 'pending parent work' -or (Get-Content $moduleFile) -ne 'pending module work') { throw 'Retry lost retained edits' }
     if (!(Select-String -Path $script:LogFile -SimpleMatch 'Local cleanup: Worktree retained' -Quiet)) { throw 'Cleanup warning not recorded' }
     $stage='commit'
@@ -63,8 +72,8 @@ try {
     $local=$module
     $clean=Join-Path $root 'clean-review'
     $null=Invoke-Checked git @('-C',$module,'worktree','add','--detach',$clean,'HEAD')
-    if (!(Remove-WorktreeSafely $clean) -or (Test-Path -LiteralPath $clean)) { throw 'Clean normal worktree did not remove' }
-    'PASS: actual initialized submodule, retained parent/submodule edits, same-branch recovery, commit-failure retention and clean removal'
+    if (!(Remove-WorktreeSafely $local $clean) -or (Test-Path -LiteralPath $clean)) { throw 'Clean normal worktree did not remove' }
+    'PASS: actual initialized submodule, retained parent/submodule edits, guarded same-branch retention, commit-failure retention and clean removal'
 } finally {
     $resolved=[IO.Path]::GetFullPath($root)
     if ($resolved.StartsWith($temp,[StringComparison]::OrdinalIgnoreCase) -and ([IO.Path]::GetFileName($resolved) -match '^issuepilot-cleanup-test-[a-f0-9]{32}$')) {

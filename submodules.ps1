@@ -16,8 +16,12 @@ function Get-SubmodulePins([string[]]$Git,[string]$Commit) {
 # Skip expected child roots here; each child is checked recursively after its
 # exact pin and registration are verified. Never traverse links.
 function Assert-SubmoduleTopology([string]$Tree,[object[]]$Pins) {
-    $approved=[Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
-    foreach($pin in $Pins){[void]$approved.Add([IO.Path]::GetFullPath((Join-Path $Tree $pin.Path)))}
+    $approved=[Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
+    $folded=[Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+    foreach($pin in $Pins){
+        $path=[IO.Path]::GetFullPath((Join-Path $Tree $pin.Path))
+        if (!$folded.Add($path) -or !$approved.Add($path)) {throw 'Ambiguous submodule path capitalization.'}
+    }
     $pending=[Collections.Generic.Stack[string]]::new()
     $pending.Push([IO.Path]::GetFullPath($Tree))
     $count=0
@@ -29,12 +33,15 @@ function Assert-SubmoduleTopology([string]$Tree,[object[]]$Pins) {
         if ('HEAD' -iin $names -and ('objects' -iin $names -or 'commondir' -iin $names)) {throw 'Unregistered nested bare Git repository.'}
         foreach($entry in $entries) {
             if ($entry.Name -ieq '.git') {
-                if ($dir -ine [IO.Path]::GetFullPath($Tree)) {throw 'Unregistered or removed submodule checkout retained.'}
+                if ($dir -cne [IO.Path]::GetFullPath($Tree)) {throw 'Unregistered or removed submodule checkout retained.'}
                 continue
             }
             if (!$entry.PSIsContainer) {continue}
             if ($entry.Attributes -band [IO.FileAttributes]::ReparsePoint -or $entry.LinkType) {throw 'Unverifiable linked directory in submodule topology.'}
-            if (!$approved.Contains($entry.FullName)) {$pending.Push($entry.FullName)}
+            if (!$approved.Contains($entry.FullName)) {
+                if ($folded.Contains($entry.FullName)) {throw 'Ambiguous retained submodule path capitalization.'}
+                $pending.Push($entry.FullName)
+            }
         }
     }
 }
@@ -64,7 +71,7 @@ function Get-SubmoduleDeclarations([string[]]$Git,[string]$Tree) {
 function Assert-SubmoduleGitConfig([string[]]$Git) {
     # The worker supplies hooksPath, disables recursion and leaves LFS filters
     # for the isolated build. Reject other executable or URL-rewriting config.
-    $pattern='^(url\..*\.(insteadof|pushinsteadof)|include\.path|includeif\..*\.path|diff\..*\.(command|textconv)|merge\..*\.driver|filter\..*|core\.(alternaterefscommand|gitproxy)|remote\..*\.(uploadpack|vcs|promisor)|extensions\.partialclone|http\..*\.(followredirects|sslverify|curloptresolve)|credential\..*\.helper)$'
+    $pattern='^(url\..*\.(insteadof|pushinsteadof)|include\.path|includeif\..*\.path|diff\.(external|.*\.(command|textconv))|merge\..*\.driver|filter\..*|core\.(alternaterefscommand|gitproxy)|remote\..*\.(uploadpack|vcs|promisor)|extensions\.partialclone|http\..*\.(followredirects|sslverify|curloptresolve)|credential\..*\.helper)$'
     $capture=Invoke-NativeCaptured git ($Git+@('config','--name-only','--get-regexp',$pattern))
     if ($capture.exitCode -notin 0,1 -or @($capture.lines | Where-Object {
         $_ -cnotmatch '^(filter\.lfs\.(process|clean|smudge|required)|diff\.astextplain\.textconv)$'
@@ -206,7 +213,7 @@ function Update-PinnedSubmodules(
     }
 }
 
-function Prepare-WorktreeSubmodules([string]$Tree,$Config,[string]$Repository,[string]$ExpectedHead,[switch]$VerifyOnly) {
+function Prepare-WorktreeSubmodules([string]$Tree,$Config,[string]$ExpectedHead,[switch]$VerifyOnly) {
     try {
         $owner=if ($Config -and $Config.PSObject.Properties['submoduleOwner']) {$Config.submoduleOwner}
         Update-PinnedSubmodules $Tree @() $ExpectedHead -VerifyOnly:$VerifyOnly -Owner $owner
@@ -241,14 +248,49 @@ function Get-VerifiedSubmoduleRoots([string]$Tree,[string]$Head) {
         Get-VerifiedSubmoduleRoots $child $pin.Commit
     }
 }
-function Assert-AgentWorktreeSubmodules([string]$Tree,$Config,[string]$Repository) {
-    $actualHead=Invoke-Checked git @('-C',$Tree,'rev-parse','HEAD')
-    $merging=Invoke-NativeCaptured git @('-C',$Tree,'rev-parse','--verify','MERGE_HEAD')
-    if ($merging.exitCode -eq 0) {
-        Prepare-WorktreeSubmodules $Tree $Config $Repository -VerifyOnly
-    } else {
-        Prepare-WorktreeSubmodules $Tree $Config $Repository $actualHead -VerifyOnly
-    }
+# The dispatcher establishes the authorized HEAD/merge parent, never the
+# candidate's own current HEAD at retry time. A merge also binds its exact
+# staged gitlinks and declaration blob before the first writable attempt.
+function Get-CheckoutSubmoduleFingerprint([string]$Tree) {
+    $git=Get-GuardedCheckoutArguments $Tree
+    Assert-SubmoduleGitConfig $git
+    $pins=@(Get-SubmodulePins $git | ForEach-Object {"$($_.Commit) $($_.Path)"} | Sort-Object)
+    $declaration=Invoke-Checked git ($git+@('ls-files','--stage','--','.gitmodules'))
+    $working=Join-Path $Tree '.gitmodules'
+    $workingHash=if(Test-Path -LiteralPath $working) {
+        $null=Get-PlainAbsolutePath $working
+        (Get-FileHash -LiteralPath $working -Algorithm SHA256).Hash
+    } else {''}
+    return ((@($pins)+@($declaration,$workingHash)) -join "`n")
+}
+function New-AgentCheckoutAuthorization([string]$Tree,[string]$Head,[string]$MergeHead) {
+    try {
+        if (!$Head) {throw 'Missing trusted checkout HEAD.'}
+        $fingerprint=if($MergeHead){Get-CheckoutSubmoduleFingerprint $Tree}else{''}
+        return [pscustomobject]@{Tree=[IO.Path]::GetFullPath($Tree);Head=$Head;MergeHead=$MergeHead;Fingerprint=$fingerprint}
+    } catch {throw (New-GuardedCheckoutFailure $_)}
+}
+function Assert-AgentWorktreeSubmodules([string]$Tree,$Config,$Authorization) {
+    try {
+        if (!$Authorization -or [IO.Path]::GetFullPath($Tree) -cne $Authorization.Tree) {throw 'Missing or changed checkout authorization.'}
+        $git=Get-GuardedCheckoutArguments $Tree
+        Assert-SubmoduleGitConfig $git
+        $actual=Invoke-Checked git ($git+@('rev-parse','HEAD'))
+        $merge=Invoke-NativeCaptured git ($git+@('rev-parse','--verify','--quiet','MERGE_HEAD'))
+        if ($actual -cne $Authorization.Head -or $merge.exitCode -notin 0,1) {throw 'Agent checkout HEAD changed after authorization.'}
+        if ($Authorization.MergeHead) {
+            if ($merge.exitCode -ne 0 -or $merge.output -cne $Authorization.MergeHead -or
+                (Get-CheckoutSubmoduleFingerprint $Tree) -cne $Authorization.Fingerprint) {throw 'Authorized merge parents or submodule snapshot changed.'}
+            Prepare-WorktreeSubmodules $Tree $Config -VerifyOnly
+            if ((Get-CheckoutSubmoduleFingerprint $Tree) -cne $Authorization.Fingerprint) {throw 'Authorized merge snapshot changed during verification.'}
+        } else {
+            if ($merge.exitCode -eq 0) {throw 'Unexpected merge state in authorized checkout.'}
+            Prepare-WorktreeSubmodules $Tree $Config $Authorization.Head -VerifyOnly
+        }
+        $lastMerge=Invoke-NativeCaptured git ($git+@('rev-parse','--verify','--quiet','MERGE_HEAD'))
+        if ((Invoke-Checked git ($git+@('rev-parse','HEAD'))) -cne $Authorization.Head -or
+            $lastMerge.exitCode -ne $merge.exitCode -or $lastMerge.output -cne $merge.output) {throw 'Checkout authorization changed during verification.'}
+    } catch {throw (New-GuardedCheckoutFailure $_)}
 }
 function New-GuardedCheckoutFailure($Failure) {
     if ($Failure.Exception.Data.Contains('issuepilot-submodule-infrastructure')) {return $Failure.Exception}

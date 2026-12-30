@@ -16,7 +16,7 @@ function Assert-IntegrationWorkspace([string]$Checkout,[string]$Branch,[string]$
             throw 'The retained issue worktree is detached or registered on a different branch.'
         }
     }
-    if ($existing -and (Invoke-Checked git @('-C',$existing,'status','--porcelain','--untracked-files=all'))) {
+    if ($existing -and (Invoke-GuardedCheckoutGit $existing @('status','--porcelain','--untracked-files=all'))) {
         throw 'An existing worktree contains unpublished changes.'
     }
 }
@@ -27,7 +27,7 @@ function Test-IntegrationIssue($Item,$Labels,[int]$Number) {
         ($Labels.implement -in $names -or $Labels.review -in $names -or $Labels.changes -in $names -or $Labels.approved -in $names))
 }
 function Get-ConflictPaths([string]$Tree) {
-    $raw = Invoke-Checked git @('-C',$Tree,'-c','core.quotepath=false','diff','--name-only','--diff-filter=U','-z')
+    $raw = Invoke-GuardedCheckoutGit $Tree @('-c','core.quotepath=false','diff','--name-only','--diff-filter=U','-z')
     return @($raw.Split([char]0,[StringSplitOptions]::RemoveEmptyEntries))
 }
 function Get-IndexOutsideConflicts([string]$Tree,[string[]]$Paths) {
@@ -39,7 +39,7 @@ function Get-IndexOutsideConflicts([string]$Tree,[string[]]$Paths) {
 }
 function Assert-ConflictScope([string]$Tree,[string[]]$Paths,[string[]]$Index) {
     foreach ($argsList in @(@('diff','--name-only','-z'),@('ls-files','--others','--exclude-standard','-z'))) {
-        $raw = Invoke-Checked git (@('-C',$Tree) + $argsList)
+        $raw = Invoke-GuardedCheckoutGit $Tree $argsList
         foreach ($path in $raw.Split([char]0,[StringSplitOptions]::RemoveEmptyEntries)) {
             if ($path -cnotin $Paths) { throw 'Agent modified files outside the conflict set.' }
         }
@@ -110,7 +110,7 @@ function Invoke-MergeConflictRepair {
         if ((Get-LiveBranchCommit $repo $pr.headRefName) -cne $head) { return }
         $local=Sync-Repository
         $actualBase=Invoke-Checked git @('-C',$local,'rev-parse','--verify',"refs/remotes/origin/$base")
-        $null=Invoke-Checked git @('-C',$local,'fetch','--no-tags','--no-recurse-submodules','origin',"refs/heads/$($pr.headRefName):refs/remotes/origin/$($pr.headRefName)")
+        $null=Invoke-GuardedCheckoutGit $local @('fetch','--no-tags','--no-recurse-submodules','origin',"refs/heads/$($pr.headRefName):refs/remotes/origin/$($pr.headRefName)")
         $actualHead=Invoke-Checked git @('-C',$local,'rev-parse','--verify',"refs/remotes/origin/$($pr.headRefName)")
         if ($actualBase -cne $baseSha -or $actualHead -cne $head) { return }
         $ancestry=Invoke-NativeCaptured git @('-C',$local,'merge-base','--is-ancestor',$baseSha,$head)
@@ -125,7 +125,7 @@ function Invoke-MergeConflictRepair {
             return
         }
         Assert-IntegrationWorkspace $local $pr.headRefName $head $managedPath
-        $null=Open-GuardedDetachedWorktree $local $worktree $head $cfg $repo
+        $null=Open-GuardedDetachedWorktree $local $worktree $head $cfg
         $prepared=$true
         @{pr=$pr.number;head=$head;base=$baseSha;run=$runDir} | ConvertTo-Json -Compress | Set-Content -LiteralPath $attemptPath
         $stage='merge conflict Git integration'
@@ -136,7 +136,9 @@ function Invoke-MergeConflictRepair {
             if (!$paths.Count) { throw 'Git merge failed without resolvable conflict paths.' }
             if (@($paths | Where-Object { $_ -match "[\r\n\t]" }).Count -gt 0) { throw 'Unsupported unusual conflict path.' }
             $index=@(Get-IndexOutsideConflicts $worktree $paths)
-            Prepare-WorktreeSubmodules $worktree $cfg $repo
+            Prepare-WorktreeSubmodules $worktree $cfg
+            $agentCheckoutAuthorization=New-AgentCheckoutAuthorization $worktree $head $baseSha
+            Assert-AgentWorktreeSubmodules $worktree $cfg $agentCheckoutAuthorization
             $result=Invoke-ConflictAgent $paths
             if ($result.Outcome -eq 'REVIEW') {
                 $currentIssue=Get-Issue $n
@@ -146,23 +148,25 @@ function Invoke-MergeConflictRepair {
                 }
                 return
             }
+            Assert-AgentWorktreeSubmodules $worktree $cfg $agentCheckoutAuthorization
             Assert-ConflictScope $worktree $paths $index
             if ((Invoke-Checked git @('-C',$worktree,'rev-parse','HEAD')) -cne $head -or
                 (Invoke-Checked git @('-C',$worktree,'rev-parse','MERGE_HEAD')) -cne $baseSha) { throw 'Agent changed the merge state.' }
-            $null=Invoke-Checked git (@('-C',$worktree,'--literal-pathspecs','add','-A','--') + $paths)
+            $null=Invoke-GuardedCheckoutGit $worktree (@('--literal-pathspecs','add','-A','--') + $paths)
+            Assert-AgentWorktreeSubmodules $worktree $cfg $agentCheckoutAuthorization
             if (@(Get-ConflictPaths $worktree).Count) { throw 'Unresolved conflicts remain.' }
         } elseif ($paths.Count) { throw 'Git reported success with unresolved paths.' }
         $mergeHead=Invoke-NativeCaptured git @('-C',$worktree,'rev-parse','--verify','MERGE_HEAD')
         if ($mergeHead.exitCode -ne 0 -or $mergeHead.output -cne $baseSha) { throw 'Expected merge state missing; check stale GitHub mergeability.' }
-        Prepare-WorktreeSubmodules $worktree $cfg $repo
-        $null=Invoke-Checked git @('-C',$worktree,'diff','--cached','--check')
-        $expectedTree=Invoke-Checked git @('-C',$worktree,'write-tree')
-        $null=Invoke-Checked git @('-C',$worktree,'commit','-m',"Integrate $base for issue #$n")
+        Prepare-WorktreeSubmodules $worktree $cfg
+        $null=Invoke-GuardedCheckoutGit $worktree @('diff','--cached','--check')
+        $expectedTree=Invoke-GuardedCheckoutGit $worktree @('write-tree')
+        $null=Invoke-GuardedCheckoutGit $worktree @('commit','-m',"Integrate $base for issue #$n")
         $newHead=Invoke-Checked git @('-C',$worktree,'rev-parse','HEAD')
         if ((Invoke-Checked git @('-C',$worktree,'rev-parse',"${newHead}^{tree}")) -cne $expectedTree) { throw 'The committed tree differs from the verified conflict resolution.' }
         $parents=(Invoke-Checked git @('-C',$worktree,'show','-s','--format=%P',$newHead)) -split ' '
         if ($parents.Count -ne 2 -or $parents[0] -cne $head -or $parents[1] -cne $baseSha) { throw 'Unexpected merge commit parents.' }
-        Prepare-WorktreeSubmodules $worktree $cfg $repo $newHead -VerifyOnly
+        Prepare-WorktreeSubmodules $worktree $cfg $newHead -VerifyOnly
         $verificationPolicy=Get-Variable -Name verificationPolicy -ValueOnly -ErrorAction SilentlyContinue
         if ($verificationPolicy) {
             $verification=Invoke-RepositoryVerification $verificationPolicy $worktree $newHead $baseSha
@@ -184,16 +188,16 @@ function Invoke-MergeConflictRepair {
         Assert-PushDestination $worktree $repo
         $headRef="refs/heads/$($pr.headRefName)"
         $baseRef="refs/heads/$base"
-        $advertised=(Invoke-Checked git @('-C',$worktree,'ls-remote','--refs','origin',$baseRef,$headRef)) -split '\r?\n'
+        $advertised=(Invoke-GuardedCheckoutGit $worktree @('ls-remote','--refs','origin',$baseRef,$headRef)) -split '\r?\n'
         if ($advertised.Count -ne 2 -or "$baseSha`t$baseRef" -cnotin $advertised -or "$head`t$headRef" -cnotin $advertised) {
             throw 'Git no longer advertises the verified base and head; publication withheld.'
         }
         Test-Cancellation
-        Prepare-WorktreeSubmodules $worktree $cfg $repo $newHead -VerifyOnly
+        Prepare-WorktreeSubmodules $worktree $cfg $newHead -VerifyOnly
         # The explicit lease requires the verified old head. The parent check
         # above ensures this update can only fast-forward that exact commit.
-        $null=Invoke-Checked git @('-C',$worktree,'push','--no-follow-tags','--recurse-submodules=no',"--force-with-lease=${headRef}:$head",'origin',"${newHead}:$headRef")
-        $remote=Invoke-Checked git @('-C',$worktree,'ls-remote','--heads','origin',"refs/heads/$($pr.headRefName)")
+        $null=Invoke-GuardedCheckoutGit $worktree @('push','--no-follow-tags','--recurse-submodules=no',"--force-with-lease=${headRef}:$head",'origin',"${newHead}:$headRef")
+        $remote=Invoke-GuardedCheckoutGit $worktree @('ls-remote','--heads','origin',"refs/heads/$($pr.headRefName)")
         if ($remote -cne "$newHead`t$headRef") { throw 'Updated PR head could not be confirmed.' }
         $published=$true
         $approval=Join-Path $locks "$key.approved"
@@ -228,12 +232,13 @@ function Invoke-MergeConflictRepair {
             # Publication is not undone by a later status-update failure.
             Request-Human "Branch integration was published to $($pr.url), but workflow continuation could not be confirmed. Recheck the new head and CI."
         } elseif (Test-SubmoduleInfrastructureError $_) {
-            Request-Human "Submodule infrastructure preparation stopped for $($pr.url). Inspect the source approvals and retained integration worktree before retrying."
+            $_.Exception.Message | Set-Content -LiteralPath (Join-Path $locks "$key.integration-hold") -ErrorAction Stop
+            Request-Human (Get-SubmodulePublicReason $_)
         } else {
             Request-Human "Automatic branch integration stopped for $($pr.url). Existing work is preserved. Inspect the integration log and any retained worktree before retrying."
         }
     } finally {
-        if ($prepared -and $published) { $null=Remove-WorktreeSafely $worktree }
+        if ($prepared -and $published) { $null=Remove-WorktreeSafely $local $worktree }
         # An incomplete merge stays in its own run directory. Never auto-commit
         # or force-delete pending work in the general worker cleanup.
     }
@@ -254,7 +259,7 @@ function Get-ImplementationRefs([string]$Checkout,[string]$Repository,[int]$Numb
     $issueRef="refs/heads/$Branch"
     if($Base -ceq $Branch -or $Branch -cne "readypilot/issue-$Number"){throw 'Unexpected implementation refs.'}
     $baseHead=Get-LiveBranchCommit $Repository $Base
-    $advertised=Invoke-Checked git @('-C',$Checkout,'ls-remote','--refs','origin',$baseRef,$issueRef)
+    $advertised=Invoke-GuardedCheckoutGit $Checkout @('ls-remote','--refs','origin',$baseRef,$issueRef)
     $lines=@($advertised -split '\r?\n'|Where-Object {$_})
     if("$baseHead$([char]9)$baseRef" -cnotin $lines){throw 'Git and GitHub disagree about the base branch.'}
     $headLines=@($lines|Where-Object {$_.EndsWith("$([char]9)$issueRef",[StringComparison]::Ordinal)})
@@ -274,7 +279,7 @@ function Assert-ImplementationRefContinuity($Initial,$Current) {
     }
 }
 function Get-FetchedImplementationBase([string]$Checkout,[string]$Base,[string]$Expected,[string]$Previous) {
-    $null=Invoke-Checked git @('-C',$Checkout,'fetch','--no-tags','--no-recurse-submodules','origin',"refs/heads/$($Base):refs/remotes/origin/$($Base)")
+    $null=Invoke-GuardedCheckoutGit $Checkout @('fetch','--no-tags','--no-recurse-submodules','origin',"refs/heads/$($Base):refs/remotes/origin/$($Base)")
     $fetched=Invoke-Checked git @('-C',$Checkout,'rev-parse','--verify',"refs/remotes/origin/$Base")
     if($fetched -cne $Expected){throw 'The base moved while fetching; retain the candidate.'}
     if($Previous -and (Invoke-NativeCaptured git @('-C',$Checkout,'merge-base','--is-ancestor',$Previous,$fetched)).exitCode -ne 0){
@@ -307,14 +312,14 @@ function Assert-ImplementationCandidate([string]$Tree,[string]$Checkout,[string]
     }
     return $head
 }
-function Merge-ImplementationBase([string]$Tree,[string]$Target,[scriptblock]$VerifyCandidate,[scriptblock]$ResolveConflicts,$Config,[string]$Repository) {
+function Merge-ImplementationBase([string]$Tree,[string]$Target,[scriptblock]$VerifyCandidate,[scriptblock]$ResolveConflicts,$Config) {
     & $VerifyCandidate
     $before=Invoke-Checked git @('-C',$Tree,'rev-parse','HEAD')
-    Prepare-WorktreeSubmodules $Tree $Config $Repository $before
+    Prepare-WorktreeSubmodules $Tree $Config $before
     $ancestry=Invoke-NativeCaptured git @('-C',$Tree,'merge-base','--is-ancestor',$Target,$before)
     if($ancestry.exitCode -eq 0){return $false}
     if($ancestry.exitCode -ne 1){throw 'Could not verify candidate base ancestry.'}
-    if(Invoke-Checked git @('-C',$Tree,'status','--porcelain','--untracked-files=all')){
+    if(Invoke-GuardedCheckoutGit $Tree @('status','--porcelain','--untracked-files=all')){
         throw 'Retained unpublished edits prevent safe base integration; nothing was overwritten.'
     }
     Test-Cancellation
@@ -323,7 +328,7 @@ function Merge-ImplementationBase([string]$Tree,[string]$Target,[scriptblock]$Ve
         $null=Invoke-GuardedCheckoutGit $Tree @('merge','--ff-only','--no-autostash',$Target)
         & $VerifyCandidate
         if((Invoke-Checked git @('-C',$Tree,'rev-parse','HEAD')) -cne $Target){throw 'Unexpected fast-forward result.'}
-        Prepare-WorktreeSubmodules $Tree $Config $Repository $Target
+        Prepare-WorktreeSubmodules $Tree $Config $Target
         return $true
     }
     if($ff.exitCode -ne 1){throw 'Could not establish candidate ancestry.'}
@@ -333,28 +338,32 @@ function Merge-ImplementationBase([string]$Tree,[string]$Target,[scriptblock]$Ve
     if($merge.exitCode -ne 0){
         if(!$paths.Count -or @($paths|Where-Object {$_ -match "[\r\n\t]"}).Count){throw 'Merge failed without safely resolvable conflict paths.'}
         $index=@(Get-IndexOutsideConflicts $Tree $paths)
-        Prepare-WorktreeSubmodules $Tree $Config $Repository
+        Prepare-WorktreeSubmodules $Tree $Config
+        $agentCheckoutAuthorization=New-AgentCheckoutAuthorization $Tree $before $Target
+        Assert-AgentWorktreeSubmodules $Tree $Config $agentCheckoutAuthorization
         $result=& $ResolveConflicts $paths
         if($result.Outcome -cne 'COMPLETE'){throw 'Conflict resolution was not completed; retain the merge for review.'}
         & $VerifyCandidate
+        Assert-AgentWorktreeSubmodules $Tree $Config $agentCheckoutAuthorization
         Assert-ConflictScope $Tree $paths $index
         if((Invoke-Checked git @('-C',$Tree,'rev-parse','HEAD')) -cne $before){throw 'Conflict agent changed HEAD.'}
         if((Invoke-Checked git @('-C',$Tree,'rev-parse','MERGE_HEAD')) -cne $Target){throw 'Conflict agent changed merge provenance.'}
-        $null=Invoke-Checked git (@('-C',$Tree,'--literal-pathspecs','add','-A','--')+$paths)
+        $null=Invoke-GuardedCheckoutGit $Tree (@('--literal-pathspecs','add','-A','--')+$paths)
+        Assert-AgentWorktreeSubmodules $Tree $Config $agentCheckoutAuthorization
     } elseif($paths.Count){throw 'Git reported a clean merge with unresolved conflicts.'}
     if(@(Get-ConflictPaths $Tree).Count -or (Invoke-Checked git @('-C',$Tree,'rev-parse','MERGE_HEAD')) -cne $Target){throw 'Merge is not resolved against the expected base.'}
-    Prepare-WorktreeSubmodules $Tree $Config $Repository
+    Prepare-WorktreeSubmodules $Tree $Config
     Test-Cancellation
-    $null=Invoke-Checked git @('-C',$Tree,'diff','--cached','--check')
-    $expectedTree=Invoke-Checked git @('-C',$Tree,'write-tree')
+    $null=Invoke-GuardedCheckoutGit $Tree @('diff','--cached','--check')
+    $expectedTree=Invoke-GuardedCheckoutGit $Tree @('write-tree')
     & $VerifyCandidate
-    $null=Invoke-Checked git @('-C',$Tree,'commit','-m','Integrate current base')
+    $null=Invoke-GuardedCheckoutGit $Tree @('commit','-m','Integrate current base')
     & $VerifyCandidate
     $head=Invoke-Checked git @('-C',$Tree,'rev-parse','HEAD')
     $parents=(Invoke-Checked git @('-C',$Tree,'show','-s','--format=%P',$head)) -split ' '
     if($parents.Count -ne 2 -or $parents[0] -cne $before -or $parents[1] -cne $Target -or
         (Invoke-Checked git @('-C',$Tree,'rev-parse',"$($head)^{tree}")) -cne $expectedTree -or
-        (Invoke-Checked git @('-C',$Tree,'status','--porcelain','--untracked-files=all'))){throw 'Committed integration differs from its verified tree.'}
+        (Invoke-GuardedCheckoutGit $Tree @('status','--porcelain','--untracked-files=all'))){throw 'Committed integration differs from its verified tree.'}
     return $true
 }
 function Invoke-IntegratedCandidateVerification([string]$Tree,[string]$Sha,[string]$BaseSha,[int]$Attempt) {
@@ -365,6 +374,7 @@ Run the relevant required tests/build checks as in the implementation task, now 
 $codingStandards
 First line COMPLETE only if required checks actually passed (or no checks apply with a concrete explanation). Otherwise BLOCKED. Report commands and results accurately.
 "@
+    $agentCheckoutAuthorization=New-AgentCheckoutAuthorization $Tree $Sha
     $report=Join-Path $runDir "integrated-verification-$Attempt.txt"
     Invoke-Codex -Settings $cfg.codex.implementation -PromptText $prompt -Sandbox 'workspace-write' -OutputFile $report
     if(!(Test-Path -LiteralPath $report) -or (Get-Content -LiteralPath $report -TotalCount 1) -cne 'COMPLETE' -or
@@ -373,14 +383,14 @@ First line COMPLETE only if required checks actually passed (or no checks apply 
         throw 'Final integrated candidate verification failed.'
     }
     if((Invoke-Checked git @('-C',$Tree,'rev-parse','HEAD')) -cne $Sha -or
-        (Invoke-Checked git @('-C',$Tree,'status','--porcelain','--untracked-files=all'))){throw 'Verification altered the integrated candidate.'}
+        (Invoke-GuardedCheckoutGit $Tree @('status','--porcelain','--untracked-files=all'))){throw 'Verification altered the integrated candidate.'}
 }
 function Publish-VerifiedImplementation([string]$Tree,[string]$Branch,[string]$ExpectedHead,[string]$CandidateHead,[string]$Base,[string]$BaseSha) {
     $ref="refs/heads/$Branch"
     $baseRef="refs/heads/$Base"
     $head=Invoke-Checked git @('-C',$Tree,'rev-parse','HEAD')
     if($head -cne $CandidateHead){throw 'Verified candidate changed before push.'}
-    $advertised=@((Invoke-Checked git @('-C',$Tree,'ls-remote','--refs','origin',$baseRef,$ref)) -split '\r?\n'|Where-Object {$_})
+    $advertised=@((Invoke-GuardedCheckoutGit $Tree @('ls-remote','--refs','origin',$baseRef,$ref)) -split '\r?\n'|Where-Object {$_})
     if("$BaseSha$([char]9)$baseRef" -cnotin $advertised -or
         ($ExpectedHead -and "$ExpectedHead$([char]9)$ref" -cnotin $advertised) -or
         $advertised.Count -ne $(if($ExpectedHead){2}else{1})){throw 'Remote base or issue tip changed before push.'}
@@ -389,7 +399,7 @@ function Publish-VerifiedImplementation([string]$Tree,[string]$Branch,[string]$E
         throw 'Publication would not be a fast-forward.'
     }
     # Exact lease plus ancestry proof allows only a fast-forward or creation.
-    $null=Invoke-Checked git @('-C',$Tree,'-c','remote.origin.mirror=false','push','--no-follow-tags','--recurse-submodules=no',"--force-with-lease=$($ref):$ExpectedHead",'origin',"$($head):$ref")
-    if((Invoke-Checked git @('-C',$Tree,'ls-remote','--refs','origin',$ref)) -cne "$head$([char]9)$ref"){throw 'Published issue branch was not confirmed.'}
+    $null=Invoke-GuardedCheckoutGit $Tree @('-c','remote.origin.mirror=false','push','--no-follow-tags','--recurse-submodules=no',"--force-with-lease=$($ref):$ExpectedHead",'origin',"$($head):$ref")
+    if((Invoke-GuardedCheckoutGit $Tree @('ls-remote','--refs','origin',$ref)) -cne "$head$([char]9)$ref"){throw 'Published issue branch was not confirmed.'}
     return $head
 }

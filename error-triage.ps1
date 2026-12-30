@@ -61,7 +61,7 @@ function Invoke-ErrorTriage {
             if(!$sha){$sha=Invoke-Checked git @('-C',$local,'rev-parse',"refs/remotes/origin/$base")}
         }
         if($sha -notmatch '^[a-f0-9]{40,64}$'){throw 'Invalid inspection commit'}
-        Open-GuardedDetachedWorktree $local $triageTree $sha $cfg $repo
+        Open-GuardedDetachedWorktree $local $triageTree $sha $cfg
         $checkoutReady=$true
     } catch {
         if (Test-SubmoduleInfrastructureError $_) {
@@ -75,6 +75,7 @@ function Invoke-ErrorTriage {
         return
     }
     $worktree=$triageTree
+    $agentCheckoutAuthorization=New-AgentCheckoutAuthorization $triageTree $sha
     try {
         Write-HybridRecord 'error-repair' @{state='diagnosing';sha=$sha;pr=$pull;round=1;commentId=0}
         $task=@"
@@ -109,10 +110,15 @@ For HUMAN_REVIEW give a short public-safe explanation of the specific action the
         }
     } catch {
         Test-Cancellation
+        if(Test-SubmoduleInfrastructureError $_){
+            $checkoutReady=$false
+            $_.Exception.Message | Set-Content -LiteralPath (Join-Path $locks "$key.integration-hold") -ErrorAction Stop
+            Request-Human (Get-SubmodulePublicReason $_); return
+        }
         Add-Content -LiteralPath $script:LogFile -Value "Cloud error triage failed: $_"
         Request-Human 'Cloud error triage could not complete. Check the local triage report and logs before retrying.'
     } finally {
-        if($checkoutReady){$null=Remove-WorktreeSafely $triageTree}
+        if($checkoutReady){$null=Remove-WorktreeSafely $local $triageTree}
         $worktree=$null
     }
 }

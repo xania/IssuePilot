@@ -40,6 +40,7 @@ $AllowHybridReview=$true
 $AllowAutoMerge=$true
 $AllowCloudFallback=$true
 function Test-Cancellation {}
+function Invoke-GuardedCheckoutGit($Path,$Arguments) { Invoke-Checked git (@('-C',$Path)+$Arguments) }
 function Confirm-MergeSubmoduleSnapshot($Sha,$BaseSha) {
     if ($Sha -cne 'head' -or $BaseSha -cne 'base') {throw 'Wrong merge snapshot'}
     if ($key -eq 'submodule-trust-blocked') {
@@ -379,6 +380,21 @@ try {
     if ((Get-LocalCorrectionPrompt (Get-LocalCorrectionHandoff)) -notmatch 'BEGIN FINDINGS') {throw 'Correction findings missing'}
     $calls=@();Invoke-HybridReview ("Review this fixture." + [Environment]::NewLine + (Get-CodingStandards)) 'head' 'base'
     if($calls.Count -or $disposition -ne 'human-review'){throw 'Unchanged correction caused another model call'}
+    foreach($cloud in $false,$true) {
+        Reset-Test "launch-infrastructure-$cloud"
+        $held=& {
+            function Invoke-Codex {
+                $failure=[InvalidOperationException]::new('Fixture launch guard failed')
+                $failure.Data['issuepilot-submodule-infrastructure']=$true
+                throw $failure
+            }
+            try {
+                Invoke-HybridReview ("Review fixture." + [Environment]::NewLine + (Get-CodingStandards)) 'head' 'base' -CloudOnly:$cloud
+                return $false
+            } catch { return (Test-SubmoduleInfrastructureError $_) }
+        }
+        if (!$held -or $merges -or (Read-HybridRecord 'local-review')) {throw 'Launch guard failure was treated as a model result'}
+    }
     Reset-Test 'review-pass';Invoke-HybridReview ("Review this fixture." + [Environment]::NewLine + (Get-CodingStandards)) 'head' 'base'
     if ($merges -ne 1 -or $prState -ne 'MERGED') {throw 'Verified approved review did not merge exact head'}
     foreach ($race in 'advanced-base','advanced-head') {

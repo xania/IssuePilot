@@ -158,7 +158,7 @@ function Invoke-RepositoryVerification($Policy,[string]$Tree,[string]$Head,[stri
     Test-Cancellation
     $result=ConvertFrom-RepositoryVerificationEnvelope $capture $Head
     if ((Invoke-Checked git @('-C',$Tree,'rev-parse','HEAD')) -cne $Head -or
-        (Invoke-Checked git @('-C',$Tree,'status','--porcelain','--untracked-files=all'))) {
+        (Invoke-GuardedCheckoutGit $Tree @('status','--porcelain','--untracked-files=all'))) {
         throw 'Repository verification changed the candidate.'
     }
     return @{version=1;status=$result.status;warnings=$result.warnings;warningsDropped=$result.warningsDropped;head=$Head;base=$BaseSha;adapterHash=$Policy.sha256;check=$Policy.requiredCheck;appId=$Policy.checkAppId;startedAt=$startedAt}

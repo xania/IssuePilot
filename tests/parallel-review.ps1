@@ -52,6 +52,7 @@ try {
         Assert-True ((Get-Content "$dir/merged33") -ceq $head) 'Wrong head merged'
         Assert-True ((@(Get-Content "$dir/codex33") -join ',') -ceq 'implementation,review') 'CI-only gate invoked another agent'
         Assert-True ((Get-Content "$dir/required33" -Tail 1) -ceq $head) 'Required CI not checked on merged head'
+        Assert-True (@(G @('-C',"$dir/clones/fixture/project",'worktree','list')).Count -eq 1) 'Resumed CI-gate left a verification worktree registered in the separate repository'
         'PASS: independent review starts while CI pending; stored approval survives, status-only gate merges same head without re-review'
     } finally {Pop-Location}
 } finally {

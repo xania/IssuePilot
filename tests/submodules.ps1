@@ -18,8 +18,8 @@ function Invoke-Checked([string]$File,[string[]]$Arguments) {
 
 function G([string[]]$Arguments) { Invoke-Checked git $Arguments }
 function Test-Cancellation {}
-function Prepare-WorktreeSubmodules($Tree,$Config,$Repository,$ExpectedHead) {
-    Update-PinnedSubmodules $Tree @($Config.submoduleUrls.PSObject.Properties[$Repository].Value) $ExpectedHead -LocalFixture
+function Prepare-WorktreeSubmodules($Tree,$Config,$ExpectedHead,[switch]$VerifyOnly) {
+    Update-PinnedSubmodules $Tree @($Config.fixtureUrls) $ExpectedHead -LocalFixture -VerifyOnly:$VerifyOnly
 }
 function Assert-Pin($Tree,$Head,$Pin,$Sources) {
     Update-PinnedSubmodules $Tree $Sources $Head -LocalFixture -VerifyOnly
@@ -29,8 +29,8 @@ function Assert-Pin($Tree,$Head,$Pin,$Sources) {
 $resolve={ throw 'Clean base integration launched a model.' }
 if ($ResumeTree) {
     $script:LogFile=Join-Path (Split-Path -Parent $ResumeTree) 'restart.log'
-    $policy=[pscustomobject]@{submoduleUrls=[pscustomobject]@{'fixture/project'=@($ResumeModule,$ResumeLeaf)}}
-    if (Merge-ImplementationBase $ResumeTree $ResumeBase {} $resolve $policy 'fixture/project') { throw 'Restart created a second merge.' }
+    $policy=[pscustomobject]@{fixtureUrls=@($ResumeModule,$ResumeLeaf)}
+    if (Merge-ImplementationBase $ResumeTree $ResumeBase {} $resolve $policy) { throw 'Restart created a second merge.' }
     return
 }
 
@@ -62,7 +62,7 @@ try {
     $null=G @('-C',$source,'config','--remove-section','submodule.modules/vendor')
 
     $sources=@($module,$leaf)
-    $configPolicy=[pscustomobject]@{submoduleUrls=[pscustomobject]@{'fixture/project'=$sources}}
+    $configPolicy=[pscustomobject]@{fixtureUrls=$sources}
     $config=Get-Content (Join-Path $source '.git/config') -Raw
     # A candidate-controlled executable filter must stop before any child is
     # initialized; then verify that a configured post-checkout hook cannot run
@@ -90,9 +90,61 @@ try {
         Update-PinnedSubmodules $tree $sources $old -LocalFixture
         if (Test-Path -LiteralPath $sentinel){throw 'Checkout hook ran during trusted submodule preparation.'}
         $guarded=Join-Path $root 'guarded'
-        Open-GuardedDetachedWorktree $source $guarded $old $configPolicy 'fixture/project'
+        Open-GuardedDetachedWorktree $source $guarded $old $configPolicy
         Assert-Pin $guarded $old $oldPin $sources
+        $verifiedRoots=@(Get-VerifiedSubmoduleRoots $guarded $old)
+        if ($verifiedRoots.Count -ne 2) {throw 'Verified nested roots missing'}
+        Assert-PlainCandidateTree $guarded -CandidateRoot -VerifiedSubmoduleRoots $verifiedRoots
         if (Test-Path -LiteralPath $sentinel){throw 'Checkout hook ran in central worktree operation.'}
+        # A retry must use the previously authorized SHA, not observe a new one.
+        $authorization=New-AgentCheckoutAuthorization $guarded $old
+        Assert-AgentWorktreeSubmodules $guarded $configPolicy $authorization
+        $null=G @('-C',$guarded,'update-ref','HEAD',$empty)
+        $rejected=$false
+        try {Assert-AgentWorktreeSubmodules $guarded $configPolicy $authorization} catch {$rejected=Test-SubmoduleInfrastructureError $_}
+        if (!$rejected){throw 'Changed HEAD accepted on retry'}
+        $null=G @('-C',$guarded,'update-ref','HEAD',$old)
+        $mergePath=Join-Path (G @('-C',$guarded,'rev-parse','--absolute-git-dir')) 'MERGE_HEAD'
+        try {
+            $empty|Set-Content -LiteralPath $mergePath
+            $rejected=$false
+            try {Assert-AgentWorktreeSubmodules $guarded $configPolicy $authorization} catch {$rejected=Test-SubmoduleInfrastructureError $_}
+            if (!$rejected){throw 'Unexpected merge allowed on ordinary retry'}
+            $mergeAuthorization=New-AgentCheckoutAuthorization $guarded $old $empty
+            Assert-AgentWorktreeSubmodules $guarded $configPolicy $mergeAuthorization
+            $null=G @('-C',$guarded,'update-index','--force-remove','modules/vendor')
+            $rejected=$false
+            try {Assert-AgentWorktreeSubmodules $guarded $configPolicy $mergeAuthorization} catch {$rejected=Test-SubmoduleInfrastructureError $_}
+            if (!$rejected){throw 'Modified merge gitlink accepted on retry'}
+            $null=G @('-C',$guarded,'update-index','--add','--cacheinfo',"160000,$oldPin,modules/vendor")
+            '# changed'|Add-Content -LiteralPath "$guarded/.gitmodules"
+            $null=G @('-C',$guarded,'add','.gitmodules')
+            $rejected=$false
+            try {Assert-AgentWorktreeSubmodules $guarded $configPolicy $mergeAuthorization} catch {$rejected=Test-SubmoduleInfrastructureError $_}
+            if (!$rejected){throw 'Modified merge declaration accepted on retry'}
+            $null=G @('-C',$guarded,'restore','--source=HEAD','--staged','--worktree','--','.gitmodules')
+        } finally {if(Test-Path -LiteralPath $mergePath){[IO.File]::Delete($mergePath)}}
+        # Guarded staging and commit must not run any candidate hooks.
+        $commitMarker=Join-Path $root 'unsafe-commit-executed'
+        [IO.File]::WriteAllText((Join-Path $hooks 'pre-commit'),"#!/bin/sh`nprintf unsafe > '$($commitMarker.Replace('\','/'))'`n")
+        if(!$IsWindows){& chmod +x (Join-Path $hooks 'pre-commit'); if($LASTEXITCODE){throw 'Fixture chmod failed'}}
+        'positive control'|Set-Content -LiteralPath "$guarded/guarded.txt"
+        $null=G @('-C',$guarded,'add','guarded.txt')
+        $null=G @('-C',$guarded,'commit','-qm','positive control')
+        if (!(Test-Path -LiteralPath $commitMarker)){throw 'Positive control pre-commit hook did not run'}
+        [IO.File]::Delete($commitMarker)
+        'protected'|Set-Content -LiteralPath "$guarded/guarded.txt"
+        $null=Invoke-GuardedCheckoutGit $guarded @('status','--porcelain')
+        $null=Invoke-GuardedCheckoutGit $guarded @('add','guarded.txt')
+        $null=Invoke-GuardedCheckoutGit $guarded @('commit','-qm','guarded commit')
+        if (Test-Path -LiteralPath $commitMarker){throw 'Candidate hook ran during guarded commit'}
+        # Even on a case-insensitive filesystem a differently spelled retained
+        # directory must never be exempted by an authorized lower-case gitlink.
+        $caseRoot=(New-Item -ItemType Directory (Join-Path $root 'case-topology')).FullName
+        $null=G @('init','-q',(Join-Path $caseRoot 'Vendor'))
+        $rejected=$false
+        try {Assert-SubmoduleTopology $caseRoot @([pscustomobject]@{Path='vendor'})} catch {$rejected=$true}
+        if (!$rejected){throw 'Case-folded unregistered repository escaped topology check'}
     } finally {
         foreach($name in $saved.Keys){[Environment]::SetEnvironmentVariable($name,$saved[$name],'Process')}
         $null=G @('-C',$source,'switch','main')
@@ -110,7 +162,7 @@ try {
     $null=G @('-C',$source,'update-index','--cacheinfo',"160000,$newPin,modules/vendor")
     $null=G @('-C',$source,'commit','-qm','change pin on base')
     $base=G @('-C',$source,'rev-parse','HEAD')
-    if (!(Merge-ImplementationBase $tree $base {} $resolve $configPolicy 'fixture/project')) { throw 'Base was not integrated.' }
+    if (!(Merge-ImplementationBase $tree $base {} $resolve $configPolicy)) { throw 'Base was not integrated.' }
     $integrated=G @('-C',$tree,'rev-parse','HEAD')
     Assert-Pin $tree $integrated $newPin $sources
     & pwsh -NoProfile -NonInteractive -File $PSCommandPath -ResumeTree $tree -ResumeBase $base -ResumeModule $module -ResumeLeaf $leaf

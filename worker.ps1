@@ -36,7 +36,8 @@ function Invoke-Codex($Settings,$PromptText,$Sandbox,$OutputFile) {
     if ($Sandbox -eq 'workspace-write' -and $selfMaintenanceRoot) {
         Assert-SelfMaintenanceAgentPreflight $cfg $repo $n $state $worktree $local $PSScriptRoot $baseSha $selfMaintenanceRoot $runDir $selectedProvider
     }
-    if ($worktree) {Assert-AgentWorktreeSubmodules $worktree $cfg $repo}
+    $authorization=Get-Variable -Name agentCheckoutAuthorization -ValueOnly -ErrorAction SilentlyContinue
+    if ($worktree) {Assert-AgentWorktreeSubmodules $worktree $cfg $authorization}
     # All process outcomes (success, failure, interruption, cleanup failure)
     # cross this single boundary before the dispatcher can interpret them.
     $failureDiagnostic=''
@@ -50,6 +51,7 @@ function Invoke-Codex($Settings,$PromptText,$Sandbox,$OutputFile) {
         $prelaunchQuotaPause=([bool]$_.Exception.Data['IssuePilotPrelaunchQuotaPause'] -and (Test-UsagePauseError $_))
         throw
     } finally {
+        if ($worktree) {Assert-AgentWorktreeSubmodules $worktree $cfg $authorization}
         if (!$prelaunchQuotaPause) {
             Assert-SelfMaintenanceAttemptResult $selfMaintenanceRoot $Sandbox $OutputFile $failureDiagnostic
         }
@@ -227,10 +229,12 @@ function Invoke-Review {
     $sha = $pr.headRefOid
     $baseRef = $pr.baseRefName
     $reviewTree = Join-Path $runDir 'review-tree'
-    $null = Invoke-Checked git @('-C',$local,'fetch','--no-tags','--no-recurse-submodules','--no-write-fetch-head','origin',"refs/pull/$($pr.number)/head","refs/heads/${baseRef}:refs/remotes/origin/$baseRef")
+    $null = Invoke-GuardedCheckoutGit $local @('fetch','--no-tags','--no-recurse-submodules','--no-write-fetch-head','origin',"refs/pull/$($pr.number)/head","refs/heads/${baseRef}:refs/remotes/origin/$baseRef")
     $mergeBase = Invoke-Checked git @('-C',$local,'merge-base',$sha,"refs/remotes/origin/$baseRef")
-    Open-GuardedDetachedWorktree $local $reviewTree $sha $cfg $repo
+    Open-GuardedDetachedWorktree $local $reviewTree $sha $cfg
     $worktree = $reviewTree
+    $agentCheckoutAuthorization=New-AgentCheckoutAuthorization $reviewTree $sha
+    $retainCheckout=$false
     try {
         $file = Join-Path $runDir 'review.md'
         $text = @"
@@ -273,8 +277,11 @@ Follow with a concise public Markdown review including evidence, file locations 
             'CHANGES_REQUESTED' { Set-IssueStatus $labels.changes 'D93F0B' }
             'HUMAN_REVIEW' { Request-Human "Human decision required. Please see the review on $($pr.url)." }
         }
+    } catch {
+        if (Test-SubmoduleInfrastructureError $_) {$retainCheckout=$true}
+        throw
     } finally {
-        $null = Remove-WorktreeSafely $reviewTree
+        if (!$retainCheckout) {$null = Remove-WorktreeSafely $local $reviewTree}
         $worktree = $null
     }
 }
@@ -394,7 +401,7 @@ try {
                 $selfMaintenanceRoot=Open-VerifiedSelfMaintenanceWorktree $cfg $repo $n $state $managedPath $local $PSScriptRoot $baseSha $branch
                 $worktree=$selfMaintenanceRoot
             } else {
-                $worktree=Open-IssueWorktree $branch $managedPath $null $cfg $repo
+                $worktree=Open-IssueWorktree $branch $managedPath $null $cfg
             }
             $afterOpen=Get-ImplementationRefs $local $repo $n $base $branch
             Assert-ImplementationRefContinuity $initialRefs $afterOpen
@@ -429,7 +436,7 @@ try {
         try {
             $stage='base integration before implementation'
             Set-RunStage $stage
-            $null=Merge-ImplementationBase $worktree $baseSha $verifyMergeCandidate {param($paths) Invoke-ConflictAgent $paths 'implementation-start-merge'} $cfg $repo
+            $null=Merge-ImplementationBase $worktree $baseSha $verifyMergeCandidate {param($paths) Invoke-ConflictAgent $paths 'implementation-start-merge'} $cfg
             $null=Assert-ImplementationCandidate $worktree $local $branch $initialRefs.Head
             $beforeImplementation=Get-ImplementationRefs $local $repo $n $base $branch
             Assert-ImplementationRefContinuity $initialRefs $beforeImplementation
@@ -439,6 +446,7 @@ try {
             throw (New-ImplementationIntegrationError $_.Exception.Message)
         }
         $implementationStartHead=Invoke-Checked git @('-C',$worktree,'rev-parse','HEAD')
+        $agentCheckoutAuthorization=New-AgentCheckoutAuthorization $worktree $implementationStartHead
         . "$PSScriptRoot/implementation.ps1"
         if ($kind -in 'repair','repair-recover') {
             $record=Read-HybridRecord 'error-repair'; $record.state='consumed'; Write-HybridRecord 'error-repair' $record
@@ -463,10 +471,10 @@ try {
                 $currentRefs=Get-ImplementationRefs $local $repo $n $base $branch
                 Assert-ImplementationRefContinuity $initialRefs $currentRefs
                 $baseSha=Get-FetchedImplementationBase $local $base $currentRefs.Base $baseSha
-                $integrated=Merge-ImplementationBase $worktree $baseSha $verifyMergeCandidate {param($paths) Invoke-ConflictAgent $paths "implementation-final-merge-$integrationAttempt"} $cfg $repo
+                $integrated=Merge-ImplementationBase $worktree $baseSha $verifyMergeCandidate {param($paths) Invoke-ConflictAgent $paths "implementation-final-merge-$integrationAttempt"} $cfg
                 $verifiedHead=Assert-ImplementationCandidate $worktree $local $branch $initialRefs.Head
-                Prepare-WorktreeSubmodules $worktree $cfg $repo $verifiedHead -VerifyOnly
-                if(Invoke-Checked git @('-C',$worktree,'status','--porcelain','--untracked-files=all')){throw 'Uncommitted content after implementation.'}
+                Prepare-WorktreeSubmodules $worktree $cfg $verifiedHead -VerifyOnly
+                if(Invoke-GuardedCheckoutGit $worktree @('status','--porcelain','--untracked-files=all')){throw 'Uncommitted content after implementation.'}
                 if($verificationPolicy){
                     $recordSuffix="verification-$verifiedHead"
                     $verification=Read-HybridRecord $recordSuffix
@@ -489,8 +497,8 @@ try {
             & $verifyMergeCandidate
             $headBeforePublish=Assert-ImplementationCandidate $worktree $local $branch $initialRefs.Head
             if($headBeforePublish -cne $verifiedHead){throw 'Verified candidate head changed.'}
-            Prepare-WorktreeSubmodules $worktree $cfg $repo $verifiedHead -VerifyOnly
-            $diff=Invoke-Checked git @('-C',$worktree,'diff','--name-only',"$baseSha...HEAD")
+            Prepare-WorktreeSubmodules $worktree $cfg $verifiedHead -VerifyOnly
+            $diff=Invoke-GuardedCheckoutGit $worktree @('diff','--name-only',"$baseSha...HEAD")
             $currentIssue=Get-Issue $n
             if($currentIssue.state -ne 'open' -or $labels.inProgress -notin $currentIssue.labels.name -or (Test-Blocked $currentIssue $repo)){throw 'Issue authorization changed before publication.'}
             $publicationRefs=Get-ImplementationRefs $local $repo $n $base $branch

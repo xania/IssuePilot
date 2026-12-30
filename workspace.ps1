@@ -26,33 +26,33 @@ function Complete-NewIssueWorktree([string]$Path,[scriptblock]$VerifyBeforePopul
     $null=Invoke-GuardedCheckoutGit $Path @('read-tree','--reset','-u','--no-recurse-submodules','--no-sparse-checkout','HEAD')
     if ($VerifyBeforePopulate) {$null=& $VerifyBeforePopulate $Path}
 }
-function Confirm-GuardedWorktree([string]$Path,[string]$Head,$Config,[string]$Repository) {
+function Confirm-GuardedWorktree([string]$Path,[string]$Head,$Config) {
     try {
         $null=Get-PlainAbsolutePath $Path
         Assert-SubmoduleGitConfig (Get-GuardedCheckoutArguments $Path)
         if ((Invoke-Checked git @('-C',$Path,'rev-parse','HEAD')) -cne $Head) {throw 'Guarded checkout identity changed.'}
-        Prepare-WorktreeSubmodules $Path $Config $Repository $Head
+        Prepare-WorktreeSubmodules $Path $Config $Head
         if ((Invoke-Checked git @('-C',$Path,'rev-parse','HEAD')) -cne $Head) {throw 'Guarded checkout changed before handover.'}
     } catch {throw (New-GuardedCheckoutFailure $_)}
 }
 # One worktree construction boundary. Non-populating registration is followed
 # by exact identity validation, safe population and submodule checking.
-function New-GuardedWorktree([string]$Checkout,[string]$Path,[string]$Head,$Config,[string]$Repository,[string[]]$Registration,[scriptblock]$VerifyBeforePopulate) {
+function New-GuardedWorktree([string]$Checkout,[string]$Path,[string]$Head,$Config,[string[]]$Registration,[scriptblock]$VerifyBeforePopulate) {
     if ($Head -cnotmatch '^[a-f0-9]{40,64}$') {throw 'Invalid exact checkout identity.'}
     $null=Invoke-GuardedCheckoutGit $Checkout (@('worktree','add','--no-checkout')+$Registration)
     if ((Invoke-Checked git @('-C',$Path,'rev-parse','HEAD')) -cne $Head) {throw 'Guarded checkout identity changed before population.'}
     Complete-NewIssueWorktree $Path $VerifyBeforePopulate
-    Confirm-GuardedWorktree $Path $Head $Config $Repository
+    Confirm-GuardedWorktree $Path $Head $Config
 }
-function Open-GuardedDetachedWorktree([string]$Checkout,[string]$Path,[string]$Head,$Config,[string]$Repository) {
-    New-GuardedWorktree $Checkout $Path $Head $Config $Repository @('--detach',$Path,$Head)
+function Open-GuardedDetachedWorktree([string]$Checkout,[string]$Path,[string]$Head,$Config) {
+    New-GuardedWorktree $Checkout $Path $Head $Config @('--detach',$Path,$Head)
 }
 function Open-IssueWorktree {
-    param([string] $BranchName, [string] $DefaultPath, [scriptblock]$VerifyBeforePopulate,$Config,[string]$Repository)
+    param([string] $BranchName, [string] $DefaultPath, [scriptblock]$VerifyBeforePopulate,$Config)
     $ref = "refs/heads/$BranchName"
     $git = @('-C',$local)
     $localTip = Invoke-Checked git ($git + @('for-each-ref','--format=%(objectname)',$ref))
-    $remote = Invoke-Checked git ($git + @('ls-remote','--heads','origin',$ref))
+    $remote = Invoke-GuardedCheckoutGit $local @('ls-remote','--heads','origin',$ref)
     if (-not $remote -and -not $localTip) {
         if (Test-Path -LiteralPath (Join-Path $DefaultPath '.git')) {
             # Resume a detached worktree left by an earlier review or failure.
@@ -65,14 +65,14 @@ function Open-IssueWorktree {
             # and preserves dirty work before any base update.
         } else {
             $null = New-Item -ItemType Directory -Path (Split-Path -Parent $DefaultPath) -Force
-            New-GuardedWorktree $local $DefaultPath $baseSha $Config $Repository @('--detach',$DefaultPath,$baseSha) $VerifyBeforePopulate
+            New-GuardedWorktree $local $DefaultPath $baseSha $Config @('--detach',$DefaultPath,$baseSha) $VerifyBeforePopulate
         }
         $expected=Invoke-Checked git @('-C',$DefaultPath,'rev-parse','HEAD')
-        Confirm-GuardedWorktree $DefaultPath $expected $Config $Repository
+        Confirm-GuardedWorktree $DefaultPath $expected $Config
         return $DefaultPath
     }
     if ($remote) {
-        $null = Invoke-Checked git ($git + @('fetch','--no-tags','--no-recurse-submodules','origin',"${ref}:refs/remotes/origin/$BranchName"))
+        $null = Invoke-GuardedCheckoutGit $local @('fetch','--no-tags','--no-recurse-submodules','origin',"${ref}:refs/remotes/origin/$BranchName")
     }
     $path = Invoke-Checked git ($git + @('for-each-ref','--format=%(worktreepath)',$ref))
     if ($path -and [IO.Path]::GetFullPath($path) -ne [IO.Path]::GetFullPath($DefaultPath)) {
@@ -86,11 +86,11 @@ function Open-IssueWorktree {
         $path = $DefaultPath
         $null = New-Item -ItemType Directory -Path (Split-Path -Parent $path) -Force
         if ($localTip) {
-            New-GuardedWorktree $local $path $localTip $Config $Repository @($path,$BranchName) $VerifyBeforePopulate
+            New-GuardedWorktree $local $path $localTip $Config @($path,$BranchName) $VerifyBeforePopulate
         } else {
             $tip=Invoke-Checked git @('-C',$local,'rev-parse',"refs/remotes/origin/$BranchName")
             if ($remote -cne ($tip+[char]9+$ref)) {throw 'Remote branch changed before checkout.'}
-            New-GuardedWorktree $local $path $tip $Config $Repository @('-b',$BranchName,$path,$tip) $VerifyBeforePopulate
+            New-GuardedWorktree $local $path $tip $Config @('-b',$BranchName,$path,$tip) $VerifyBeforePopulate
         }
     }
     $dir = Invoke-Checked git @('-C',$path,'rev-parse','--path-format=absolute','--git-common-dir')
@@ -104,7 +104,7 @@ function Open-IssueWorktree {
         $null = Invoke-GuardedCheckoutGit $path @('merge','--ff-only','--no-autostash',$tip)
     }
     $expected=Invoke-Checked git @('-C',$path,'rev-parse','HEAD')
-    Confirm-GuardedWorktree $path $expected $Config $Repository
+    Confirm-GuardedWorktree $path $expected $Config
     return $path
 }
 
@@ -114,22 +114,22 @@ function Set-SelfMaintenanceTerminalHold([string]$LockDirectory,[string]$Reposit
     $Reason|Set-Content -LiteralPath $hold -ErrorAction Stop
 }
 function Publish-IssueBranch([string]$Path,[string]$BranchName,[switch]$BranchOnly) {
-    $arguments=@('-C',$Path)
+    $arguments=@()
     if ($BranchOnly) {
         $arguments+=@('-c','remote.origin.mirror=false','push','--no-follow-tags','--recurse-submodules=no')
     } else {$arguments+=@('push')}
-    $null=Invoke-Checked git ($arguments+@('origin',"HEAD:refs/heads/$BranchName"))
+    $null=Invoke-GuardedCheckoutGit $Path ($arguments+@('origin',"HEAD:refs/heads/$BranchName"))
 }
 function Save-IssueChanges([string] $Message) {
     $scope=Get-Variable -Name selfMaintenanceRoot -ValueOnly -ErrorAction SilentlyContinue
     if ($scope) { Assert-SelfMaintenanceCandidateIdentity $cfg $repo $n $state $worktree $local $PSScriptRoot $baseSha $scope }
     $head = Invoke-Checked git @('-C',$worktree,'rev-parse','--abbrev-ref','HEAD')
     if ($head -cnotin 'HEAD',$branch) { throw "Unexpected branch in $worktree." }
-    $null = Invoke-Checked git @('-C',$worktree,'add','-A')
-    $changed = Invoke-Checked git @('-C',$worktree,'diff','--cached','--name-only')
+    $null = Invoke-GuardedCheckoutGit $worktree @('add','-A')
+    $changed = Invoke-GuardedCheckoutGit $worktree @('diff','--cached','--name-only')
     if ($changed.Trim()) {
-        $null = Invoke-Checked git @('-C',$worktree,'diff','--cached','--check')
-        $null = Invoke-Checked git @('-C',$worktree,'commit','-m',$Message)
+        $null = Invoke-GuardedCheckoutGit $worktree @('diff','--cached','--check')
+        $null = Invoke-GuardedCheckoutGit $worktree @('commit','-m',$Message)
     }
     # Keep a detached commit reachable before releasing the worktree.
     if ($head -eq 'HEAD' -and (Invoke-Checked git @('-C',$worktree,'rev-parse','HEAD')) -ne $baseSha) {
@@ -153,11 +153,12 @@ function Write-LocalCleanupWarning([string] $Message) {
     Write-Warning $message -WarningAction Continue
 }
 
-function Remove-WorktreeSafely([string] $Path) {
+function Remove-WorktreeSafely([string] $Checkout,[string] $Path) {
     try {
         # Normal Git removal only. A worktree with submodules or pending edits
         # may be intentionally retained; never force removal or delete its files.
-        $null = Invoke-Checked git @('-C',$local,'worktree','remove',$Path)
+        Assert-SubmoduleGitConfig (Get-GuardedCheckoutArguments $Path)
+        $null = Invoke-GuardedCheckoutGit $Checkout @('worktree','remove',$Path)
         Write-Host "Removed worktree: $Path"
         return $true
     } catch {
@@ -180,7 +181,7 @@ function Remove-IssueWorktree([switch] $SavePending) {
         # The success path has already committed/published the task. Don't create
         # extra commits during cleanup; normal Git removal protects dirty files.
         if ($SavePending) { Save-IssueChanges "Save pending work for issue #$n" }
-        return (Remove-WorktreeSafely $worktree)
+        return (Remove-WorktreeSafely $local $worktree)
     } catch {
         if (Test-SelfMaintenanceIsolationError $_) {throw}
         Write-LocalCleanupWarning "Could not preserve pending work. Worktree retained at ${worktree}: $_"
@@ -282,7 +283,7 @@ function Sync-Repository {
             $path=Resolve-Checkout
             Assert-PushDestination $path $repo
         }
-        $null = Invoke-Checked git @('-C',$path,'fetch','--no-tags','--no-recurse-submodules','origin',"refs/heads/${base}:refs/remotes/origin/$base")
+        $null = Invoke-GuardedCheckoutGit $path @('fetch','--no-tags','--no-recurse-submodules','origin',"refs/heads/${base}:refs/remotes/origin/$base")
         return $path
     } catch {
         if ($SelfMaintenance) {throw (New-SelfMaintenanceIsolationError)}
@@ -294,7 +295,7 @@ function Remove-PublishedBranch {
     # Only remove a managed tip that is still exactly the commit we pushed.
     if (!$published -or $worktree -or !$local) { return }
     try {
-        $remoteTip = Invoke-Checked git @('-C',$local,'ls-remote','--heads','origin',"refs/heads/$branch")
+        $remoteTip = Invoke-GuardedCheckoutGit $local @('ls-remote','--heads','origin',"refs/heads/$branch")
         $checkedOut = Invoke-Checked git @('-C',$local,'for-each-ref','--format=%(worktreepath)',"refs/heads/$branch")
         if (!$checkedOut -and $remoteTip -and ($remoteTip -split '\s+')[0] -eq $published) {
             $null = Invoke-Checked git @('-C',$local,'update-ref','-d',"refs/heads/$branch",$published)
@@ -337,7 +338,7 @@ function Assert-PlainCandidateTree([string]$Path,[switch]$CandidateRoot,[string[
     foreach ($entry in $entries) {
         if (($entry.Attributes -band [IO.FileAttributes]::ReparsePoint) -or $entry.LinkType) { throw 'Linked candidate entry.' }
         if ($entry.Name -ieq '.git') {
-            if ((!$CandidateRoot -and $Path -notin $VerifiedSubmoduleRoots) -or $entry.PSIsContainer) {throw 'Nested Git repository or linked worktree is outside self-maintenance scope.'}
+            if ((!$CandidateRoot -and $Path -cnotin $VerifiedSubmoduleRoots) -or $entry.PSIsContainer) {throw 'Nested Git repository or linked worktree is outside self-maintenance scope.'}
             continue
         }
         if ($entry.PSIsContainer) { Assert-PlainCandidateTree $entry.FullName -VerifiedSubmoduleRoots $VerifiedSubmoduleRoots }
@@ -457,7 +458,7 @@ function Get-VerifiedSelfMaintenanceRoot($Config,[string]$Repository,[int]$Issue
     Assert-SelfMaintenanceGitExecution $rootPath $rootPath
     try { Assert-PlainCandidateTree $rootPath -CandidateRoot } catch {
         $candidateHead=Invoke-Checked git @('-C',$rootPath,'rev-parse','HEAD')
-        Prepare-WorktreeSubmodules $rootPath $Config $Repository $candidateHead -VerifyOnly
+        Prepare-WorktreeSubmodules $rootPath $Config $candidateHead -VerifyOnly
         $verified=@(Get-VerifiedSubmoduleRoots $rootPath $candidateHead)
         Assert-PlainCandidateTree $rootPath -CandidateRoot -VerifiedSubmoduleRoots $verified
     }
@@ -543,7 +544,7 @@ function Open-VerifiedSelfMaintenanceWorktree($Config,[string]$Repository,[int]$
             param([string]$NewPath)
             Get-VerifiedSelfMaintenanceRoot $Config $Repository $IssueNumber $StateDirectory $NewPath $Checkout $Installation $VerifiedBase
         }
-        $opened=Open-IssueWorktree $BranchName $Candidate $verifyCandidate $Config $Repository
+        $opened=Open-IssueWorktree $BranchName $Candidate $verifyCandidate $Config
         return Get-VerifiedSelfMaintenanceRoot $Config $Repository $IssueNumber $StateDirectory $opened $Checkout $Installation $VerifiedBase
     } catch {if(Test-SubmoduleInfrastructureError $_){throw};throw (New-SelfMaintenanceIsolationError)}
 }

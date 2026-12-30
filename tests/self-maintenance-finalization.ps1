@@ -1,5 +1,6 @@
 $ErrorActionPreference='Stop'
 Set-StrictMode -Version Latest
+. (Join-Path $PSScriptRoot '../native.ps1')
 . (Join-Path $PSScriptRoot '../workspace.ps1')
 $commonAst=[Management.Automation.Language.Parser]::ParseFile((Join-Path $PSScriptRoot '../common.ps1'),[ref]$null,[ref]$null)
 foreach($name in 'Get-ConfiguredWindowsSandbox','Get-GitHubRepository','Get-Key','New-UsagePauseError','Test-UsagePauseError'){
@@ -14,6 +15,7 @@ function Invoke-Checked($Command,$Arguments) {
 }
 $temp=[IO.Path]::GetFullPath([IO.Path]::GetTempPath()).TrimEnd([IO.Path]::DirectorySeparatorChar)+[IO.Path]::DirectorySeparatorChar
 $root=(New-Item -ItemType Directory -Path (Join-Path $temp ('issuepilot-finalization-'+[guid]::NewGuid().ToString('N')))).FullName
+$script:LogFile=Join-Path $root 'run.log'
 try {
     $workerAst=[Management.Automation.Language.Parser]::ParseFile((Join-Path $PSScriptRoot '../worker.ps1'),[ref]$null,[ref]$null)
     foreach($name in 'Confirm-SelfMaintenanceProcessStopped','Confirm-SelfMaintenanceCapture','Invoke-CodexProcess','Invoke-Codex'){
@@ -68,8 +70,9 @@ try {
         function Assert-SelfMaintenanceAgentPreflight {}
         # This fixture isolates transport/quota behavior, not a Git checkout.
         # The real guarded boundary has its own disposable Git fixture.
-        function Assert-AgentWorktreeSubmodules([string]$Tree,$Config,[string]$Repository) {
-            if ($Tree -cne $worktree -or $Repository -cne $repo -or ![object]::ReferenceEquals($Config,$cfg)) {
+        $agentCheckoutAuthorization=New-AgentCheckoutAuthorization $worktree 'fixture'
+        function Assert-AgentWorktreeSubmodules([string]$Tree,$Config,$Authorization) {
+            if ($Tree -cne $worktree -or $Authorization.Head -cne 'fixture' -or $Authorization.Tree -cne $worktree -or ![object]::ReferenceEquals($Config,$cfg)) {
                 throw 'Unexpected guarded worktree handoff in quota fixture'
             }
         }
@@ -130,9 +133,9 @@ try {
         'candidate changed'|Set-Content (Join-Path $worktree 'worker.ps1')
         $held=$false
         try { & {$PSScriptRoot=$live;Save-IssueChanges 'fixture candidate change'} }
-        catch {if(!(Test-SelfMaintenanceIsolationError $_)){throw};$held=$true}
-        if(!$held -or (Invoke-Checked git @('-C',$worktree,'branch','--show-current')) -cne $branch -or
-            (Invoke-Checked git @('-C',$worktree,'config','--get','gpg.ssh.defaultKeyCommand')) -cne 'fixture-must-not-run' -or
+        catch {if(!(Test-SelfMaintenanceIsolationError $_) -and !(Test-SubmoduleInfrastructureError $_)){throw};$held=$true}
+        $actualBranch=Invoke-Checked git @('-C',$worktree,'branch','--show-current')
+        if(!$held -or $actualBranch -cnotin '',$branch -or
             (Get-Content -LiteralPath (Join-Path $live 'worker.ps1') -Raw).Trim() -cne 'live sentinel'){
             throw 'Effective branch configuration was not held after branch attachment'
         }

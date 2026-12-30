@@ -27,13 +27,15 @@ if (!$def) { throw 'Invoke-Review function missing' }
 $root = Join-Path ([IO.Path]::GetTempPath()) ('issuepilot-review-policy-' + [guid]::NewGuid().ToString('N'))
 $root = (New-Item -ItemType Directory -Path $root).FullName
 function Test-Cancellation {}
-function Prepare-WorktreeSubmodules($Tree,$Config,$Repository,$Head) {
+function Prepare-WorktreeSubmodules($Tree,$Config,$Head) {
     if ($Head -cne 'head-sha') { throw 'Review prepared a different commit' }
 }
-function Open-GuardedDetachedWorktree($Checkout,$Path,$Head,$Config,$Repository) {
+function Open-GuardedDetachedWorktree($Checkout,$Path,$Head,$Config) {
     if ($Head -cne 'head-sha') {throw 'Review requested a different commit'}
-    Prepare-WorktreeSubmodules $Path $Config $Repository $Head
+    Prepare-WorktreeSubmodules $Path $Config $Head
 }
+function Invoke-GuardedCheckoutGit($Path,$Arguments) { Invoke-Checked git (@('-C',$Path)+$Arguments) }
+function Assert-SubmoduleGitConfig {}
 function Test-UsagePauseError($ErrorRecord) { return $false }
 function Set-ClosedPRStatus($Pull) { throw 'Unexpected closed PR' }
 function Request-Human($Message) { $script:status = 'human-review'; $script:reason = $Message }
@@ -42,7 +44,7 @@ function Invoke-Checked($File,$Arguments) {
     if ($File -eq 'git') {
         if ('merge-base' -in $Arguments) { return 'base-sha' }
         if ('--name-status' -in $Arguments) { return 'M src/File.cs' }
-        if ('worktree' -in $Arguments -and 'remove' -in $Arguments -and $script:failCleanup) { throw 'Mock git worktree remove error' }
+        if ('worktree' -in $Arguments -and 'remove' -in $Arguments) { if ($script:case -eq 'GUARD') {throw 'Guard failure cleanup attempted'}; if ($script:failCleanup) {throw 'Mock git worktree remove error'} }
         return
     }
     if ($File -eq 'gh' -and 'view' -in $Arguments) { return '{"headRefOid":"head-sha","state":"OPEN","number":1,"url":"https://example.invalid/pr/1"}' }
@@ -58,6 +60,11 @@ function Invoke-Codex($Settings,$PromptText,$Sandbox,$OutputFile) {
     if ($selectedProvider -ne 'Codex') { throw 'Review did not select paid Codex' }
     if ($script:case -eq 'TIMEOUT') { throw [TimeoutException]::new('Mock timeout') }
     if ($script:case -eq 'FAIL') { throw 'Actual review failed' }
+    if ($script:case -eq 'GUARD') {
+        $failure=[InvalidOperationException]::new('Guard fixture')
+        $failure.Data['issuepilot-submodule-infrastructure']=$true
+        throw $failure
+    }
     if ($script:case -eq 'MISSING') { return }
     [IO.File]::WriteAllText($OutputFile,$script:case)
 }
@@ -101,6 +108,13 @@ try {
     $runDir=Join-Path $root ([guid]::NewGuid().ToString('N')); $null=New-Item -ItemType Directory -Path $runDir
     $message=''; try { Invoke-Review } catch { $message=$_.Exception.Message }
     if ($message -ne 'Actual review failed') { throw "Cleanup masked genuine review failure: $message" }
+    $script:case='GUARD'; $script:failCleanup=$false; $retained=$false
+    $runDir=Join-Path $root ([guid]::NewGuid().ToString('N')); $null=New-Item -ItemType Directory -Path $runDir
+    $retained=& {
+        function Remove-WorktreeSafely {throw 'Guard failure cleanup attempted'}
+        try { Invoke-Review;return $false } catch { return (Test-SubmoduleInfrastructureError $_) }
+    }
+    if(!$retained) {throw 'Tagged launch failure was swallowed during review'}
     'PASS: real review function, seven mocked dispositions including hard-rule human review, cleanup outcome isolation, sandbox retained'
 } finally {
     $temp = [IO.Path]::GetFullPath([IO.Path]::GetTempPath()).TrimEnd([IO.Path]::DirectorySeparatorChar) + [IO.Path]::DirectorySeparatorChar
