@@ -114,7 +114,7 @@ function Get-Queue {
             if (!$kind -or !(Test-JobMode $kind $Mode)) { continue }
             if ($kind -ne 'closed' -and (Test-Blocked $item $name)) { Write-Host "Blocked: $name#$($item.number)"; continue }
             [pscustomobject]@{Key=$key; Repo=$name; Number=$item.number; Title=$item.title; Kind=$kind
-                Priority=$(if ($kind -eq 'implement' -and 'priority-low' -in $item.labels.name) { 2 } else { Get-JobPriority $kind }); Created=[datetime]$item.created_at}
+                Priority=(Get-JobPriority $kind @($item.labels.name)); Created=[datetime]$item.created_at}
         } catch { Write-Warning "$name#$($item.number) skipped: $_"; $script:failed++ }
     }
 }

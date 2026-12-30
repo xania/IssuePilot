@@ -134,7 +134,7 @@ function Get-ExactReviewChecks([string]$Sha,[string]$BaseSha) {
             $verification=Read-HybridRecord "verification-$Sha"
             if ($policy -or $verification) {
                 $state=if ($policy -and (Test-RepositoryVerificationRecord $verification $policy $Sha $BaseSha)) {
-                    if ($verification.PSObject.Properties['warnings'] -and $verification.warnings.Count) { Publish-PersistedVerificationWarnings $policy $repo $Sha $BaseSha $locks }
+                    if ($verification.PSObject.Properties['warnings'] -and $verification.warnings.Count) { Publish-PersistedVerificationWarnings $policy $repo $Sha $BaseSha $locks $labels.implement }
                     Get-RepositoryVerificationCiState $policy $verification $repo $Sha $required.Names
                 } else { 'unverified' }
             }

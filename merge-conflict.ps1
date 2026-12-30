@@ -204,7 +204,7 @@ function Invoke-MergeConflictRepair {
             if ($i -lt 5) { Start-Sleep -Seconds 1 }
         }
         if (!$confirmed) { throw 'GitHub did not confirm the published PR head.' }
-        if ($verificationPolicy) { Publish-PersistedVerificationWarnings $verificationPolicy $repo $newHead $baseSha $locks }
+        if ($verificationPolicy) { Publish-PersistedVerificationWarnings $verificationPolicy $repo $newHead $baseSha $locks $labels.implement }
         # If implementation was pending it must still run; a conflict-only
         # task must never silently discharge unrelated implementation work.
         $currentIssue=Get-Issue $n

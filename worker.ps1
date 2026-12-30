@@ -557,7 +557,7 @@ try {
         return
     }
     if (!$linked) { return }
-    if ($verificationPolicy) { Publish-PersistedVerificationWarnings $verificationPolicy $repo $pr.headRefOid $pr.baseRefOid $locks }
+    if ($verificationPolicy -and $pr.PSObject.Properties['baseRefOid']) { Publish-PersistedVerificationWarnings $verificationPolicy $repo $pr.headRefOid $pr.baseRefOid $locks $labels.implement }
     if (!$AllowPaidReview -or $Mode -eq 'Implement' -or ($Mode -eq 'Pipeline' -and $kind -notin 'review','cloud-review')) {
         $stage = 'review deferred'
         Set-RunStage $stage

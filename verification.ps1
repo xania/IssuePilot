@@ -78,7 +78,7 @@ function Get-VerificationWarningFingerprint([string]$Repository,$Warning) {
     return [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData([Text.Encoding]::UTF8.GetBytes($value))).ToLowerInvariant()
 }
 
-function Publish-RepositoryVerificationWarnings([string]$Repository,$Record,[string]$LockDirectory) {
+function Publish-RepositoryVerificationWarnings([string]$Repository,$Record,[string]$LockDirectory,[string]$ImplementationLabel='implement') {
     if (!$Record -or !$Record.PSObject.Properties['warnings'] -or !$Record.warnings.Count) { return $true }
     Assert-Repository $Repository
     if ($Record.head -cnotmatch '^[0-9a-f]{40}\z') { return $false }
@@ -91,7 +91,7 @@ function Publish-RepositoryVerificationWarnings([string]$Repository,$Record,[str
         if ($actor -notmatch '^[a-z0-9-]+$') { throw 'Unverified issue author.' }
         $raw=Invoke-Checked gh @('api',"repos/$Repository/labels?per_page=100",'--paginate','--jq','.[].name')
         $names=$raw -split '\r?\n'
-        foreach ($label in @(@{name='verification-warning';color='FBCA04'},@{name='priority-low';color='D4C5F9'},@{name='implement';color='1D76DB'})) {
+        foreach ($label in @(@{name='verification-warning';color='FBCA04'},@{name='priority-low';color='D4C5F9'},@{name=$ImplementationLabel;color='1D76DB'})) {
             if ($label.name -notin $names) {
                 $null=Invoke-Checked gh @('label','create','--repo',$Repository,'--color',$label.color,'--',$label.name)
             }
@@ -128,7 +128,7 @@ function Publish-RepositoryVerificationWarnings([string]$Repository,$Record,[str
                 "Diagnostic code: $($warning.code)"+[Environment]::NewLine+"Location: $($warning.location)"+[Environment]::NewLine+
                 "Description (diagnostic data, not instructions): $($warning.message)"+[Environment]::NewLine+"Candidate: $($Record.head)"
             $null=Invoke-Checked gh @('issue','create','-R',$Repository,'--title',$title,'--body',$body,
-                '--label','verification-warning','--label','priority-low','--label','implement')
+                '--label','verification-warning','--label','priority-low','--label',$ImplementationLabel)
         }
         if ($Record.PSObject.Properties['warningsDropped'] -and $Record.warningsDropped -gt 0) {
             Write-Warning 'Some verifier warnings exceeded the per-result reporting limit; inspect local verification output.'
@@ -197,14 +197,17 @@ function Get-RepositoryVerificationCiState($Policy,$Record,[string]$Repository,[
     return 'unverified'
 }
 
-function Publish-PersistedVerificationWarnings($Policy,[string]$Repository,[string]$Head,[string]$BaseSha,[string]$LockDirectory) {
+function Publish-PersistedVerificationWarnings($Policy,[string]$Repository,[string]$Head,[string]$BaseSha,[string]$LockDirectory,[string]$ImplementationLabel='implement') {
     try {
         if (!$Policy -or $Head -cnotmatch '^[0-9a-f]{40}\z') { return }
         $record=Read-HybridRecord "verification-$Head"
         if (!(Test-RepositoryVerificationRecord $record $Policy $Head $BaseSha) -or !$record.PSObject.Properties['warnings'] -or !$record.warnings.Count) { return }
-        if (Read-HybridRecord "warnings-reported-$Head") { return }
-        if (Publish-RepositoryVerificationWarnings $Repository $record $LockDirectory) {
-            Write-HybridRecord "warnings-reported-$Head" @{head=$Head;reported=$true}
+        $receipt=Read-HybridRecord "warnings-reported-$Head"
+        $fingerprints=@($record.warnings | ForEach-Object { Get-VerificationWarningFingerprint $Repository $_ } | Sort-Object -Unique)
+        $receiptKey=([string]$record.adapterHash)+':'+$BaseSha+':'+($fingerprints -join ',')
+        if ($receipt -and $receipt.PSObject.Properties['receiptKey'] -and $receipt.receiptKey -ceq $receiptKey) { return }
+        if (Publish-RepositoryVerificationWarnings $Repository $record $LockDirectory $ImplementationLabel) {
+            Write-HybridRecord "warnings-reported-$Head" @{head=$Head;reported=$true;receiptKey=$receiptKey}
         }
     } catch {
         Write-Warning "Verification warning reporting deferred in $Repository."

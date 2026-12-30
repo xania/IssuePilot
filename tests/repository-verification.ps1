@@ -165,3 +165,14 @@ if (@(Get-Content -LiteralPath (Join-Path $fixtureDirectory 'fixture!project.com
 if (!(Publish-RepositoryVerificationWarnings 'fixture/other' $record $fixtureDirectory)) {throw 'Other repository report failed.'}
 if (@(Get-Content -LiteralPath (Join-Path $fixtureDirectory 'fixture!other.issues')).Count -ne 1) {throw 'Cross-repository deduplication error.'}
 Write-Host 'PASS: warning envelope validation, same-name check evidence, one issue per warning, one observation per head, isolated repository routing.'
+
+# Existing repositories and other low-priority labels keep the old ordering.
+$commonAst=[Management.Automation.Language.Parser]::ParseFile("$PSScriptRoot/../common.ps1",[ref]$null,[ref]$null)
+$priorityAst=$commonAst.Find({param($node) $node -is [Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -eq 'Get-JobPriority'},$true)
+. ([scriptblock]::Create($priorityAst.Extent.Text))
+if ((Get-JobPriority 'implement' @('priority-low')) -ne 1 -or
+    (Get-JobPriority 'implement' @('priority-low','verification-warning')) -ne 2 -or
+    (Get-JobPriority 'review' @('priority-low','verification-warning')) -ne 0) {
+    throw 'Verification warnings affected unrelated priority or review ordering.'
+}
+Write-Host 'PASS: only explicit warning implementations have reduced priority.'
