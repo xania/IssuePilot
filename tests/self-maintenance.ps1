@@ -4,7 +4,7 @@ Set-StrictMode -Version Latest
 . (Join-Path $PSScriptRoot '../cloud-fallback.ps1')
 $tokens=$null;$errors=$null
 $ast=[System.Management.Automation.Language.Parser]::ParseFile((Join-Path $PSScriptRoot '../common.ps1'),[ref]$tokens,[ref]$errors)
-foreach($name in 'Get-ConfiguredWindowsSandbox','Get-GitHubRepository','Get-WindowsSandboxArguments'){
+foreach($name in 'Get-ConfiguredWindowsSandbox','Get-GitHubRepository','Get-WindowsSandboxArguments','Get-Key','Get-JobKind'){
     $fn=$ast.Find({param($node) $node -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -eq $name},$true)
     . ([scriptblock]::Create($fn.Extent.Text))
 }
@@ -34,7 +34,9 @@ try {
     $state=Join-Path $fixture 'state'
     $candidate=Join-Path $state 'worktrees/xania_IssuePilot/issue-11'
     $run=Join-Path $state 'run'
-    $null=New-Item -ItemType Directory -Path $live,(Split-Path -Parent $candidate),$run -Force
+    $locks=Join-Path $state 'locks'
+    $repo='xania/IssuePilot';$n=11
+    $null=New-Item -ItemType Directory -Path $live,(Split-Path -Parent $candidate),$run,$locks -Force
     $null=Invoke-Checked git @('-C',$live,'init')
     'live sentinel' | Set-Content (Join-Path $live 'worker.ps1')
     $null=Invoke-Checked git @('-C',$live,'add','worker.ps1')
@@ -316,7 +318,7 @@ try {
         }
         if((Test-Path $filterSentinel) -or (Invoke-Checked git @('-C',$candidate,'diff','--cached','--name-only')).Trim()){throw 'Candidate filter reached execution or staging'}
         # Guard the other common Git configured executable routes together.
-        foreach($entry in 'filter.fixture.smudge','filter.fixture.process','diff.fixture.textconv','merge.fixture.driver','credential.helper','core.sshCommand'){
+        foreach($entry in 'filter.fixture.smudge','filter.fixture.process','diff.fixture.textconv','merge.fixture.driver','credential.helper','core.sshCommand','gpg.ssh.defaultKeyCommand'){
             $null=Invoke-Checked git @('-C',$candidate,'config','--worktree',$entry,$filterCommand)
             try {Assert-Rejected {Get-VerifiedSelfMaintenanceRoot $config 'xania/IssuePilot' 11 $state $candidate $live $live $baseSha}}
             finally {$null=Invoke-Checked git @('-C',$candidate,'config','--worktree','--unset',$entry)}
@@ -380,6 +382,41 @@ try {
             if(!$failed -or (Get-Content (Join-Path $run 'conflict-label') -Raw).Trim() -ne 'human-review' -or (Test-Path (Join-Path $run 'pipeline-next'))){throw 'Notification failure escaped terminal isolation hold'}
         }
         if((Get-Content (Join-Path $run 'conflict-hold') -Raw) -notmatch 'no conflict agent was started'){throw 'Self-maintenance conflict route did not defer'}
+        & {
+            $kind='merge-conflict';$selfMaintenance=$true;$selfMaintenanceRoot=$null;$worktree=$null
+            $AllowErrorTriage=$true;$Mode='Pipeline';$claimed=$true
+            $labels=@{inProgress='in-progress';human='human-review';error='error'}
+            . ([scriptblock]::Create($requestHuman.Extent.Text))
+            function Complete-AgentHandoffs($State) {}
+            function Set-IssueStatus {throw 'Fixture label update failed before mutation'}
+            function Test-UsagePauseError {throw 'Unexpected quota recovery'}
+            $hold=Join-Path $locks "$(Get-Key $repo $n).isolation-hold"
+            if(Test-Path -LiteralPath $hold){Remove-Item -LiteralPath $hold}
+            $failed=$false
+            try {. ([scriptblock]::Create('try { '+$conflict.Extent.Text+' } '+$conflictCatch.Extent.Text))}
+            catch {if($_.Exception.Message -notmatch 'Fixture label update failed'){throw};$failed=$true}
+            if(!$failed -or !(Test-Path -LiteralPath $hold)){throw 'Terminal hold missing after label failure'}
+            function Test-RecordedProcess {throw 'Queue examined process before terminal hold'}
+            foreach($name in 'in-progress','agent-error','implement','agent-review'){
+                $item=[pscustomobject]@{number=$n;state='open';labels=@([pscustomobject]@{name=$name})}
+                if(Get-JobKind $item $repo){throw 'Held issue became eligible for a new agent'}
+            }
+        }
+        foreach($functionName in 'Confirm-SelfMaintenanceProcessStopped','Confirm-SelfMaintenanceCapture'){
+            $functionAst=$workerAst.Find({param($node) $node -is [Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -eq $functionName},$true)
+            . ([scriptblock]::Create($functionAst.Extent.Text))
+        }
+        $stopped=[pscustomobject]@{HasExited=$true}
+        $notStopped=[pscustomobject]@{HasExited=$false}
+        $notStopped|Add-Member ScriptMethod Kill {param($tree) throw 'Fixture kill failed'}
+        if(!(Confirm-SelfMaintenanceProcessStopped $stopped) -or (Confirm-SelfMaintenanceProcessStopped $notStopped)){throw 'Unverified termination accepted'}
+        $timeout=[pscustomobject]@{HasExited=$false}
+        $timeout|Add-Member ScriptMethod Kill {param($tree)}
+        $timeout|Add-Member ScriptMethod WaitForExit {param($milliseconds) return $false}
+        if(Confirm-SelfMaintenanceProcessStopped $timeout){throw 'Termination timeout accepted'}
+        $good=[Threading.Tasks.Task]::CompletedTask
+        $bad=[Threading.Tasks.Task]::FromCanceled([Threading.CancellationToken]::new($true))
+        if(!(Confirm-SelfMaintenanceCapture $good $good) -or (Confirm-SelfMaintenanceCapture $good $bad)){throw 'Incomplete capture accepted'}
         # Execute the production worker's actual Invoke-Codex entry function;
         # the first operation after cancellation must reject a bad scope before
         # any agent launch or run-stage setup. Test normal, recovery, fallback.
@@ -476,7 +513,9 @@ try {
             function Invoke-CodexProcess($Settings,$PromptText,$Sandbox,$OutputFile) {
                 if($PromptText -match 'denial') {'MXC denied write.'|Set-Content "$OutputFile.stderr"}
                 if($PromptText -match 'incomplete') {'Capture incomplete.'|Set-Content "$OutputFile.jsonl.incomplete"}
+                @{type='turn.started'}|ConvertTo-Json -Compress|Set-Content "$OutputFile.jsonl"
                 if($PromptText -match 'failure|quota|cleanup'){throw "fixture $PromptText"}
+                @{type='turn.completed'}|ConvertTo-Json -Compress|Add-Content "$OutputFile.jsonl"
                 'COMPLETE'|Set-Content $OutputFile
             }
             foreach($case in 'success-denial','failure-denial','quota-denial','cleanup-denial','success-incomplete'){

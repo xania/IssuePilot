@@ -41,7 +41,7 @@ Start your final response with one status on its own line. Use REVIEW if a human
                 if ($outcome -cnotin 'COMPLETE','REVIEW') {
                     throw "Task completion not confirmed. See $report."
                 }
-                if ($outcome -ceq 'COMPLETE' -and (Test-ImplementationVerificationBlocked $report)) {
+                if ($outcome -ceq 'COMPLETE' -and (Test-ImplementationVerificationBlocked $report -ExcludeDispatcherHints:([bool]$verifiedRoot))) {
                     throw 'Implementation claimed completion despite unresolved verification failure.'
                 }
                 $model = if ($selectedProvider -eq 'Ollama') { [string](Get-Variable localModel -ValueOnly -ErrorAction SilentlyContinue) } elseif ($settings -and $settings.PSObject.Properties['model']) { [string]$settings.model } else { $selectedProvider }
@@ -51,7 +51,7 @@ Start your final response with one status on its own line. Use REVIEW if a human
                 if ($verifiedRoot -and (Test-SelfMaintenanceIsolationError $_)) { throw }
                 if (Test-UsagePauseError $_) { throw }
                 Test-Cancellation
-                $reason = Get-ImplementationFallbackReason $report ([string]$_)
+                $reason = Get-ImplementationFallbackReason $report ([string]$_) -ExcludeDispatcherHints:([bool]$verifiedRoot)
                 $model = if ($selectedProvider -eq 'Ollama') { [string](Get-Variable localModel -ValueOnly -ErrorAction SilentlyContinue) } elseif ($settings -and $settings.PSObject.Properties['model']) { [string]$settings.model } else { $selectedProvider }
                 Write-ImplementationAttemptMetric $report $model $reason
                 if ($reason -ne 'substantive-code-failure') {
@@ -74,7 +74,7 @@ Start your final response with one status on its own line. Use REVIEW if a human
     }
     if ($resumeCloud) {
         $stage='implementation cloud fallback'
-        $result=Invoke-CloudImplementationFallback $prompt
+        $result=Invoke-CloudImplementationFallback $prompt -ExcludeDispatcherHints:([bool]$verifiedRoot)
         $report=$result.Report
         $outcome=$result.Outcome
     }

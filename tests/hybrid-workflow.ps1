@@ -119,6 +119,8 @@ function Invoke-Codex($Settings,$PromptText,$Sandbox,$OutputFile) {
             if ($key -like 'self-maintenance-mixed-denial-cloud-*' -and $selectedProvider -eq 'Codex') {
                 ($key.Split('-')[-1]),'Read succeeded but MXC denied the worker.ps1 write.' | Set-Content -LiteralPath $OutputFile
             }
+            @{type='turn.started'}|ConvertTo-Json -Compress|Set-Content "$OutputFile.jsonl"
+            @{type='turn.completed'}|ConvertTo-Json -Compress|Add-Content "$OutputFile.jsonl"
             Assert-SelfMaintenanceAttemptResult $selfMaintenanceRoot $Sandbox $OutputFile
         }
         if($script:stderrFailure -and $script:calls.Count -eq 1) {
@@ -171,32 +173,62 @@ try {
             if($key -like 'self-maintenance-evidence-*'){
                 $verdict=$key.Split('-')[-1]
                 $verdict|Set-Content $OutputFile
+                $log="$OutputFile.jsonl"
+                if($key -like '*-missinglog-*'){return}
+                if($key -like '*-emptylog-*'){''|Set-Content $log;return}
+                @{type='turn.started'}|ConvertTo-Json -Compress|Set-Content $log
+                function Write-FixtureRecord($Kind,$Item,$Path){
+                    @{type=$Kind;item=$Item}|ConvertTo-Json -Compress|Add-Content -LiteralPath $Path
+                }
+                function Write-FixtureCommand($Id,$Command,$Code,$Output,$Path){
+                    Write-FixtureRecord 'item.started' @{type='command_execution';id=$Id;command=$Command} $Path
+                    Write-FixtureRecord 'item.completed' @{type='command_execution';id=$Id;command=$Command;exit_code=$Code;aggregated_output=$Output} $Path
+                }
                 if($key -like '*-native-*'){
-                    @{type='item.completed';item=@{type='command_execution';command='Set-Content fixture';exit_code=1;aggregated_output="Set-Content: Access to the path 'C:\candidate\worker.ps1' is denied."}}|ConvertTo-Json -Compress|Set-Content "$OutputFile.jsonl"
-                    @{type='item.completed';item=@{type='command_execution';command='Set-Content fixture';exit_code=0;aggregated_output='Retried command'}}|ConvertTo-Json -Compress|Add-Content "$OutputFile.jsonl"
+                    Write-FixtureCommand 'one' 'Set-Content fixture' 1 "Set-Content: Access to the path 'C:\candidate\worker.ps1' is denied." $log
+                    Write-FixtureCommand 'two' 'Set-Content fixture' 0 'Retried command' $log
                 } elseif($key -like '*-zeroexit-*'){
-                    @{type='item.completed';item=@{type='command_execution';command='Set-Content fixture';exit_code=0;aggregated_output=([char]27+'[31;1m'+"Set-Content: Access to the path 'C:\candidate\worker.ps1' is denied."+[char]27+'[0m')}}|ConvertTo-Json -Compress|Set-Content "$OutputFile.jsonl"
+                    Write-FixtureCommand 'one' 'Set-Content fixture' 0 ([char]27+'[31;1m'+"Set-Content: Access to the path 'C:\candidate\worker.ps1' is denied."+[char]27+'[0m') $log
+                } elseif($key -like '*-plaindenial-*'){
+                    Write-FixtureCommand 'one' 'native fixture' 0 "Access is denied.`nUnrelated successful command" $log
                 } elseif($key -like '*-missingoutput-*'){
-                    @{type='item.completed';item=@{type='command_execution';command='Set-Content fixture';exit_code=1}}|ConvertTo-Json -Compress|Set-Content "$OutputFile.jsonl"
+                    Write-FixtureRecord 'item.started' @{type='command_execution';id='one';command='Set-Content fixture'} $log
+                    Write-FixtureRecord 'item.completed' @{type='command_execution';id='one';command='Set-Content fixture';exit_code=1} $log
                 } elseif($key -like '*-invalidoutput-*'){
-                    @{type='item.completed';item=@{type='command_execution';command='Set-Content fixture';exit_code=1;aggregated_output=@('not a scalar')}}|ConvertTo-Json -Compress|Set-Content "$OutputFile.jsonl"
+                    Write-FixtureCommand 'one' 'Set-Content fixture' 1 @('not a scalar') $log
                 } elseif($key -like '*-invalidexit-*'){
-                    @{type='item.completed';item=@{type='command_execution';command='Set-Content fixture';exit_code='0';aggregated_output=''}}|ConvertTo-Json -Compress|Set-Content "$OutputFile.jsonl"
+                    Write-FixtureCommand 'one' 'Set-Content fixture' '0' '' $log
                 } elseif($key -like '*-missingitem-*'){
-                    @{type='item.completed'}|ConvertTo-Json -Compress|Set-Content "$OutputFile.jsonl"
+                    @{type='item.completed'}|ConvertTo-Json -Compress|Add-Content $log
+                } elseif($key -like '*-unmatched-*'){
+                    Write-FixtureRecord 'item.started' @{type='command_execution';id='one';command='native fixture'} $log
+                    return
+                } elseif($key -like '*-unmatchedcompletion-*'){
+                    Write-FixtureRecord 'item.completed' @{type='command_execution';id='one';command='native fixture';exit_code=0;aggregated_output=''} $log
+                } elseif($key -like '*-mismatch-*'){
+                    Write-FixtureRecord 'item.started' @{type='command_execution';id='one';command='native fixture'} $log
+                    Write-FixtureRecord 'item.completed' @{type='command_execution';id='one';command='another command';exit_code=0;aggregated_output=''} $log
+                } elseif($key -like '*-duplicate-*'){
+                    Write-FixtureCommand 'one' 'native fixture' 0 '' $log
+                    Write-FixtureCommand 'one' 'native fixture' 0 '' $log
+                } elseif($key -like '*-incompleteturn-*'){
+                    Write-FixtureCommand 'one' 'native fixture' 0 '' $log
+                    return
                 } elseif($key -like '*-source-*'){
                     foreach($source in 'workspace.ps1','tests/self-maintenance.ps1'){
                         $content=Get-Content -LiteralPath (Join-Path $PSScriptRoot "../$source") -Raw
-                        @{type='item.completed';item=@{type='command_execution';command="Get-Content $source";exit_code=0;aggregated_output=$content}}|ConvertTo-Json -Compress|Add-Content "$OutputFile.jsonl"
+                        Write-FixtureCommand $source "Get-Content $source" 0 $content $log
                     }
+                    'Pending CI; publication is a dispatcher responsibility.'|Add-Content $OutputFile
                 } elseif($key -like '*-stderr-*'){
                     'MXC denied write.'|Set-Content "$OutputFile.stderr"
                     1..100|ForEach-Object {"Unrelated diagnostic $_"}|Add-Content "$OutputFile.stderr"
                 } elseif($key -like '*-exception-*'){
                     throw [UnauthorizedAccessException]::new("Access to the path 'C:\candidate\worker.ps1' is denied.")
                 } else {
-                    '{not-json'|Set-Content "$OutputFile.jsonl"
+                    '{not-json'|Add-Content $log
                 }
+                @{type='turn.completed'}|ConvertTo-Json -Compress|Add-Content $log
                 return
             }
             'MXC denied the requested write before an external quota pause.'|Set-Content "$OutputFile.stderr"
@@ -204,7 +236,7 @@ try {
             $e.Data['test-quota']=$true
             throw $e
         }
-        foreach($evidence in 'native','zeroexit','stderr','exception','malformed','missingoutput','invalidoutput','invalidexit','missingitem'){
+        foreach($evidence in 'native','zeroexit','plaindenial','stderr','exception','malformed','missingoutput','invalidoutput','invalidexit','missingitem','unmatched','unmatchedcompletion','mismatch','duplicate','missinglog','emptylog','incompleteturn'){
             foreach($verdict in 'CODE_FAILURE','REVIEW'){
                 Reset-Test "self-maintenance-evidence-$evidence-$verdict"
                 $held=$false

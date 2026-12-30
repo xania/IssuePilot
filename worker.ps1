@@ -46,6 +46,23 @@ function Invoke-Codex($Settings,$PromptText,$Sandbox,$OutputFile) {
         Assert-SelfMaintenanceAttemptResult $selfMaintenanceRoot $Sandbox $OutputFile $failureDiagnostic
     }
 }
+function Confirm-SelfMaintenanceProcessStopped($Process) {
+    if (!$Process) {return $true}
+    try {
+        if (!$Process.HasExited) {
+            $Process.Kill($true)
+            if (!$Process.WaitForExit(5000)) {return $false}
+        }
+        return [bool]$Process.HasExited
+    } catch {return $false}
+}
+function Confirm-SelfMaintenanceCapture($OutputCopy,$ErrorCopy) {
+    foreach ($copy in @($OutputCopy,$ErrorCopy)) {
+        try {if (!$copy -or !$copy.Wait(5000) -or !$copy.IsCompletedSuccessfully) {return $false}}
+        catch {return $false}
+    }
+    return $true
+}
 function Invoke-CodexProcess($Settings,$PromptText,$Sandbox,$OutputFile) {
     Set-RunStage $stage
     $a = Get-AgentArguments $Settings $Sandbox $OutputFile $worktree
@@ -105,9 +122,17 @@ function Invoke-CodexProcess($Settings,$PromptText,$Sandbox,$OutputFile) {
         Complete-UsageProbe $probe
         throw
     } finally {
+        $protectedAttempt=($Sandbox -eq 'workspace-write' -and $selfMaintenanceRoot)
+        $releaseAgentMarker=!$protectedAttempt
         try {
-            if ($proc -and !$proc.HasExited) { $proc.Kill($true); $proc.WaitForExit() }
-            if ($proc) {
+            if ($protectedAttempt) {
+                if (!(Confirm-SelfMaintenanceProcessStopped $proc) -or ($proc -and !(Confirm-SelfMaintenanceCapture $outCopy $errCopy))) {
+                    'Agent termination or output capture was not verified.' | Set-Content -LiteralPath "$OutputFile.jsonl.incomplete" -ErrorAction Stop
+                    throw (New-SelfMaintenanceIsolationError 'Agent termination or output capture was not verified.')
+                }
+                $releaseAgentMarker=$true
+            } elseif ($proc -and !$proc.HasExited) { $proc.Kill($true); $proc.WaitForExit() }
+            if ($proc -and !$protectedAttempt) {
                 # A quota interruption can enter cleanup before redirected
                 # output has drained. Wait a bounded interval before disposal.
                 $captureComplete = foreach ($copy in @($outCopy,$errCopy)) {
@@ -122,7 +147,7 @@ function Invoke-CodexProcess($Settings,$PromptText,$Sandbox,$OutputFile) {
             $stderr.Dispose()
             if ($proc) { $proc.Dispose() }
             if ($localGate) { $localGate.Dispose() }
-            Remove-Item -LiteralPath $agentMarker -ErrorAction SilentlyContinue
+            if ($releaseAgentMarker) {Remove-Item -LiteralPath $agentMarker -ErrorAction SilentlyContinue}
         }
     }
     if ($exitCode) {
@@ -350,6 +375,7 @@ try {
             return
         }
         $stage = 'publishing'
+        if ($selfMaintenanceRoot) {Assert-SelfMaintenanceCandidateIdentity $cfg $repo $n $state $worktree $local $PSScriptRoot $baseSha $selfMaintenanceRoot}
         $diff = Invoke-Checked git @('-C',$worktree,'diff','--name-only',"$baseSha...HEAD")
         $pr = Get-OpenPR $repo $n
         if (!$diff.Trim() -and !$pr) {
@@ -409,6 +435,7 @@ try {
     if (Test-SelfMaintenanceIsolationError $failure) {
         # Do not stage, commit or remove an unverified path, nor queue a paid retry.
         $worktree=$null
+        Set-SelfMaintenanceTerminalHold $locks $repo $n $failure.Exception.Message
         try { Complete-AgentHandoffs 'blocked' } catch { Write-LocalCleanupWarning 'Could not flag failed handoff.' }
         Request-Human "$($failure.Exception.Message) Candidate retained without cleanup or automatic paid recovery."
         return
@@ -438,7 +465,13 @@ try {
     throw "$repo#$n stopped during $stage. $failure See $script:LogFile"
 } finally {
     try {
-        $null = Remove-IssueWorktree -SavePending:(-not $implementationFinalized)
+        try { $null = Remove-IssueWorktree -SavePending:(-not $implementationFinalized) }
+        catch {
+            if (!(Test-SelfMaintenanceIsolationError $_)) {throw}
+            $worktree=$null
+            Set-SelfMaintenanceTerminalHold $locks $repo $n $_.Exception.Message
+            Request-Human 'Final cleanup could not verify candidate isolation; work retained without automatic recovery.'
+        }
         try {
             if ($claimed -and (Test-Path $marker)) {
                 $current = Get-Issue $n

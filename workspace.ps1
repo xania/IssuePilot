@@ -69,6 +69,11 @@ function Open-IssueWorktree {
     return $path
 }
 
+function Set-SelfMaintenanceTerminalHold([string]$LockDirectory,[string]$Repository,[int]$IssueNumber,[string]$Reason) {
+    $key=Get-Key $Repository $IssueNumber
+    $hold=Join-Path $LockDirectory "$key.isolation-hold"
+    $Reason|Set-Content -LiteralPath $hold -ErrorAction Stop
+}
 function Save-IssueChanges([string] $Message) {
     $scope=Get-Variable -Name selfMaintenanceRoot -ValueOnly -ErrorAction SilentlyContinue
     if ($scope) { Assert-SelfMaintenanceCandidateIdentity $cfg $repo $n $state $worktree $local $PSScriptRoot $baseSha $scope }
@@ -82,7 +87,15 @@ function Save-IssueChanges([string] $Message) {
     }
     # Keep a detached commit reachable before releasing the worktree.
     if ($head -eq 'HEAD' -and (Invoke-Checked git @('-C',$worktree,'rev-parse','HEAD')) -ne $baseSha) {
-        $null = Invoke-Checked git @('-C',$worktree,'switch','-c',$branch)
+        if ($scope) {
+            # Attach the new branch without a checkout and immediately verify
+            # the effective configuration before subsequent Git activity.
+            $null=Invoke-Checked git @('-C',$worktree,'branch',$branch,'HEAD')
+            $null=Invoke-Checked git @('-C',$worktree,'symbolic-ref','HEAD',"refs/heads/$branch")
+            Assert-SelfMaintenanceCandidateIdentity $cfg $repo $n $state $worktree $local $PSScriptRoot $baseSha $scope
+        } else {
+            $null = Invoke-Checked git @('-C',$worktree,'switch','-c',$branch)
+        }
     }
 }
 
@@ -122,6 +135,7 @@ function Remove-IssueWorktree([switch] $SavePending) {
         if ($SavePending) { Save-IssueChanges "Save pending work for issue #$n" }
         return (Remove-WorktreeSafely $worktree)
     } catch {
+        if (Test-SelfMaintenanceIsolationError $_) {throw}
         Write-LocalCleanupWarning "Could not preserve pending work. Worktree retained at ${worktree}: $_"
         return $false
     }
@@ -289,7 +303,7 @@ function Assert-SelfMaintenanceGitCommands([string]$Path) {
     # Candidate content can select configured filters and drivers via attributes.
     # Other Git operations can invoke helpers. Only known standard commands
     # needed by the trusted installation are accepted for self-maintenance.
-    $pattern='^(filter\..*\.(clean|smudge|process)|diff\.external|diff\..*\.(command|textconv)|merge\..*\.driver|credential(\..*)?\.helper|core\.(sshcommand|gitproxy|askpass|alternaterefscommand|editor|pager)|sequence\.editor|gpg(\..*)?\.program|remote\..*\.(receivepack|uploadpack|vcs)|interactive\.difffilter|pager\..*|submodule\..*\.update)$'
+    $pattern='^(filter\..*\.(clean|smudge|process)|diff\.external|diff\..*\.(command|textconv)|merge\..*\.driver|credential(\..*)?\.helper|core\.(sshcommand|gitproxy|askpass|alternaterefscommand|editor|pager)|sequence\.editor|gpg(\..*)?\.program|gpg\.ssh\.defaultkeycommand|remote\..*\.(receivepack|uploadpack|vcs)|interactive\.difffilter|pager\..*|submodule\..*\.update)$'
     $records=@(git -C $Path config --null --get-regexp $pattern)
     $exitCode=$LASTEXITCODE
     if ($exitCode -eq 1 -and !$records.Count) {return}

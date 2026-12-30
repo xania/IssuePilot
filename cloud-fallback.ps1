@@ -80,16 +80,17 @@ function Test-UnresolvedConflictVerificationFailure([string[]] $Jsonl) {
 }
 
 # Recognize tool/OS diagnostics, not ordinary authorization-test assertions.
-function Test-ImplementationInfrastructureDiagnostic([string] $Diagnostic) {
+function Test-ImplementationInfrastructureDiagnostic([string] $Diagnostic,[switch]$ExcludeDispatcherHints) {
     foreach ($line in ($Diagnostic -split '\r?\n')) {
         if ($line -match '(?i)\b(?:assert(?:ion|ed)?|expected|actual|should|test case)\b') { continue }
-        if ($line -match '(?i)\b(?:CreateProcessSecurityEnvironment|CreateProcessAsUserW|CreateProcessWithLogonW|0x800706D9|1101753|NU1301|ENETUNREACH|ECONNREFUSED|ETIMEDOUT)\b|sandbox (?:failed|is read-only|.*(?:preflight|probe).*(?:failed|denied))|cannot change sandbox permissions on resume|unsupported noninteractive approval|unable to load the service index|not logged in|is not recognized as the name of a cmdlet|pending (?:GitHub )?(?:publication|CI)|(?:GitHub )?CI .* (?:outstanding|not yet run)|publication.*dispatcher responsibility|^\s*(?:error:\s*)?(?:access (?:is )?denied|permission denied|authentication (?:failed|required)|command not found)(?:[.:!]|\s*$)') { return $true }
+        if ($line -match '(?i)\b(?:CreateProcessSecurityEnvironment|CreateProcessAsUserW|CreateProcessWithLogonW|0x800706D9|1101753|NU1301|ENETUNREACH|ECONNREFUSED|ETIMEDOUT)\b|sandbox (?:failed|is read-only|.*(?:preflight|probe).*(?:failed|denied))|cannot change sandbox permissions on resume|unsupported noninteractive approval|unable to load the service index|not logged in|is not recognized as the name of a cmdlet|^\s*(?:error:\s*)?(?:access (?:is )?denied|permission denied|authentication (?:failed|required)|command not found)(?:[.:!]|\s*$)') { return $true }
+        if (!$ExcludeDispatcherHints -and $line -match '(?i)pending (?:GitHub )?(?:publication|CI)|(?:GitHub )?CI .* (?:outstanding|not yet run)|publication.*dispatcher responsibility') {return $true}
     }
     return $false
 }
 
 # Only current terminal diagnostics and unresolved failed tool commands qualify.
-function Get-ImplementationFallbackReason([string] $Report, [string] $Failure) {
+function Get-ImplementationFallbackReason([string] $Report, [string] $Failure,[switch]$ExcludeDispatcherHints) {
     $lines = @(if ($Report -and (Test-Path -LiteralPath $Report)) { Get-Content -LiteralPath $Report })
     $verdict = if ($lines.Count) { [string]$lines[0] } else { '' }
     if ($verdict -ceq 'REVIEW') { return 'human-decision' }
@@ -124,7 +125,7 @@ function Get-ImplementationFallbackReason([string] $Report, [string] $Failure) {
     # An unrelated successful command must not suppress a current terminal error.
     # Exclude explicit historical recovery rather than discarding terminal evidence.
     if ($lines.Count -gt 1) { $evidence += @($lines | Select-Object -Skip 1 | Where-Object {$_ -notmatch '(?i)\b(?:resolved|recovered|succeeded|fixed)\b'}) }
-    if (Test-ImplementationInfrastructureDiagnostic ($evidence -join "`n")) { return 'infrastructure-or-verification' }
+    if (Test-ImplementationInfrastructureDiagnostic ($evidence -join "`n") -ExcludeDispatcherHints:$ExcludeDispatcherHints) { return 'infrastructure-or-verification' }
     if ($verdict -ceq 'REVIEW') { return 'human-decision' }
     if ($verdict -ceq 'NEEDS_CLOUD' -or $verdict -ceq 'CODE_FAILURE') { return 'substantive-code-failure' }
     if ($verdict -ceq 'COMPLETE' -and $jsonl -and (Test-UnresolvedLocalVerificationFailure $jsonl)) { return 'substantive-code-failure' }
@@ -134,7 +135,7 @@ function Get-ImplementationFallbackReason([string] $Report, [string] $Failure) {
 # Security evidence is not a fallback verdict. Retain every recorded denial,
 # even after a successful unrelated command or a later completed turn.
 function Test-SelfMaintenanceDenial([string]$Text) {
-    return ($Text -match '(?i)\b(?:sandbox|mxc)\b[^\r\n]*\b(?:denied|blocked|read.only|permission failure|access failure)\b|\b(?:denied|blocked)\b[^\r\n]*\b(?:sandbox|mxc)\b|\b(?:unauthorizedaccessexception|access (?:is )?denied|permission denied|access to (?:the )?path [^\r\n]+? is denied)\b') -or (Test-ImplementationInfrastructureDiagnostic $Text)
+    return ($Text -match '(?i)\b(?:sandbox|mxc)\b[^\r\n]*\b(?:denied|blocked|read.only|permission failure|access failure)\b|\b(?:denied|blocked)\b[^\r\n]*\b(?:sandbox|mxc)\b|\b(?:unauthorizedaccessexception|access (?:is )?denied|permission denied|access to (?:the )?path [^\r\n]+? is denied|CreateProcessSecurityEnvironment|CreateProcessAsUserW|CreateProcessWithLogonW|0x800706D9|1101753)\b|sandbox (?:failed|.*(?:preflight|probe).*(?:failed|denied))|cannot change sandbox permissions on resume|unsupported noninteractive approval') -or (Test-ImplementationInfrastructureDiagnostic $Text -ExcludeDispatcherHints)
 }
 function Test-SelfMaintenanceSuccessfulCommandDiagnostic([string]$Output) {
     # Remove terminal color escapes before recognizing a native diagnostic.
@@ -143,7 +144,7 @@ function Test-SelfMaintenanceSuccessfulCommandDiagnostic([string]$Output) {
     $clean=$Output -replace '\x1b\[[0-?]*[ -/]*[@-~]',''
     foreach ($line in ($clean -split '\r?\n')) {
         if ($line -match '(?i)^\s*(?:(?:Set-Content|Add-Content|Out-File|New-Item|Copy-Item|Move-Item|Remove-Item|Rename-Item|Clear-Content|Set-ItemProperty|Write-Error)\s*:\s*|(?:MethodInvocationException|UnauthorizedAccessException)\s*:\s*|(?:Error|fatal)\s*:\s*)(?:[^\r\n]*?\b(?:access to (?:the )?path [^\r\n]+? is denied|access (?:is )?denied|permission denied|unauthorizedaccessexception|sandbox[^\r\n]*denied|mxc[^\r\n]*denied)\b)' -or
-            $line -match '(?i)^\s*(?:MXC|Sandbox)\s+(?:denied|blocked)\b') {return $true}
+            $line -match '(?i)^\s*(?:MXC|Sandbox)\s+(?:denied|blocked)\b|^\s*(?:access (?:is )?denied|permission denied|access to (?:the )?path [^\r\n]+? is denied)[.!]?\s*$') {return $true}
     }
     return $false
 }
@@ -157,24 +158,45 @@ function Test-SelfMaintenanceEvidence([string]$Report,[string]$Failure) {
         }
     }
     $jsonl="$Report.jsonl"
-    if (!(Test-Path -LiteralPath $jsonl)) {return $false}
+    if (!(Test-Path -LiteralPath $jsonl -PathType Leaf)) {throw 'Missing agent evidence stream'}
+    $seenEvent=$false
+    $turnState='none'
+    $pending=[Collections.Generic.Dictionary[string,string]]::new([StringComparer]::Ordinal)
+    $completed=[Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
     foreach ($line in Get-Content -LiteralPath $jsonl -ErrorAction Stop) {
         if ([string]::IsNullOrWhiteSpace($line)) {continue}
         $event=$line | ConvertFrom-Json -NoEnumerate -ErrorAction Stop
         if ($event -isnot [pscustomobject] -or !$event.PSObject.Properties['type'] -or $event.type -isnot [string]) {throw 'Invalid agent evidence record'}
+        $seenEvent=$true
+        switch -CaseSensitive ($event.type) {
+            'turn.started' {if($turnState -ceq 'started' -or $pending.Count){throw 'Overlapping agent turns'};$turnState='started';$completed.Clear()}
+            'turn.completed' {if($turnState -cne 'started' -or $pending.Count){throw 'Turn completed without complete command evidence'};$turnState='completed'}
+            'turn.failed' {$turnState='failed'}
+        }
         if ($event.type -in 'error','turn.failed') {
             if ($event.PSObject.Properties['message'] -and (Test-SelfMaintenanceDenial ([string]$event.message))) {return $true}
             if ($event.PSObject.Properties['error'] -and $event.error -and $event.error.PSObject.Properties['message'] -and (Test-SelfMaintenanceDenial ([string]$event.error.message))) {return $true}
         }
-        if ($event.type -ne 'item.completed') {continue}
-        if (!$event.PSObject.Properties['item'] -or $event.item -isnot [pscustomobject] -or !$event.item.PSObject.Properties['type'] -or $event.item.type -isnot [string]) {throw 'Invalid completed agent evidence item'}
+        if ($event.type -cnotin 'item.started','item.completed') {continue}
+        if (!$event.PSObject.Properties['item'] -or $event.item -isnot [pscustomobject] -or !$event.item.PSObject.Properties['type'] -or $event.item.type -isnot [string]) {throw 'Invalid agent evidence item'}
         $item=$event.item
-        if ($item.type -ne 'command_execution') {continue}
-        if (!$item.PSObject.Properties['command'] -or $item.command -isnot [string] -or [string]::IsNullOrWhiteSpace($item.command) -or
+        if ($item.type -cne 'command_execution') {continue}
+        if ($turnState -cne 'started' -or !$item.PSObject.Properties['id'] -or $item.id -isnot [string] -or [string]::IsNullOrWhiteSpace($item.id) -or
+            !$item.PSObject.Properties['command'] -or $item.command -isnot [string] -or [string]::IsNullOrWhiteSpace($item.command)) {
+            throw 'Command evidence lacks an active turn, ID or command'
+        }
+        if ($event.type -ceq 'item.started') {
+            if ($pending.ContainsKey($item.id) -or $completed.Contains($item.id)) {throw 'Duplicate command start'}
+            $pending.Add($item.id,$item.command)
+            continue
+        }
+        if (!$pending.ContainsKey($item.id) -or $pending[$item.id] -cne $item.command -or
             !$item.PSObject.Properties['exit_code'] -or ($item.exit_code -isnot [int] -and $item.exit_code -isnot [long]) -or
             !$item.PSObject.Properties['aggregated_output'] -or $item.aggregated_output -isnot [string]) {
-            throw 'Completed command evidence lacks a valid command, exit code or output'
+            throw 'Completed command evidence lacks a matching start, valid exit code or output'
         }
+        [void]$pending.Remove($item.id)
+        [void]$completed.Add($item.id)
         if ($item.exit_code -ne 0) {
             if (Test-SelfMaintenanceDenial $item.aggregated_output) {return $true}
         } else {
@@ -184,6 +206,8 @@ function Test-SelfMaintenanceEvidence([string]$Report,[string]$Failure) {
             if (Test-SelfMaintenanceSuccessfulCommandDiagnostic $item.aggregated_output) {return $true}
         }
     }
+    if (!$seenEvent -or $pending.Count) {throw 'Empty evidence or unmatched command start'}
+    if (!$Failure -and $turnState -cne 'completed') {throw 'Agent returned without a completed turn'}
     return $false
 }
 function Assert-SelfMaintenanceAttemptResult([string]$VerifiedRoot,[string]$Sandbox,[string]$Report,[string]$Failure='') {
@@ -197,8 +221,8 @@ function Assert-SelfMaintenanceAttemptResult([string]$VerifiedRoot,[string]$Sand
         throw (New-SelfMaintenanceIsolationError 'Self-maintenance reported a sandbox or verification-environment failure; no automatic recovery.')
     }
 }
-function Test-ImplementationVerificationBlocked([string] $Report) {
-    return (Get-ImplementationFallbackReason $Report '') -in 'infrastructure-or-verification','substantive-code-failure'
+function Test-ImplementationVerificationBlocked([string] $Report,[switch]$ExcludeDispatcherHints) {
+    return (Get-ImplementationFallbackReason $Report '' -ExcludeDispatcherHints:$ExcludeDispatcherHints) -in 'infrastructure-or-verification','substantive-code-failure'
 }
 function Write-ImplementationAttemptMetric([string] $Report, [string] $Model, [string] $Reason) {
     $inputTokens = $cachedTokens = $outputTokens = 0L
@@ -255,13 +279,13 @@ function Invoke-PaidAgent($Settings,$Prompt,$Sandbox,[string]$Prefix,[string]$St
         }
     }
 }
-function Invoke-CloudImplementationFallback($Prompt) {
+function Invoke-CloudImplementationFallback($Prompt,[switch]$ExcludeDispatcherHints) {
     $task=$Prompt+[Environment]::NewLine+'A previous local model attempt was incomplete. Inspect all existing changes and verification failures. Correct or preserve prior work as appropriate; do not assume COMPLETE was accurate.'
     $report=Invoke-PaidAgent $cfg.codex.fallback $task 'workspace-write' 'implementation-cloud' 'implementation cloud fallback'
     $outcome=if (Test-Path -LiteralPath $report) { Get-Content -LiteralPath $report -TotalCount 1 }
     $model = if ($cfg.codex.fallback -and $cfg.codex.fallback.PSObject.Properties['model']) { [string]$cfg.codex.fallback.model } else { 'Codex' }
     Write-ImplementationAttemptMetric $report $model ([string]$outcome)
     if ($outcome -cnotin 'COMPLETE','REVIEW') { throw 'Codex fallback did not confirm task completion.' }
-    if ($outcome -ceq 'COMPLETE' -and (Test-ImplementationVerificationBlocked $report)) { throw 'Codex fallback claimed completion despite unresolved verification failure.' }
+    if ($outcome -ceq 'COMPLETE' -and (Test-ImplementationVerificationBlocked $report -ExcludeDispatcherHints:$ExcludeDispatcherHints)) { throw 'Codex fallback claimed completion despite unresolved verification failure.' }
     return [pscustomobject]@{Report=$report;Outcome=$outcome}
 }
