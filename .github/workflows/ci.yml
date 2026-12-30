@@ -7,16 +7,22 @@ on:
 permissions:
   contents: read
 jobs:
-  build:
-    name: build
+  regression:
+    name: Regression (${{ matrix.group }})
     runs-on: windows-latest
-    timeout-minutes: 60
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        group: [integration, implementation-base, merge-conflict, remaining]
     steps:
       - name: Checkout repository
         uses: actions/checkout@v6
         with:
           persist-credentials: false
       - name: Validate PowerShell and run mock regression suite
+        env:
+          REGRESSION_GROUP: ${{ matrix.group }}
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
@@ -29,10 +35,38 @@ jobs:
             [void][System.Management.Automation.Language.Parser]::ParseFile($script.FullName, [ref]$tokens, [ref]$errors)
             if ($errors.Count) { throw "PowerShell syntax check failed: $($script.Name)" }
           }
-          $tests = @(Get-ChildItem tests -File -Filter '*.ps1' | Sort-Object Name)
+          $allTests = @(Get-ChildItem tests -File -Filter '*.ps1' | Sort-Object Name)
+          $dedicated = @('integration', 'implementation-base', 'merge-conflict')
+          if ($env:REGRESSION_GROUP -ceq 'remaining') {
+            $tests = @($allTests | Where-Object { $_.BaseName -cnotin $dedicated })
+          } elseif ($env:REGRESSION_GROUP -cin $dedicated) {
+            $tests = @($allTests | Where-Object { $_.BaseName -ceq $env:REGRESSION_GROUP })
+            if ($tests.Count -ne 1) { throw 'Dedicated regression script missing or ambiguous.' }
+          } else {
+            throw 'Unknown regression group.'
+          }
           if (!$tests.Count) { throw 'No regression tests found.' }
           foreach ($test in $tests) {
             Write-Host "Running $($test.Name)"
             & pwsh -NoProfile -NonInteractive -File $test.FullName
             if ($LASTEXITCODE -ne 0) { throw "Regression failed: $($test.Name) (exit $LASTEXITCODE)" }
           }
+
+  build:
+    # Preserve the existing required branch-protection check. A skipped,
+    # cancelled, or failed matrix member cannot yield a successful gate.
+    name: build
+    runs-on: windows-latest
+    timeout-minutes: 5
+    needs: regression
+    if: ${{ always() }}
+    steps:
+      - name: Require every regression group to succeed
+        shell: pwsh
+        env:
+          REGRESSION_RESULT: ${{ needs.regression.result }}
+        run: |
+          if ($env:REGRESSION_RESULT -cne 'success') {
+            throw "Regression groups did not all succeed: $env:REGRESSION_RESULT"
+          }
+          Write-Host 'All regression groups passed.'
