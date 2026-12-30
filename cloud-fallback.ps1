@@ -89,10 +89,10 @@ function Test-ImplementationInfrastructureDiagnostic([string] $Diagnostic) {
 }
 
 # Only current terminal diagnostics and unresolved failed tool commands qualify.
-function Get-ImplementationFallbackReason([string] $Report, [string] $Failure,[switch]$SelfMaintenanceBoundary) {
+function Get-ImplementationFallbackReason([string] $Report, [string] $Failure) {
     $lines = @(if ($Report -and (Test-Path -LiteralPath $Report)) { Get-Content -LiteralPath $Report })
     $verdict = if ($lines.Count) { [string]$lines[0] } else { '' }
-    if ($verdict -ceq 'REVIEW' -and !$SelfMaintenanceBoundary) { return 'human-decision' }
+    if ($verdict -ceq 'REVIEW') { return 'human-decision' }
     if ($verdict -ceq 'INFRASTRUCTURE') { return 'infrastructure-or-verification' }
     $evidence = @($Failure)
     # A nonzero agent process can report launch/permission failures exclusively on stderr.
@@ -125,30 +125,52 @@ function Get-ImplementationFallbackReason([string] $Report, [string] $Failure,[s
     # Exclude explicit historical recovery rather than discarding terminal evidence.
     if ($lines.Count -gt 1) { $evidence += @($lines | Select-Object -Skip 1 | Where-Object {$_ -notmatch '(?i)\b(?:resolved|recovered|succeeded|fixed)\b'}) }
     if (Test-ImplementationInfrastructureDiagnostic ($evidence -join "`n")) { return 'infrastructure-or-verification' }
-    if ($SelfMaintenanceBoundary) {
-        # Retain complete report lines in the boundary decision: evidence of a
-        # successful read or prior test must not erase a denial in that sentence.
-        $boundaryEvidence=@($evidence)+@($lines | Select-Object -Skip 1)
-        foreach ($line in (($boundaryEvidence -join "`n") -split '\r?\n')) {
-            if ($line -match '(?i)\b(?:sandbox|mxc)\b[^\r\n]*\b(?:denied|blocked|read.only|permission failure|access failure)\b|\b(?:denied|blocked)\b[^\r\n]*\b(?:sandbox|mxc)\b') {return 'infrastructure-or-verification'}
-        }
-    }
     if ($verdict -ceq 'REVIEW') { return 'human-decision' }
     if ($verdict -ceq 'NEEDS_CLOUD' -or $verdict -ceq 'CODE_FAILURE') { return 'substantive-code-failure' }
     if ($verdict -ceq 'COMPLETE' -and $jsonl -and (Test-UnresolvedLocalVerificationFailure $jsonl)) { return 'substantive-code-failure' }
     return 'unknown-incomplete'
 }
 
-function Assert-SelfMaintenanceAttemptResult([string]$VerifiedRoot,[string]$Sandbox,[string]$Report) {
+# Security evidence is not a fallback verdict. Retain every recorded denial,
+# even after a successful unrelated command or a later completed turn.
+function Test-SelfMaintenanceDenial([string]$Text) {
+    return ($Text -match '(?i)\b(?:sandbox|mxc)\b[^\r\n]*\b(?:denied|blocked|read.only|permission failure|access failure)\b|\b(?:denied|blocked)\b[^\r\n]*\b(?:sandbox|mxc)\b|\b(?:unauthorizedaccessexception|access (?:is )?denied|permission denied|access to (?:the )?path [^\r\n]+? is denied)\b') -or (Test-ImplementationInfrastructureDiagnostic $Text)
+}
+function Test-SelfMaintenanceEvidence([string]$Report,[string]$Failure) {
+    if (Test-SelfMaintenanceDenial $Failure) {return $true}
+    foreach ($path in @($Report,"$Report.stderr")) {
+        if ($path -and (Test-Path -LiteralPath $path)) {
+            foreach ($line in Get-Content -LiteralPath $path -ErrorAction Stop) {
+                if ((Test-SelfMaintenanceDenial $line) -or $line -ceq 'INFRASTRUCTURE') {return $true}
+            }
+        }
+    }
+    $jsonl="$Report.jsonl"
+    if (!(Test-Path -LiteralPath $jsonl)) {return $false}
+    foreach ($line in Get-Content -LiteralPath $jsonl -ErrorAction Stop) {
+        if ([string]::IsNullOrWhiteSpace($line)) {continue}
+        $event=$line | ConvertFrom-Json -NoEnumerate -ErrorAction Stop
+        if ($event -isnot [pscustomobject] -or !$event.PSObject.Properties['type'] -or $event.type -isnot [string]) {throw 'Invalid agent evidence record'}
+        if ($event.type -in 'error','turn.failed') {
+            if ($event.PSObject.Properties['message'] -and (Test-SelfMaintenanceDenial ([string]$event.message))) {return $true}
+            if ($event.PSObject.Properties['error'] -and $event.error -and $event.error.PSObject.Properties['message'] -and (Test-SelfMaintenanceDenial ([string]$event.error.message))) {return $true}
+        }
+        if ($event.type -eq 'item.completed' -and $event.PSObject.Properties['item'] -and $event.item -and $event.item.PSObject.Properties['type'] -and $event.item.type -eq 'command_execution' -and $event.item.PSObject.Properties['aggregated_output']) {
+            # Inspect output, never the command source. Windows nonterminating
+            # write errors may appear even when the process exits zero.
+            if (Test-SelfMaintenanceDenial ([string]$event.item.aggregated_output)) {return $true}
+        }
+    }
+    return $false
+}
+function Assert-SelfMaintenanceAttemptResult([string]$VerifiedRoot,[string]$Sandbox,[string]$Report,[string]$Failure='') {
     if (!$VerifiedRoot -or $Sandbox -ne 'workspace-write') {return}
-    # Do not start another model to diagnose a self-maintenance boundary denial
-    # or when interrupted output capture cannot establish the diagnostic result.
     if ($Report -and (Test-Path -LiteralPath "$Report.jsonl.incomplete")) {
         throw (New-SelfMaintenanceIsolationError 'Self-maintenance agent output capture was incomplete; no automatic recovery.')
     }
-    try {$reason=Get-ImplementationFallbackReason $Report '' -SelfMaintenanceBoundary}
+    try {$denial=Test-SelfMaintenanceEvidence $Report $Failure}
     catch {throw (New-SelfMaintenanceIsolationError 'Self-maintenance attempt diagnostics could not be verified.')}
-    if ($reason -eq 'infrastructure-or-verification') {
+    if ($denial) {
         throw (New-SelfMaintenanceIsolationError 'Self-maintenance reported a sandbox or verification-environment failure; no automatic recovery.')
     }
 }

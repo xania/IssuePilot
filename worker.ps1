@@ -36,10 +36,14 @@ function Invoke-Codex($Settings,$PromptText,$Sandbox,$OutputFile) {
     }
     # All process outcomes (success, failure, interruption, cleanup failure)
     # cross this single boundary before the dispatcher can interpret them.
+    $failureDiagnostic=''
     try {
         Invoke-CodexProcess $Settings $PromptText $Sandbox $OutputFile
+    } catch {
+        $failureDiagnostic=$_.Exception.Message
+        throw
     } finally {
-        Assert-SelfMaintenanceAttemptResult $selfMaintenanceRoot $Sandbox $OutputFile
+        Assert-SelfMaintenanceAttemptResult $selfMaintenanceRoot $Sandbox $OutputFile $failureDiagnostic
     }
 }
 function Invoke-CodexProcess($Settings,$PromptText,$Sandbox,$OutputFile) {

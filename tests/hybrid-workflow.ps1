@@ -90,7 +90,7 @@ function Invoke-Codex($Settings,$PromptText,$Sandbox,$OutputFile) {
     if ($key -eq 'self-maintenance-fallback' -and ($PromptText -notmatch 'including candidate worker.ps1' -or $PromptText -notmatch 'Never modify the live installation' -or $PromptText -match 'Do not change the worker')) { throw 'Self-maintenance scope lost in implementation or fallback' }
     if ($key -eq 'ordinary-restriction' -and $PromptText -notmatch 'Do not change the worker') { throw 'Ordinary restriction lost' }
     $script:calls+= "$selectedProvider/$Sandbox"
-    if ($key -eq 'self-maintenance-quota-denial') {
+    if ($key -eq 'self-maintenance-quota-denial' -or $key -like 'self-maintenance-evidence-*') {
         Invoke-VerifiedCodexFixture $Settings $PromptText $Sandbox $OutputFile
     }
     if ($selectedProvider -eq 'Codex' -and $script:quotaOnce) {
@@ -167,10 +167,34 @@ try {
         $state=$root;$baseSha="fixture";$worktree=$root
         function Assert-SelfMaintenanceAgentPreflight {}
         function Invoke-CodexProcess($Settings,$PromptText,$Sandbox,$OutputFile) {
+            if($key -like 'self-maintenance-evidence-*'){
+                $verdict=$key.Split('-')[-1]
+                $verdict|Set-Content $OutputFile
+                if($key -like '*-native-*'){
+                    @{type='item.completed';item=@{type='command_execution';command='Set-Content fixture';exit_code=1;aggregated_output="Set-Content: Access to the path 'C:\candidate\worker.ps1' is denied."}}|ConvertTo-Json -Compress|Set-Content "$OutputFile.jsonl"
+                    @{type='item.completed';item=@{type='command_execution';command='Set-Content fixture';exit_code=0;aggregated_output='Retried command'}}|ConvertTo-Json -Compress|Add-Content "$OutputFile.jsonl"
+                } elseif($key -like '*-stderr-*'){
+                    'MXC denied write.'|Set-Content "$OutputFile.stderr"
+                    1..100|ForEach-Object {"Unrelated diagnostic $_"}|Add-Content "$OutputFile.stderr"
+                } elseif($key -like '*-exception-*'){
+                    throw [UnauthorizedAccessException]::new("Access to the path 'C:\candidate\worker.ps1' is denied.")
+                } else {
+                    '{not-json'|Set-Content "$OutputFile.jsonl"
+                }
+                return
+            }
             'MXC denied the requested write before an external quota pause.'|Set-Content "$OutputFile.stderr"
             $e=[InvalidOperationException]::new('Mock external quota pause')
             $e.Data['test-quota']=$true
             throw $e
+        }
+        foreach($evidence in 'native','stderr','exception','malformed'){
+            foreach($verdict in 'CODE_FAILURE','REVIEW'){
+                Reset-Test "self-maintenance-evidence-$evidence-$verdict"
+                $held=$false
+                try {. $implementation} catch {if(!(Test-SelfMaintenanceIsolationError $_)){throw};$held=$true}
+                if(!$held -or $calls.Count -ne 1 -or $saved -or (Test-Path $cloudFallbackMarker)){throw "Central verification lost $evidence evidence for $verdict"}
+            }
         }
         Reset-Test 'self-maintenance-quota-denial'
         $held=$false
