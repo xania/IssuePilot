@@ -265,7 +265,15 @@ function Test-PathContainedIn([string]$Path,[string]$Root) {
     $rootFull=[IO.Path]::GetFullPath($Root).TrimEnd([IO.Path]::DirectorySeparatorChar)
     return ($pathFull -ieq $rootFull -or $pathFull.StartsWith($rootFull+[IO.Path]::DirectorySeparatorChar,[StringComparison]::OrdinalIgnoreCase))
 }
-function Assert-SelfMaintenanceGitHooks([string]$Path,[string]$Candidate) {
+function Assert-SelfMaintenanceGitExecution([string]$Path,[string]$Candidate) {
+    # A custom filesystem monitor is an executable hook separate from hooksPath.
+    # Self-maintenance requires it to be absent or explicitly disabled, rather
+    # than execute unverified commands during trusted index operations.
+    $monitor=@(git -C $Path config --get core.fsmonitor)
+    $monitorExit=$LASTEXITCODE
+    if ($monitorExit -notin 0,1 -or ($monitorExit -eq 0 -and ($monitor.Count -ne 1 -or $monitor[0] -ine 'false'))) {
+        throw 'Self-maintenance cannot verify an enabled Git filesystem monitor.'
+    }
     # Git resolves relative hooks paths differently depending on the command.
     # Refuse relative overrides rather than guessing their execution location.
     $configured=@(git -C $Path config --type=path --get core.hooksPath)
@@ -336,8 +344,8 @@ function Get-VerifiedSelfMaintenanceRoot($Config,[string]$Repository,[int]$Issue
     }
     Assert-SelfMaintenanceRemote $checkoutPath $Repository
     Assert-SelfMaintenanceRemote $rootPath $Repository
-    Assert-SelfMaintenanceGitHooks $checkoutPath $rootPath
-    Assert-SelfMaintenanceGitHooks $rootPath $rootPath
+    Assert-SelfMaintenanceGitExecution $checkoutPath $rootPath
+    Assert-SelfMaintenanceGitExecution $rootPath $rootPath
     Assert-PlainCandidateTree $rootPath -CandidateRoot
     return $rootPath
 }
@@ -401,7 +409,7 @@ function Assert-SelfMaintenanceLocationBeforeOpen($Config,[string]$Repository,[i
     $null=Get-PlainAbsolutePath $Checkout
     $null=Get-PlainAbsolutePath $Installation
     Assert-SelfMaintenanceRemote $Checkout $Repository
-    Assert-SelfMaintenanceGitHooks $Checkout $expected
+    Assert-SelfMaintenanceGitExecution $Checkout $expected
     if ($cursor -ceq $expected) {
         $null=Get-VerifiedSelfMaintenanceRoot $Config $Repository $IssueNumber $StateDirectory $Candidate $Checkout $Installation $VerifiedBase
     } else {

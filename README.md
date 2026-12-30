@@ -137,6 +137,8 @@ Strict Windows MXC, verified repository/branch identity and non-linked
 candidate paths are required. Effective Git hook directories must be
 verifiable, plain, and disjoint from the writable candidate; relative hook
 overrides or overlapping/linked hook locations are rejected, not disabled.
+An enabled Git filesystem monitor is also held for human review, rather than
+executing an unverified monitor command. The monitor must be unset or false.
 Before a workspace-write model invocation,
 a no-model sandbox probe must demonstrate allowed candidate writes and denied
 writes to a disposable file outside the candidate. It never touches live

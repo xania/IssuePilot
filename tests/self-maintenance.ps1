@@ -181,6 +181,33 @@ try {
             $null=Invoke-Checked git @('-C',$candidate,'config','--worktree','--unset','core.hooksPath')
             Remove-Item -LiteralPath $linkedHooks -Force
         }
+        $monitor=Join-Path $hooks 'fsmonitor'
+        $monitorSentinel=Join-Path $run 'fsmonitor-executed'
+        $monitorTarget=$monitorSentinel.Replace('\','/')
+        [IO.File]::WriteAllText($monitor,("#!/bin/sh`n" + "echo unexpected > '$monitorTarget'`nexit 1`n"))
+        $null=Invoke-Checked git @('-C',$candidate,'config','--worktree','core.fsmonitor',$monitor)
+        try {
+            Assert-Rejected {Assert-SelfMaintenanceLocationBeforeOpen $config 'xania/IssuePilot' 11 $state $candidate $live $live $baseSha}
+            Assert-Rejected {Get-VerifiedSelfMaintenanceRoot $config 'xania/IssuePilot' 11 $state $candidate $live $live $baseSha}
+            Assert-Rejected {Assert-SelfMaintenanceAgentPreflight $config 'xania/IssuePilot' 11 $state $candidate $live $live $baseSha $verified $run 'Codex'}
+            & {
+                $cfg=$config;$repo='xania/IssuePilot';$n=11;$worktree=$candidate;$local=$live;$selfMaintenanceRoot=$verified;$branch='readypilot/issue-11'
+                $held=$false
+                try {Save-IssueChanges 'Must not execute monitor'} catch {if(!(Test-SelfMaintenanceIsolationError $_)){throw};$held=$true}
+                if(!$held -or (Test-Path $monitorSentinel)){throw 'Unverified filesystem monitor reached staging'}
+            }
+        } finally {$null=Invoke-Checked git @('-C',$candidate,'config','--worktree','--unset','core.fsmonitor')}
+        # Do not inspect the index until the unsafe monitor has been removed.
+        if((Test-Path $monitorSentinel) -or (Invoke-Checked git @('-C',$candidate,'diff','--cached','--name-only')).Trim()){throw 'Candidate monitor reached execution or staging'}
+        $null=Invoke-Checked git @('-C',$candidate,'config','--worktree','core.fsmonitor','candidate-hooks/fsmonitor')
+        try {Assert-Rejected {Get-VerifiedSelfMaintenanceRoot $config 'xania/IssuePilot' 11 $state $candidate $live $live $baseSha}}
+        finally {$null=Invoke-Checked git @('-C',$candidate,'config','--worktree','--unset','core.fsmonitor')}
+        $null=Invoke-Checked git @('-C',$live,'config','core.fsmonitor',$monitor)
+        try {Assert-Rejected {Assert-SelfMaintenanceLocationBeforeOpen $config 'xania/IssuePilot' 11 $state $candidate $live $live $baseSha}}
+        finally {$null=Invoke-Checked git @('-C',$live,'config','--unset','core.fsmonitor')}
+        $null=Invoke-Checked git @('-C',$candidate,'config','--worktree','core.fsmonitor','false')
+        try {$null=Get-VerifiedSelfMaintenanceRoot $config 'xania/IssuePilot' 11 $state $candidate $live $live $baseSha}
+        finally {$null=Invoke-Checked git @('-C',$candidate,'config','--worktree','--unset','core.fsmonitor')}
         $hookResolved=[IO.Path]::GetFullPath($hooks)
         if(!$hookResolved.StartsWith($candidate+[IO.Path]::DirectorySeparatorChar,[StringComparison]::OrdinalIgnoreCase)){throw 'Invalid fixture cleanup'}
         Remove-Item -LiteralPath $hookResolved -Recurse -Force
