@@ -2,6 +2,7 @@ $ErrorActionPreference='Stop'
 Set-StrictMode -Version Latest
 . (Join-Path $PSScriptRoot '../workspace.ps1')
 . (Join-Path $PSScriptRoot '../cloud-fallback.ps1')
+. (Join-Path $PSScriptRoot '../handoff.ps1')
 $tokens=$null;$errors=$null
 $ast=[System.Management.Automation.Language.Parser]::ParseFile((Join-Path $PSScriptRoot '../common.ps1'),[ref]$tokens,[ref]$errors)
 foreach($name in 'Get-ConfiguredWindowsSandbox','Get-GitHubRepository','Get-WindowsSandboxArguments','Get-Key','Get-JobKind'){

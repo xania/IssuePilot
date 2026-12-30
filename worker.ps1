@@ -304,6 +304,17 @@ try {
         $freshKind=Get-JobKind $issue $repo
         if ($freshKind -ne $kind -or (Test-Blocked $issue $repo)) { return }
     }
+    # Reconcile records under the issue lock, before claiming or starting any model.
+    if ($kind -in 'implement','recover','repair','repair-recover') {
+        $handoffsVerified=$false
+        try {$handoffsVerified=Reconcile-PendingHandoffs -Resume:($kind -in 'recover','repair-recover')}
+        catch {Write-LocalCleanupWarning 'Handoff metadata could not be verified.'}
+        if(!$handoffsVerified) {
+            'Manual reconciliation required; no automatic repair or triage.'|Set-Content -LiteralPath (Join-Path $locks "$key.handoff-hold") -ErrorAction Stop
+            Request-Human 'Handoff evidence is stale, missing or ambiguous; inspect the retained local and remote records before requeueing.'
+            return
+        }
+    }
     # Determine provider readiness before claiming issue, recovery markers or handoffs.
     # Only the recover path can retain a previously queued cloud fallback. Corrections
     # and error repairs always use the configured implementation provider.
@@ -328,7 +339,6 @@ try {
         return
     }
     if ($kind -in 'implement','repair') { Remove-Item -LiteralPath $cloudFallbackMarker -ErrorAction SilentlyContinue }
-    if ($kind -eq 'implement') { Remove-Item -LiteralPath (Get-HybridRecordPath 'error-repair') -ErrorAction SilentlyContinue }
     if ($kind -notin 'review','cloud-review') {
         @{pid=$PID;started=(Get-Process -Id $PID).StartTime.ToUniversalTime().Ticks} | ConvertTo-Json | Set-Content $marker
         Set-IssueStatus $labels.inProgress '1D76DB'
@@ -372,7 +382,16 @@ try {
         }
         $errorRepairPrompt = ''
         if ($kind -in 'repair','repair-recover') {
-            try { $errorRepairPrompt = Get-ErrorRepairPrompt } catch { Add-Content -LiteralPath $script:LogFile -Value "Error handoff could not be verified: $_"; Request-Human 'The error-repair handoff is missing or stale; verify the issue comment and current PR.'; return }
+            try { $errorRepairPrompt = Get-ErrorRepairPrompt } catch {
+                Add-Content -LiteralPath $script:LogFile -Value "Error handoff could not be verified: $_"
+                $record=Read-HybridRecord 'error-repair'
+                if($record){$record.state='blocked';$record|Add-Member NoteProperty reconciledState 'claim-failed' -Force;Write-HybridRecord 'error-repair' $record}
+                'Repair claim failed; manual reconciliation required.'|Set-Content -LiteralPath (Join-Path $locks "$key.handoff-hold") -ErrorAction Stop
+                $worktree=$null
+                try {Complete-AgentHandoffs 'blocked'} catch {Write-LocalCleanupWarning 'Could not flag failed repair handoff.'}
+                Request-Human 'The error-repair handoff is missing or stale; verify the issue comment and current PR.'
+                return
+            }
         }
         . "$PSScriptRoot/implementation.ps1"
         if ($kind -in 'repair','repair-recover') {
@@ -444,6 +463,15 @@ try {
     if ($selfMaintenanceRoot -and $worktree -and !(Test-SelfMaintenanceIsolationError $failure)) {
         try { Assert-SelfMaintenanceCandidateIdentity $cfg $repo $n $state $worktree $local $PSScriptRoot $baseSha $selfMaintenanceRoot }
         catch { $failure = $_ }
+    }
+    if (Test-HandoffVerificationError $failure) {
+        $worktree=$null
+        'Correction claim failed; manual reconciliation required.'|Set-Content -LiteralPath (Join-Path $locks "$key.handoff-hold") -ErrorAction Stop
+        $record=Read-HybridRecord 'correction'
+        if($record){$record|Add-Member NoteProperty state 'blocked' -Force;$record|Add-Member NoteProperty reconciledState 'claim-failed' -Force;Write-HybridRecord 'correction' $record}
+        try {Complete-AgentHandoffs 'blocked'} catch {Write-LocalCleanupWarning 'Could not flag failed correction handoff.'}
+        Request-Human $failure.Exception.Message
+        return
     }
     if (Test-SelfMaintenanceIsolationError $failure) {
         # Do not stage, commit or remove an unverified path, nor queue a paid retry.

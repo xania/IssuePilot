@@ -1,4 +1,5 @@
 . "$PSScriptRoot/native.ps1"
+. "$PSScriptRoot/handoff.ps1"
 function Get-ConfiguredWindowsSandbox($Config) {
     if (!$Config.PSObject.Properties['windowsSandbox'] -or $null -eq $Config.windowsSandbox) { return '' }
     if ($Config.windowsSandbox -isnot [string] -or $Config.windowsSandbox -cnotin 'mxc','elevated') {
@@ -412,12 +413,25 @@ function Test-RecordedProcess($Path) {
     $process = Get-Process -Id $owner.pid -ErrorAction SilentlyContinue
     return ($process -and $process.StartTime.ToUniversalTime().Ticks -eq $owner.started)
 }
-function Test-PendingErrorRepair([string]$Key) {
+function Test-PendingErrorRepair([string]$Key,[string]$Repository,[int]$IssueNumber,[switch]$Resume) {
     $path=Join-Path $locks "$Key.error-repair.json"
-    if(Test-Path -LiteralPath $path) {
-        try { return ((Get-Content -LiteralPath $path -Raw|ConvertFrom-Json).state -eq 'pending') } catch { return $false }
-    }
-    return $false
+    if(!(Test-Path -LiteralPath $path)){return $false}
+    try {
+        $record=Get-Content -LiteralPath $path -Raw|ConvertFrom-Json -ErrorAction Stop
+        if($record.state -ne 'pending'){return $false}
+        $current=Get-OpenPR $Repository $IssueNumber
+        $disposition=Get-AgentHandoffRecordDisposition $record 'error-repair' $Repository $IssueNumber $current -Resume:$Resume
+        if($disposition -in 'stale','done','blocked'){
+            $correctionPath=Join-Path $locks "$Key.correction.json"
+            if(Test-Path -LiteralPath $correctionPath){
+                $correction=Get-Content -LiteralPath $correctionPath -Raw|ConvertFrom-Json -ErrorAction Stop
+                if((Get-AgentHandoffRecordDisposition $correction 'review-correction' $Repository $IssueNumber $current -Resume:$Resume) -eq 'current'){return $false}
+            }
+        }
+        # Invalid/stale records without a verified replacement route to the
+        # locked worker for explicit reconciliation, never ordinary implementation.
+        return $true
+    } catch {return $true}
 }
 function Get-JobPriority([string]$Kind) {
     switch ($Kind) { 'triage' { return -3 }; 'repair' { return -2 }; 'repair-recover' { return -2 }; 'merge-conflict' { return -1.5 }; 'cloud-review' {return -1}; 'review' {return 0}; default { return 1 } }
@@ -469,18 +483,18 @@ function Get-JobKind($Item,$Name) {
     $key = Get-Key $Name $Item.number
     if ($Item.state -ne 'open') { return }
     # A terminal local safety hold takes priority over stale remote labels.
-    if (Test-Path -LiteralPath (Join-Path $locks "$key.isolation-hold")) { return }
+    if ((Test-Path -LiteralPath (Join-Path $locks "$key.isolation-hold")) -or (Test-Path -LiteralPath (Join-Path $locks "$key.handoff-hold"))) { return }
     if (Test-RecordedProcess (Join-Path $locks "$key.agent")) { return }
     if ($names -contains $labels.error -and (Get-Variable -Name AllowErrorTriage -ValueOnly -ErrorAction SilentlyContinue)) { return 'triage' }
     if ($names -contains $labels.inProgress) {
         $marker = Join-Path $locks "$key.running"
         if (!(Test-Path -LiteralPath $marker)) { return }
         if (Test-RecordedProcess $marker) { return }
-        if (Test-PendingErrorRepair $key) { return 'repair-recover' }
+        if (Test-PendingErrorRepair $key $Name $Item.number -Resume) { return 'repair-recover' }
         return 'recover'
     }
     if ($names -contains $labels.implement -and $names -notcontains $labels.review -and $names -notcontains $labels.human) {
-        if (Test-PendingErrorRepair $key) { return 'repair' }
+        if (Test-PendingErrorRepair $key $Name $Item.number) { return 'repair' }
         if (Test-ManagedIntegrationCandidate (Get-OpenPR $Name $Item.number) $Item.number $Name) { return 'merge-conflict' }
         return 'implement'
     }
