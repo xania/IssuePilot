@@ -1,0 +1,61 @@
+
+# Real disposable repository and actual dispatcher, with mocked GitHub and
+# model. A separate fixture process completes CI after code approval.
+$ErrorActionPreference='Stop'
+$env:FIXTURE=Join-Path ([IO.Path]::GetTempPath()) ('issuepilot-parallel-test-'+[guid]::NewGuid().ToString('N'))
+$dir=$env:FIXTURE
+$env:REAL_GIT=(Get-Command git -CommandType Application|Select-Object -First 1).Source
+$env:PATH="$PSScriptRoot/fixtures"+[IO.Path]::PathSeparator+$env:PATH
+$env:GIT_AUTHOR_NAME=$env:GIT_COMMITTER_NAME='Test'
+$env:GIT_AUTHOR_EMAIL=$env:GIT_COMMITTER_EMAIL='test@example.invalid'
+$null=New-Item -ItemType Directory $dir
+$fixture=(New-Item -ItemType Directory "$dir/dispatcher").FullName
+Copy-Item "$PSScriptRoot/../*.ps1","$PSScriptRoot/../coding-standards.json" $fixture
+$common="$fixture/common.ps1"
+$s=Get-Content $common -Raw
+$s.Replace('([Environment]::GetFolderPath(''LocalApplicationData''))','(Join-Path $env:FIXTURE appdata)')|Set-Content $common
+$cfg=Get-Content "$PSScriptRoot/../implement.example.json" -Raw|ConvertFrom-Json
+$cfg.provider='Codex';$cfg.owners=@('fixture');$cfg.cloneRoot="$dir/clones";$cfg.stateDirectory="$dir/state";$cfg.codex.executable="$PSScriptRoot/fixtures/agent-mock.ps1"
+$cfg.cloudFallback=$false;$cfg.hybridReview=$true;$cfg.errorTriage=$false;$cfg.autoMerge=$true
+$cfg|ConvertTo-Json -Depth 9|Set-Content "$dir/config.json"
+function G([string[]]$Arguments){$o=& $env:REAL_GIT @Arguments;if($LASTEXITCODE){throw 'Fixture Git command failed'};return $o}
+function Assert-True($Condition,$Message){if(!$Condition){throw $Message}}
+try {
+    G @('init','-q','-b','main',"$dir/source")
+    G @('-C',"$dir/source",'commit','-qm','initial','--allow-empty')
+    G @('clone','-q','--bare',"$dir/source","$dir/remote")
+    'implement'|Set-Content "$dir/33"
+    'pending'|Set-Content "$dir/checks33"
+    Push-Location $dir
+    try {
+        & "$fixture/implement.ps1" -ConfigPath "$dir/config.json" -Repo fixture/project -Mode Implement -IssueNumber 33
+        Assert-True ((Get-Content "$dir/33") -ceq 'agent-review') 'Implementation did not queue review'
+        $head=G @('-C',"$dir/remote",'rev-parse','refs/heads/readypilot/issue-33')
+        $job=Start-Job -ArgumentList $dir -ScriptBlock {
+            param($Directory)
+            $deadline=[datetime]::UtcNow.AddSeconds(90)
+            while(!(Test-Path "$Directory/pending33")){
+                if([datetime]::UtcNow -gt $deadline){throw 'No CI check after review approval'}
+                Start-Sleep -Milliseconds 100
+            }
+            if(Test-Path "$Directory/merged33"){throw 'Merged before CI passed'}
+            if((Get-Content "$Directory/33") -ne 'agent-approved'){throw 'Pending CI did not retain approval'}
+            'passed'|Set-Content "$Directory/checks33"
+        }
+        try {
+            & "$fixture/implement.ps1" -ConfigPath "$dir/config.json" -Repo fixture/project -Mode Review -IssueNumber 33
+            $job|Wait-Job -Timeout 5|Out-Null
+            if($job.State -ne 'Completed'){throw 'CI fixture did not complete'}
+            Receive-Job $job -ErrorAction Stop
+        } finally {$job|Remove-Job -Force}
+        Assert-True ((Get-Content "$dir/33") -ceq 'closed') 'CI gate did not merge same reviewed head'
+        Assert-True ((Get-Content "$dir/merged33") -ceq $head) 'Wrong head merged'
+        Assert-True ((@(Get-Content "$dir/codex33") -join ',') -ceq 'implementation,review') 'CI-only gate invoked another agent'
+        Assert-True ((Get-Content "$dir/required33" -Tail 1) -ceq $head) 'Required CI not checked on merged head'
+        'PASS: independent review starts while CI pending; stored approval survives, status-only gate merges same head without re-review'
+    } finally {Pop-Location}
+} finally {
+    $full=[IO.Path]::GetFullPath($dir)
+    $temp=[IO.Path]::GetFullPath([IO.Path]::GetTempPath()).TrimEnd([IO.Path]::DirectorySeparatorChar)+[IO.Path]::DirectorySeparatorChar
+    if($full.StartsWith($temp,[StringComparison]::OrdinalIgnoreCase) -and [IO.Path]::GetFileName($full) -match '^issuepilot-parallel-test-[a-f0-9]{32}$'){Remove-Item -LiteralPath $full -Recurse -Force}
+}

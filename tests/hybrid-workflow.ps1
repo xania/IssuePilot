@@ -14,6 +14,13 @@ foreach ($status in 'REVIEW','NEEDS_CLOUD','COMPLETE','CHANGES_REQUESTED','HUMAN
 . (Join-Path $PSScriptRoot '../cloud-fallback.ps1')
 . (Join-Path $PSScriptRoot '../native.ps1')
 . (Join-Path $PSScriptRoot '../hybrid-review.ps1')
+# Load only read-only approval helpers; common.ps1 otherwise initializes live state.
+$commonAst=[Management.Automation.Language.Parser]::ParseFile((Join-Path $PSScriptRoot '../common.ps1'),[ref]$null,[ref]$null)
+foreach($name in 'Read-CiReviewApproval','Test-CiReviewApproval','Move-StateFileWithRetry'){
+    $definition=$commonAst.Find({param($node) $node -is [Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -eq $name},$true)
+    . ([scriptblock]::Create($definition.Extent.Text))
+}
+
 . (Join-Path $PSScriptRoot '../error-triage.ps1')
 $temp=[IO.Path]::GetFullPath([IO.Path]::GetTempPath()).TrimEnd([IO.Path]::DirectorySeparatorChar)+[IO.Path]::DirectorySeparatorChar
 $root=(New-Item -ItemType Directory -Path (Join-Path $temp ('issuepilot-hybrid-test-'+[guid]::NewGuid().ToString('N')))).FullName
@@ -24,7 +31,7 @@ $n=36
 $branch='readypilot/issue-36'
 $pr=[pscustomobject]@{number=44;url='https://example.invalid/pr/44';headRefOid='head';baseRefName='main'}
 $cfg=@{codex=@{implementation=@{};fallback=@{model=$null};review=@{};maxFallbackAttempts=1}}
-$labels=@{human='human-review';implement='implement';approved='agent-approved'}
+$labels=@{human='human-review';implement='implement';approved='agent-approved';review='agent-review';error='error'}
 $cancel=Join-Path $root 'cancel'
 $issue=@{title='Fixture';body='Do the task and verify with tests.'}
 $Mode='Pipeline'
@@ -32,6 +39,9 @@ $AllowHybridReview=$true
 $AllowAutoMerge=$true
 $AllowCloudFallback=$true
 function Test-Cancellation {}
+function Set-RunStage($Stage) {}
+function Get-Issue($Number){return @{state='open';labels=@(@{name='agent-approved'})}}
+function Test-Blocked($Item,$Name){return $false}
 function Test-UsagePauseError($ErrorRecord) { return [bool]$ErrorRecord.Exception.Data['test-quota'] }
 function Get-BlockingUsagePause { return $null }
 function Save-IssueChanges($Message) { $script:saved=$true }
@@ -53,11 +63,19 @@ function gh {
     if ($args[0] -ne 'pr' -or $args[1] -ne 'checks') {throw 'Unexpected gh call'}
     $global:LASTEXITCODE=0
     if($script:checks -eq 'missing'){return '[]'}
-    if($script:checks -eq 'failed'){$global:LASTEXITCODE=1;return '[{"bucket":"fail"}]'}
-    if($script:checks -eq 'pending'){$global:LASTEXITCODE=8;return '[{"bucket":"pending"}]'}
-    return '[{"bucket":"pass","name":"tests"}]'
+    if($script:checks -eq 'failed'){$global:LASTEXITCODE=1;return '[{"bucket":"fail","name":"tests","state":"FAILURE"}]'}
+    if($script:checks -eq 'pending'){$global:LASTEXITCODE=8;return '[{"bucket":"pending","name":"tests","state":"IN_PROGRESS"}]'}
+    return '[{"bucket":"pass","name":"tests","state":"SUCCESS"}]'
 }
 function Invoke-Checked($File,$Arguments) {
+    if($File -eq 'gh' -and $Arguments[0] -eq 'api' -and $Arguments[1] -match '/commits/([^/]+)/(check-runs|status)\?'){
+        $sha=$Matches[1];$endpoint=$Matches[2]
+        if($endpoint -eq 'check-runs'){
+            $evidenceSha=if($key -eq 'stale-ci-evidence'){'previous-head'}else{$sha}
+            return @{name='tests';head_sha=$evidenceSha;status='completed';conclusion='success'}|ConvertTo-Json -Compress
+        }
+        return @{sha=$sha;statuses=@()}|ConvertTo-Json -Compress
+    }
     if ($File -eq 'git' -and '--name-status' -in $Arguments) { return 'M src/File.cs' }
     if ($File -ne 'gh') { throw 'Unexpected mock command' }
     switch ($Arguments[1]) {
@@ -355,7 +373,7 @@ try {
     foreach ($race in 'advanced-base','advanced-head') {
         Reset-Test $race
         Invoke-HybridReview ("Review this fixture." + [Environment]::NewLine + (Get-CodingStandards)) 'head' 'base' -CloudOnly
-        if ($merges -or $disposition -ne 'human-review') {throw "Stale PR metadata allowed a merge after $race"}
+        if ($merges -or $disposition -ne 'agent-review') {throw "Stale PR metadata allowed a merge after $race"}
     }
     Reset-Test 'stale-approval'
     '44:previous-head' | Set-Content (Join-Path $locks "$key.approved")
@@ -364,16 +382,50 @@ try {
     Reset-Test 'hard-rule-review';$paidReview='HUMAN_REVIEW';Invoke-HybridReview ("Review this fixture." + [Environment]::NewLine + (Get-CodingStandards)) 'head' 'base'
     if ($merges -or $disposition -ne 'human-review' -or (Test-Path (Join-Path $runDir 'pipeline-next'))) {throw 'Confirmed hard-rule violation permitted automatic merge or correction'}
     Reset-Test 'no-ci';$checks='missing';Invoke-HybridReview ("Review this fixture." + [Environment]::NewLine + (Get-CodingStandards)) 'head' 'base'
-    if ($merges -or $disposition -ne 'human-review') {throw 'Missing CI permitted merge'}
+    if($merges -or $disposition -ne 'agent-approved'){throw 'Missing CI merged or prematurely invalidated code approval'}
+    Invoke-HybridAutoMerge 'head' 'base' -Wait
+    if ($merges -or $disposition -ne 'human-review' -or $calls.Count -ne 2) {throw 'Persistent missing CI permitted merge or another model'}
     Reset-Test 'failed-ci';$checks='failed';Invoke-HybridReview ("Review this fixture." + [Environment]::NewLine + (Get-CodingStandards)) 'head' 'base'
-    if ($merges -or $disposition -ne 'human-review') {throw 'Failed CI permitted merge'}
+    if ($merges -or $disposition -ne 'error') {throw 'Failed CI permitted merge'}
+    Reset-Test 'review-before-ci';$checks='pending'
+    Invoke-HybridReview ("Review fixture." + [Environment]::NewLine + (Get-CodingStandards)) 'head' 'base' -CloudOnly
+    if(($calls -join ',') -ne 'Codex/read-only' -or $disposition -ne 'agent-approved' -or $merges -or
+        (Get-Content (Join-Path $runDir 'pipeline-next')) -ne 'ci-gate' -or
+        !(Test-CiReviewApproval (Read-CiReviewApproval $key) (Get-HybridPR))){throw 'Pending CI did not preserve independent code approval'}
+    # A new worker reads the saved approval, sees CI green, and uses no model.
+    $checks='passed'
+    Invoke-HybridAutoMerge 'head' 'base' -Wait
+    if($merges -ne 1 -or ($calls -join ',') -ne 'Codex/read-only'){throw 'CI status required another paid review'}
+
+    Reset-Test 'stale-ci-evidence';$checks='passed'
+    Invoke-HybridReview ("Review fixture." + [Environment]::NewLine + (Get-CodingStandards)) 'head' 'base' -CloudOnly
+    if($merges -or $disposition -ne 'agent-approved'){throw 'Stale CI evidence permitted merge or discarded code review'}
+    Invoke-HybridAutoMerge 'head' 'base' -Wait
+    if($merges -or $disposition -ne 'human-review' -or ($calls -join ',') -ne 'Codex/read-only'){throw 'Stale check evidence permitted merge or another reviewer'}
+    Reset-Test 'pending-ci-failure';$checks='pending'
+    Invoke-HybridReview ("Review fixture." + [Environment]::NewLine + (Get-CodingStandards)) 'head' 'base' -CloudOnly
+    $checks='failed';Invoke-HybridAutoMerge 'head' 'base' -Wait
+    if($merges -or $disposition -ne 'error' -or ($calls -join ',') -ne 'Codex/read-only' -or !(Read-CiReviewApproval $key)){throw 'Failed CI lost exact review evidence or used another model'}
+    Reset-Test 'pending-ci-cancel';$checks='pending'
+    Invoke-HybridReview ("Review fixture." + [Environment]::NewLine + (Get-CodingStandards)) 'head' 'base' -CloudOnly
+    $checks='passed'
+    & {function Test-Cancellation {throw 'Fixture cancelled'};try {Invoke-HybridAutoMerge 'head' 'base' -Wait;throw 'Cancellation was ignored'}catch{if($_.Exception.Message -ne 'Fixture cancelled'){throw}}}
+    if($merges -or ($calls -join ',') -ne 'Codex/read-only'){throw 'Cancellation merged or started model'}
+    Reset-Test 'pending-head-change';$checks='pending'
+    Invoke-HybridReview ("Review fixture." + [Environment]::NewLine + (Get-CodingStandards)) 'head' 'base' -CloudOnly
+    $head='another-head';$checks='passed'
+    Invoke-HybridAutoMerge 'head' 'base' -Wait
+    if($merges -or $disposition -ne 'agent-review' -or ($calls -join ',') -ne 'Codex/read-only'){throw 'A changed head used old review approval'}
+
     foreach($provider in 'Codex','Ollama') {
         Reset-Test "direct-$provider"; $selectedProvider=$provider
         Invoke-HybridReview ("Review this fixture." + [Environment]::NewLine + (Get-CodingStandards)) 'head' 'base' -CloudOnly
         if (($calls -join ',') -ne 'Codex/read-only' -or $merges -ne 1) { throw "Direct review failed for $provider" }
         Reset-Test "direct-missing-ci-$provider"; $selectedProvider=$provider; $checks='missing'
         Invoke-HybridReview ("Review this fixture." + [Environment]::NewLine + (Get-CodingStandards)) 'head' 'base' -CloudOnly
-        if (($calls -join ',') -ne 'Codex/read-only' -or $merges -or $disposition -ne 'human-review') { throw "Direct review ignored CI for $provider" }
+        if (($calls -join ',') -ne 'Codex/read-only' -or $merges -or $disposition -ne 'agent-approved') { throw "Direct review ignored pending CI for $provider" }
+        Invoke-HybridAutoMerge 'head' 'base' -Wait
+        if ($merges -or $disposition -ne 'human-review' -or $calls.Count -ne 1) { throw "Direct review ignored persistent missing CI for $provider" }
     }
     'PASS: fallback, quota recovery, privacy override, local/cloud reviews, direct paid review for both providers, correction loop, exact-head CI merge gate'
 } finally {

@@ -8,7 +8,7 @@ function Get-ErrorDiagnostic {
         } | Select-Object -First 1
     if (!$latest) { return 'No previous local run log available.' }
     $rawStage=Get-Content -LiteralPath (Join-Path $latest.FullName 'stage') -TotalCount 1 -ErrorAction SilentlyContinue
-    $safeStage=if($rawStage -in 'preparing','implementation','implementation result','implementation cloud fallback','publishing','commit','review','review cloud validation','link verification','review deferred','error triage','paused'){$rawStage}else{'unknown'}
+    $safeStage=if($rawStage -in 'preparing','implementation','implementation result','implementation cloud fallback','publishing','commit','review','review cloud validation','link verification','review deferred','error triage','paused','ci failed'){$rawStage}else{'unknown'}
     # Only classify known diagnostics, never send raw stderr, paths, commands or tokens.
     $diagnostics=@(Get-Content -LiteralPath (Join-Path $latest.FullName 'run.log') -Tail 120 | Where-Object {$_ -match 'failed:|stopped during|Could not complete'})
     foreach($file in Get-ChildItem -LiteralPath $latest.FullName -File -Filter '*.stderr' | Select-Object -First 8) {
@@ -21,6 +21,7 @@ function Get-ErrorDiagnostic {
     }
     $text=$diagnostics -join [Environment]::NewLine
     $reasons=@()
+    if($safeStage -eq 'ci failed'){$reasons+='Required or other GitHub CI failed on the exact independently reviewed head. Preserve the review result; do not fabricate a concrete code failure without evidence.'}
     if($text -match 'Invalid base branch'){$reasons+='Repository has no valid base branch.'}
     if($text -match 'NU1301|Unable to load the service index|NuGet'){$reasons+='Package restore/dependency access failed.'}
     if($text -match 'Task completion not confirmed|did not confirm task completion|NEEDS_CLOUD|BLOCKED'){$reasons+='Implementation completion was not confirmed.'}

@@ -194,15 +194,27 @@ function Assert-LocalSandboxReady([switch] $IncludeCodex) {
         [Environment]::SetEnvironmentVariable('CODEX_OSS_BASE_URL',$originalUrl,'Process')
     }
 }
+
+# Windows can report a transient reader/antivirus sharing denial as either
+# IOException or UnauthorizedAccessException. Never change ACLs or overwrite
+# through a different path; retry the same atomic operation for a short bound.
+function Move-StateFileWithRetry([string]$Source,[string]$Destination) {
+    for($attempt=0;$attempt -lt 40;$attempt++){
+        try {[IO.File]::Move($Source,$Destination,$true);return}
+        catch {
+            $cause=$_.Exception
+            while($cause.InnerException -and $cause -isnot [IO.IOException] -and $cause -isnot [UnauthorizedAccessException]){$cause=$cause.InnerException}
+            if(($cause -isnot [IO.IOException] -and $cause -isnot [UnauthorizedAccessException]) -or $attempt -eq 39){throw}
+            Start-Sleep -Milliseconds 50
+        }
+    }
+}
 function Set-RunStage([string] $Value) {
     $path=Join-Path $runDir 'stage'
     $temp="$path.$PID.tmp"
     try {
         Set-Content -LiteralPath $temp -Value $Value
-        for($i=0;$i -lt 20;$i++) {
-            try { [IO.File]::Move($temp,$path,$true); return }
-            catch [IO.IOException] { if($i -eq 19){throw}; Start-Sleep -Milliseconds 50 }
-        }
+        Move-StateFileWithRetry $temp $path
     } finally { Remove-Item -LiteralPath $temp -ErrorAction SilentlyContinue }
 }
 function Get-GitHubRepository([string] $Url) {
@@ -219,10 +231,11 @@ function Test-ImplementationKind([string]$Kind) {
 }
 function Test-CloudTriageKind([string]$Kind) { return $Kind -in 'triage','cloud-review' }
 function Test-JobCapacity([string]$Kind,[string[]]$ActiveKinds,[string]$Provider,[int]$MaxAgents,[int]$MaxTriageAgents) {
+    if($Kind -eq 'ci-gate'){return 'ci-gate' -notin $ActiveKinds}
     if (Test-CloudTriageKind $Kind) { return @($ActiveKinds|Where-Object {Test-CloudTriageKind $_}).Count -lt $MaxTriageAgents }
     # Any implementation, local or paid fallback, is exclusive; triage has a separate pool.
     if ((Test-ImplementationKind $Kind) -and @($ActiveKinds|Where-Object {Test-ImplementationKind $_}).Count) { return $false }
-    $nonTriage=@($ActiveKinds|Where-Object {!(Test-CloudTriageKind $_)}).Count
+    $nonTriage=@($ActiveKinds|Where-Object {$_ -ne 'ci-gate' -and !(Test-CloudTriageKind $_)}).Count
     if ($Provider -eq 'Ollama') { return $nonTriage -lt 1 }
     return $nonTriage -lt $MaxAgents
 }
@@ -252,7 +265,7 @@ function Write-UsagePause($Record) {
     $temp = "$usagePauseFile.$PID.$([guid]::NewGuid().ToString('N')).tmp"
     try {
         $Record | ConvertTo-Json -Compress | Set-Content -LiteralPath $temp -Encoding utf8
-        [IO.File]::Move($temp,$usagePauseFile,$true)
+        Move-StateFileWithRetry $temp $usagePauseFile
     } finally { Remove-Item -LiteralPath $temp -ErrorAction SilentlyContinue }
 }
 function Test-UsageProbe($Record) {
@@ -433,10 +446,28 @@ function Test-PendingErrorRepair([string]$Key,[string]$Repository,[int]$IssueNum
         return $true
     } catch {return $true}
 }
+
+# An exact code-review approval is independent of the asynchronous CI gate.
+# This read-only record is written by the trusted worker under its issue lock.
+function Read-CiReviewApproval([string]$Key) {
+    $path=Join-Path $locks "$Key.ci-review.json"
+    if(!(Test-Path -LiteralPath $path)){return}
+    try {$record=Get-Content -LiteralPath $path -Raw|ConvertFrom-Json -ErrorAction Stop}catch{return}
+    if(!$record -or @('verdict','pr','sha','base','url'|Where-Object {!$record.PSObject.Properties[$_]}).Count -or
+        $record.verdict -cne 'APPROVED' -or $record.pr -notmatch '^[1-9][0-9]*$' -or
+        $record.sha -isnot [string] -or !$record.sha -or $record.base -isnot [string] -or !$record.base -or
+        $record.url -isnot [string] -or !$record.url){return}
+    return $record
+}
+function Test-CiReviewApproval($Record,$Pull) {
+    return ($Record -and $Pull -and $Pull.state -ceq 'OPEN' -and $Record.pr -eq $Pull.number -and
+        $Record.url -ceq $Pull.url -and $Record.sha -ceq $Pull.headRefOid -and $Record.base -ceq $Pull.baseRefOid)
+}
 function Get-JobPriority([string]$Kind) {
-    switch ($Kind) { 'triage' { return -3 }; 'repair' { return -2 }; 'repair-recover' { return -2 }; 'merge-conflict' { return -1.5 }; 'cloud-review' {return -1}; 'review' {return 0}; default { return 1 } }
+    switch ($Kind) { 'triage' { return -3 }; 'repair' { return -2 }; 'repair-recover' { return -2 }; 'merge-conflict' { return -1.5 }; 'cloud-review' {return -1}; 'ci-gate' {return -0.5}; 'review' {return 0}; default { return 1 } }
 }
 function Test-JobMode([string] $Kind,[string] $Mode) {
+    if ($Kind -eq 'ci-gate') { return $Mode -in 'Pipeline','Review','All' -and [bool](Get-Variable -Name AllowAutoMerge -ValueOnly -ErrorAction SilentlyContinue) }
     if ($Kind -eq 'merge-conflict') { return $Mode -in 'Pipeline','Implement','All' }
     if ($Kind -eq 'triage') { return [bool](Get-Variable -Name AllowErrorTriage -ValueOnly -ErrorAction SilentlyContinue) -and $Mode -in 'Pipeline','Implement','All' }
     if ($Kind -in 'repair','repair-recover') { return $Mode -in 'Pipeline','Implement','All' }
@@ -511,7 +542,14 @@ function Get-JobKind($Item,$Name) {
         $pr = Get-TrackedPR $Name $Item.number
         if ($pr -and $pr.state -eq 'MERGED') { return }
         if ($pr -and $pr.state -eq 'CLOSED') { return 'closed' }
-        if (Test-ManagedIntegrationCandidate (Get-OpenPR $Name $Item.number) $Item.number $Name) { return 'merge-conflict' }
+        $managed=Get-OpenPR $Name $Item.number
+        if (Test-ManagedIntegrationCandidate $managed $Item.number $Name) { return 'merge-conflict' }
+        if((Get-Variable -Name AllowAutoMerge -ValueOnly -ErrorAction SilentlyContinue) -and
+            ($names -contains $labels.review -or $names -contains $labels.approved)){
+            $codeApproval=Read-CiReviewApproval $key
+            if(Test-CiReviewApproval $codeApproval $managed){return 'ci-gate'}
+            if($codeApproval -and $managed){return 'review'}
+        }
         $record = Join-Path $locks "$key.pr"
         if ($pr -and (Test-Path $record) -and $pr.number -ne [int](Get-Content $record -Raw)) { return 'review' }
         if ($names -contains $labels.review) {

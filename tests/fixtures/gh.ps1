@@ -7,7 +7,7 @@ function Get-Sample([int]$id) {
 }
 function Read-FixturePR($Id) {
     $p=Get-Content "$dir/pr$Id" -Raw | ConvertFrom-Json
-    if ($Id -in '15','17','32') {
+    if ($Id -in '15','17','32','33') {
         $head = & $env:REAL_GIT -C "$dir/remote" rev-parse "refs/heads/$($p.headRefName)"
         $p.headRefOid=$head
         $p | Add-Member -NotePropertyName baseRefOid -NotePropertyValue (& $env:REAL_GIT -C "$dir/remote" merge-base refs/heads/main $head) -Force
@@ -21,6 +21,13 @@ function Read-FixturePR($Id) {
     return $p
 }
 if ($args[0] -eq 'api') {
+    if($args[1] -cmatch '^repos/fixture/project/commits/([a-f0-9]{40})/(check-runs|status)\?'){
+        $sha=$Matches[1];$endpoint=$Matches[2]
+        if($endpoint -eq 'check-runs'){@{name='tests';head_sha=$sha;status='completed';conclusion='success'}|ConvertTo-Json -Compress}
+        else {@{sha=$sha;statuses=@()}|ConvertTo-Json -Compress}
+        exit 0
+    }
+
     if ($args[1] -cmatch '^repos/fixture/project/compare/([a-f0-9]{40})\.\.\.([a-f0-9]{40})\?') {
         $base=$Matches[1]; $head=$Matches[2]
         $behind=[int](& $env:REAL_GIT -C "$dir/remote" rev-list --count "$head..$base")
@@ -83,7 +90,15 @@ elseif ($args[0] -eq 'issue') {
 } elseif ($args[0] -eq 'pr') {
     $id = $args[2] -replace '^(?:pr|https://github.com/fixture/project/pull/)',''
     if ($args[1] -eq 'checks') {
-        if ($id -notin '15','17') {throw 'Unexpected checks fixture'}
+        if ($id -notin '15','17','33') {throw 'Unexpected checks fixture'}
+        if ($id -eq '33'){
+            $status=Get-Content "$dir/checks33"
+            if($status -eq 'pending'){
+                if((Get-Content "$dir/33") -eq 'agent-approved'){'pending after approval'|Add-Content "$dir/pending33"}
+                '[{"bucket":"pending","name":"tests","state":"IN_PROGRESS","workflow":"CI"}]'
+                exit 8
+            }
+        }
         if ($args -contains '--required') { (Read-FixturePR $id).headRefOid | Add-Content "$dir/required$id" }
         '[{"bucket":"pass","name":"tests","state":"SUCCESS","workflow":"CI"}]'
     } elseif ($args[1] -eq 'ready') {
