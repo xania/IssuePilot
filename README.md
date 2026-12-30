@@ -139,6 +139,10 @@ verifiable, plain, and disjoint from the writable candidate; relative hook
 overrides or overlapping/linked hook locations are rejected, not disabled.
 An enabled Git filesystem monitor is also held for human review, rather than
 executing an unverified monitor command. The monitor must be unset or false.
+Configured executable filters, diff/merge drivers and common Git helpers
+are checked against the narrow self-maintenance command policy (standard
+Git LFS, Git Credential Manager and the standard Windows text converter).
+Unverified custom commands cause a human hold; no configuration is rewritten.
 Before a workspace-write model invocation,
 a no-model sandbox probe must demonstrate allowed candidate writes and denied
 writes to a disposable file outside the candidate. It never touches live

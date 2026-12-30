@@ -265,7 +265,33 @@ function Test-PathContainedIn([string]$Path,[string]$Root) {
     $rootFull=[IO.Path]::GetFullPath($Root).TrimEnd([IO.Path]::DirectorySeparatorChar)
     return ($pathFull -ieq $rootFull -or $pathFull.StartsWith($rootFull+[IO.Path]::DirectorySeparatorChar,[StringComparison]::OrdinalIgnoreCase))
 }
+function Assert-SelfMaintenanceGitCommands([string]$Path) {
+    # Candidate content can select configured filters and drivers via attributes.
+    # Other Git operations can invoke helpers. Only known standard commands
+    # needed by the trusted installation are accepted for self-maintenance.
+    $pattern='^(filter\..*\.(clean|smudge|process)|diff\.external|diff\..*\.(command|textconv)|merge\..*\.driver|credential(\..*)?\.helper|core\.(sshcommand|gitproxy|askpass|alternaterefscommand|editor|pager)|sequence\.editor|gpg(\..*)?\.program|remote\..*\.(receivepack|uploadpack|vcs)|interactive\.difffilter|pager\..*|submodule\..*\.update)$'
+    $records=@(git -C $Path config --null --get-regexp $pattern)
+    $exitCode=$LASTEXITCODE
+    if ($exitCode -eq 1 -and !$records.Count) {return}
+    $raw=$records -join "`n"
+    if ($exitCode -ne 0 -or !$raw.EndsWith([string][char]0)) {throw 'Git executable configuration could not be verified.'}
+    # Match the entire NUL-delimited key/value record, including any embedded
+    # newlines, instead of treating each output line as a separate command.
+    $permitted=@(
+        "filter.lfs.clean`ngit-lfs clean -- %f",
+        "filter.lfs.smudge`ngit-lfs smudge -- %f",
+        "filter.lfs.process`ngit-lfs filter-process",
+        "diff.astextplain.textconv`nastextplain",
+        "credential.helper`nmanager",
+        "credential.helper`nmanager-core",
+        "credential.helper`n"
+    )
+    foreach ($record in $raw.Split([char]0,[StringSplitOptions]::RemoveEmptyEntries)) {
+        if ($record -cnotin $permitted) {throw 'Self-maintenance cannot verify a configured Git executable command.'}
+    }
+}
 function Assert-SelfMaintenanceGitExecution([string]$Path,[string]$Candidate) {
+    Assert-SelfMaintenanceGitCommands $Path
     # A custom filesystem monitor is an executable hook separate from hooksPath.
     # Self-maintenance requires it to be absent or explicitly disabled, rather
     # than execute unverified commands during trusted index operations.

@@ -208,6 +208,43 @@ try {
         $null=Invoke-Checked git @('-C',$candidate,'config','--worktree','core.fsmonitor','false')
         try {$null=Get-VerifiedSelfMaintenanceRoot $config 'xania/IssuePilot' 11 $state $candidate $live $live $baseSha}
         finally {$null=Invoke-Checked git @('-C',$candidate,'config','--worktree','--unset','core.fsmonitor')}
+        # Candidate attributes can select a configured executable clean filter.
+        $filterScript=Join-Path $hooks 'fixture-filter'
+        $filterSentinel=Join-Path $run 'filter-executed'
+        $filterTarget=$filterSentinel.Replace('\','/')
+        [IO.File]::WriteAllText($filterScript,("#!/bin/sh`n" + "echo unexpected > '$filterTarget'`ncat`n"))
+        $attributes=Join-Path $candidate '.gitattributes'
+        $filtered=Join-Path $candidate 'filtered.txt'
+        [IO.File]::WriteAllText($attributes,"*.txt filter=fixture`n")
+        [IO.File]::WriteAllText($filtered,'disposable fixture')
+        $filterCommand="sh '"+$filterScript.Replace('\','/')+"'"
+        $null=Invoke-Checked git @('-C',$candidate,'config','--worktree','filter.fixture.clean',$filterCommand)
+        try {
+            Assert-Rejected {Assert-SelfMaintenanceLocationBeforeOpen $config 'xania/IssuePilot' 11 $state $candidate $live $live $baseSha}
+            Assert-Rejected {Get-VerifiedSelfMaintenanceRoot $config 'xania/IssuePilot' 11 $state $candidate $live $live $baseSha}
+            & {
+                $cfg=$config;$repo='xania/IssuePilot';$n=11;$worktree=$candidate;$local=$live;$selfMaintenanceRoot=$verified;$branch='readypilot/issue-11'
+                $held=$false
+                try {Save-IssueChanges 'Must not execute filter'} catch {if(!(Test-SelfMaintenanceIsolationError $_)){throw};$held=$true}
+                if(!$held -or (Test-Path $filterSentinel)){throw 'Unverified clean filter reached staging'}
+            }
+        } finally {
+            $null=Invoke-Checked git @('-C',$candidate,'config','--worktree','--unset','filter.fixture.clean')
+            Remove-Item -LiteralPath $attributes,$filtered -Force
+        }
+        if((Test-Path $filterSentinel) -or (Invoke-Checked git @('-C',$candidate,'diff','--cached','--name-only')).Trim()){throw 'Candidate filter reached execution or staging'}
+        # Guard the other common Git configured executable routes together.
+        foreach($entry in 'filter.fixture.smudge','filter.fixture.process','diff.fixture.textconv','merge.fixture.driver','credential.helper','core.sshCommand'){
+            $null=Invoke-Checked git @('-C',$candidate,'config','--worktree',$entry,$filterCommand)
+            try {Assert-Rejected {Get-VerifiedSelfMaintenanceRoot $config 'xania/IssuePilot' 11 $state $candidate $live $live $baseSha}}
+            finally {$null=Invoke-Checked git @('-C',$candidate,'config','--worktree','--unset',$entry)}
+        }
+        $null=Invoke-Checked git @('-C',$live,'config','filter.fixture.clean',$filterCommand)
+        try {Assert-Rejected {Assert-SelfMaintenanceLocationBeforeOpen $config 'xania/IssuePilot' 11 $state $candidate $live $live $baseSha}}
+        finally {$null=Invoke-Checked git @('-C',$live,'config','--unset','filter.fixture.clean')}
+        $null=Invoke-Checked git @('-C',$candidate,'config','--worktree','filter.lfs.clean','git-lfs clean -- %f')
+        try {$null=Get-VerifiedSelfMaintenanceRoot $config 'xania/IssuePilot' 11 $state $candidate $live $live $baseSha}
+        finally {$null=Invoke-Checked git @('-C',$candidate,'config','--worktree','--unset','filter.lfs.clean')}
         $hookResolved=[IO.Path]::GetFullPath($hooks)
         if(!$hookResolved.StartsWith($candidate+[IO.Path]::DirectorySeparatorChar,[StringComparison]::OrdinalIgnoreCase)){throw 'Invalid fixture cleanup'}
         Remove-Item -LiteralPath $hookResolved -Recurse -Force
