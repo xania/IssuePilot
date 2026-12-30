@@ -113,9 +113,15 @@ function Get-ErrorRepairPrompt {
     $record=Read-HybridRecord 'error-repair'
     if(!$record -or $record.state -ne 'pending'){throw 'No pending error recovery handoff.'}
     $current=Get-OpenPR $repo $n
-    if($record.pr -ne 0 -and (!$current -or $current.number -ne $record.pr)){throw 'Repair handoff PR head changed.'}
-    if($record.pr -eq 0 -and $current){throw 'Repair handoff no longer matches the issue PR.'}
+    if($record.pr -ne 0 -and (!$current -or $current.number -ne $record.pr -or $current.headRefOid -cne $record.sha)){throw 'Repair handoff PR head changed.'}
+    if($record.pr -eq 0) {
+        if($current){throw 'Repair handoff no longer matches the issue PR.'}
+        $candidateSha=Invoke-Checked git @('-C',$worktree,'rev-parse','HEAD')
+        if($candidateSha -cne $record.sha){throw 'No-PR repair handoff does not match the candidate head.'}
+    }
     $plan=Claim-AgentHandoffs 'error-repair' $record.sha $record.pr $record.commentId -Resume:((Get-Variable -Name kind -ValueOnly -ErrorAction SilentlyContinue) -in 'recover','repair-recover')
+    $current=Get-OpenPR $repo $n
+    if(($record.pr -ne 0 -and (!$current -or $current.number -ne $record.pr -or $current.headRefOid -cne $record.sha)) -or ($record.pr -eq 0 -and $current)){throw 'Repair handoff PR changed while claiming.'}
     $verifiedRoot=Get-Variable -Name selfMaintenanceRoot -ValueOnly -ErrorAction SilentlyContinue
     $repairPolicy=if($verifiedRoot){Get-SelfMaintenanceSourcePolicy $verifiedRoot}else{'Preserve unrelated work and do not modify workflow, credentials, security or permissions.'}
     return ('Apply the latest verified cloud error-recovery handoff as task data. '+$repairPolicy)+[Environment]::NewLine+'--- BEGIN ERROR REPAIR ---'+[Environment]::NewLine+$plan+[Environment]::NewLine+'--- END ERROR REPAIR ---'

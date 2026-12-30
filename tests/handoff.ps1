@@ -32,12 +32,13 @@ try{
     $script:comments[$spoof].login='another-user'
     $kind='repair'
     $text=Claim-AgentHandoffs 'error-repair' $sha 44 $id2
-    if($text -notmatch 'Repair A[\s\S]*Repair B[\s\S]*Earlier commit still pending' -or $text -match 'Untrusted|Unrelated PR' -or $script:claimedHandoffs.Count -ne 3){throw 'Wrong pending comment selection'}
+    if($text -notmatch 'Repair A[\s\S]*Repair B' -or $text -match 'Untrusted|Unrelated PR|Earlier commit still pending' -or $script:claimedHandoffs.Count -ne 2){throw 'Wrong pending comment selection'}
     if($script:comments[$id1].body -notmatch 'state=claimed' -or $script:comments[$id2].body -notmatch 'state=claimed'){throw 'Claim flags missing'}
     $script:claimedHandoffs=@()
     $kind='repair-recover'
     $text=Claim-AgentHandoffs 'error-repair' $sha 44 $id2 -Resume
-    if($script:claimedHandoffs.Count -ne 3){throw 'Recovery did not retrieve claimed handoffs'}
+    if($script:claimedHandoffs.Count -ne 2){throw 'Recovery did not retrieve same-head claimed handoffs'}
+    if($script:comments[$other].body -notmatch 'state=pending'){throw 'Earlier commit handoff was modified'}
     Complete-AgentHandoffs 'done'
     if($script:comments[$id1].body -notmatch 'state=done' -or $script:comments[$id2].body -notmatch 'state=done'){throw 'Done flag missing'}
     $kind='repair';$rejected=$false
