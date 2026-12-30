@@ -126,8 +126,10 @@ function Get-ImplementationFallbackReason([string] $Report, [string] $Failure,[s
     if ($lines.Count -gt 1) { $evidence += @($lines | Select-Object -Skip 1 | Where-Object {$_ -notmatch '(?i)\b(?:resolved|recovered|succeeded|fixed)\b'}) }
     if (Test-ImplementationInfrastructureDiagnostic ($evidence -join "`n")) { return 'infrastructure-or-verification' }
     if ($SelfMaintenanceBoundary) {
-        foreach ($line in (($evidence -join "`n") -split '\r?\n')) {
-            if ($line -match '(?i)\b(?:assert(?:ion|ed)?|expected|actual|should|test case)\b') {continue}
+        # Retain complete report lines in the boundary decision: evidence of a
+        # successful read or prior test must not erase a denial in that sentence.
+        $boundaryEvidence=@($evidence)+@($lines | Select-Object -Skip 1)
+        foreach ($line in (($boundaryEvidence -join "`n") -split '\r?\n')) {
             if ($line -match '(?i)\b(?:sandbox|mxc)\b[^\r\n]*\b(?:denied|blocked|read.only|permission failure|access failure)\b|\b(?:denied|blocked)\b[^\r\n]*\b(?:sandbox|mxc)\b') {return 'infrastructure-or-verification'}
         }
     }

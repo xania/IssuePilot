@@ -111,6 +111,12 @@ function Invoke-Codex($Settings,$PromptText,$Sandbox,$OutputFile) {
             $output=if($script:testInfra){'CreateProcessSecurityEnvironment: Access denied'}else{'Expected access denied but received success'}
             @{type='item.completed';item=@{type='command_execution';command='dotnet test';exit_code=1;aggregated_output=$output}} | ConvertTo-Json -Compress | Set-Content -LiteralPath "$OutputFile.jsonl"
         }
+        if($key -like 'self-maintenance-mixed-denial-*') {
+            if ($key -eq 'self-maintenance-mixed-denial-cloud' -and $selectedProvider -eq 'Codex') {
+                'BLOCKED','Read succeeded but MXC denied the worker.ps1 write.' | Set-Content -LiteralPath $OutputFile
+            }
+            Assert-SelfMaintenanceAttemptResult $selfMaintenanceRoot $Sandbox $OutputFile
+        }
         if($script:stderrFailure -and $script:calls.Count -eq 1) {
             'CreateProcessSecurityEnvironment: Access denied (1101753)' | Set-Content -LiteralPath "$OutputFile.stderr"
             throw "Agent exited with code 1. See $OutputFile.stderr"
@@ -138,6 +144,17 @@ try {
         $selfMaintenanceRoot='C:\fixture\isolated-candidate'
         Reset-Test 'self-maintenance-fallback'; $script:localVerdict='NEEDS_CLOUD'; . $implementation
         if (($calls -join ',') -ne 'Ollama/workspace-write,Codex/workspace-write' -or !$saved) {throw 'Self-maintenance fallback scope failed'}
+        foreach($verdict in 'BLOCKED','CODE_FAILURE') {
+            Reset-Test "self-maintenance-mixed-denial-$verdict"
+            $script:localVerdict=$verdict;$script:diagnostic='Read succeeded but MXC denied the worker.ps1 write.'
+            $held=$false
+            try {. $implementation} catch {if(!(Test-SelfMaintenanceIsolationError $_)){throw};$held=$true}
+            if(!$held -or $calls.Count -ne 1 -or $saved -or (Test-Path $cloudFallbackMarker)){throw 'Mixed denial escaped primary implementation into fallback or commit'}
+        }
+        Reset-Test 'self-maintenance-mixed-denial-cloud';$script:localVerdict='NEEDS_CLOUD'
+        $held=$false
+        try {. $implementation} catch {if(!(Test-SelfMaintenanceIsolationError $_)){throw};$held=$true}
+        if(!$held -or ($calls -join ',') -ne 'Ollama/workspace-write,Codex/workspace-write' -or $saved){throw 'Mixed cloud-fallback denial escaped into commit or another model'}
         $handoffId=Publish-AgentHandoff 'error-repair' 'head' 44 1 'Fixture recovery'
         Write-HybridRecord 'error-repair' @{state='pending';sha='head';pr=44;round=1;commentId=$handoffId}
         if ((Get-ErrorRepairPrompt) -notmatch 'including candidate worker.ps1'){throw 'Recovery scope lost'}

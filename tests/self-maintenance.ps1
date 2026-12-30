@@ -426,6 +426,10 @@ try {
             $OutputFile=Join-Path $run 'denied-agent-report'
             "BLOCKED`nSandbox denied access to the requested path."|Set-Content $OutputFile
             Assert-SelfMaintenanceAgentPreflight $cfg $repo $n $state $worktree $local $live $baseSha $selfMaintenanceRoot $runDir 'Codex'
+            Assert-Rejected {Assert-SelfMaintenanceAttemptResult $selfMaintenanceRoot $Sandbox $OutputFile}
+            # No secondary stderr or JSONL evidence: the mixed report alone
+            # must retain the unresolved denial and take the terminal handler.
+            "BLOCKED`nRead succeeded but MXC denied the worker.ps1 write."|Set-Content $OutputFile
             function Complete-AgentHandoffs($State) {if($State -ne 'blocked'){throw 'Wrong handoff'}}
             function Request-Human($Message) {if($worktree){throw 'Rejected worktree still eligible for cleanup'};$Message|Set-Content (Join-Path $run 'denial-human')}
             function Test-UsagePauseError {throw 'Boundary failure was not terminal'}
