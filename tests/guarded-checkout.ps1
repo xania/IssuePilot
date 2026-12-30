@@ -38,10 +38,50 @@ try {
     $child=Join-Path $source 'dep'
     $null=G @('-C',$child,'remote','set-url','origin',$url)
     $cfg=[pscustomobject]@{submoduleOwner=[pscustomobject]@{login='fixture';id=123}}
+    # Immutable parent proof must reject a foreign source before any checkout.
+    $foreign=Join-Path $root 'foreign'
+    $null=G @('init','-q','-b','main',$foreign)
+    'must not be materialized'|Set-Content -LiteralPath "$foreign/marker.txt"
+    $null=G @('-C',$foreign,'config','-f','.gitmodules','submodule.dep.path','dep')
+    $null=G @('-C',$foreign,'config','-f','.gitmodules','submodule.dep.url','https://github.com/foreign/dependency.git')
+    $null=G @('-C',$foreign,'add','marker.txt','.gitmodules')
+    $null=G @('-C',$foreign,'update-index','--add','--cacheinfo',"160000,$second,dep")
+    $null=G @('-C',$foreign,'commit','-qm','foreign source')
+    $foreignHead=G @('-C',$foreign,'rev-parse','HEAD')
+    $bad=Join-Path $root 'foreign-candidate'
+    $held=$false
+    try {New-GuardedWorktree $foreign $bad $foreignHead $cfg @('--detach',$bad,$foreignHead)}catch{$held=Test-SubmoduleInfrastructureError $_}
+    if(!$held -or (Test-Path -LiteralPath $bad)){throw 'Foreign source was not rejected before worktree registration'}
+    # A pinned child may change during verification adapter resolution. The
+    # saved checkout authorization must stop the actual process before launch.
+    if($IsWindows){
+        & {
+            . "$PSScriptRoot/../verification.ps1"
+            $cfg=[pscustomobject]@{submoduleOwner=$cfg.submoduleOwner;codex=[pscustomobject]@{profile=''}}
+            $state=[pscustomobject]@{Launched=$false}
+            $selectedProvider='Codex'
+            function Get-ConfiguredWindowsSandbox {return 'mxc'}
+            function Get-WindowsSandboxArguments {return @()}
+            function Get-LocalAgentShell {return 'pwsh'}
+            function Get-VerifiedSubmoduleSnapshot($Url,$Pin,$Owner){
+                return [pscustomobject]@{Base=$second;Default='main';Repository='fixture/dependency';RepositoryId=123}
+            }
+            function Assert-TrustedVerificationScript {
+                $null=G @('-C',$child,'update-ref','--no-deref','HEAD',$first)
+                return 'unused.ps1'
+            }
+            function Invoke-SandboxProbeProcess {$state.Launched=$true;throw 'Unexpected launch'}
+            $held=$false
+            try {$null=Invoke-RepositoryVerification ([pscustomobject]@{}) $source $head $head} catch {$held=Test-SubmoduleInfrastructureError $_}
+            if(!$held -or $state.Launched){throw 'Changed submodule reached verifier'}
+            $null=G @('-C',$child,'update-ref','--no-deref','HEAD',$second)
+        }
+    }
     # Change the actual child HEAD after its final remote authorization lookup.
     # Local working files remain identical because the two commits share a tree.
     & {
         $state=[pscustomobject]@{Calls=0}
+        function Assert-RemoteSubmoduleChildren($Snapshot,$Owner) {}
         function Get-VerifiedSubmoduleSnapshot($Url,$Pin,$Owner) {
             if($Url -cne $url -or $Pin -cne $second){throw 'Unexpected provenance request'}
             $state.Calls++
@@ -59,6 +99,7 @@ try {
     $null=G @('-C',$child,'update-ref','refs/heads/replacement-same',$second)
     & {
         $state=[pscustomobject]@{Calls=0}
+        function Assert-RemoteSubmoduleChildren($Snapshot,$Owner) {}
         function Get-VerifiedSubmoduleSnapshot($Url,$Pin,$Owner) {
             if(++$state.Calls -eq 3){$null=G @('-C',$child,'symbolic-ref','HEAD','refs/heads/replacement-same')}
             return [pscustomobject]@{Base=$second;Default='main';Repository='fixture/dependency';RepositoryId=123}
@@ -100,6 +141,7 @@ try {
     $null=G @('-C',$child,'update-ref','HEAD',$first)
     & {
         $state=[pscustomobject]@{Calls=0}
+        function Assert-RemoteSubmoduleChildren($Snapshot,$Owner) {}
         function Get-VerifiedSubmoduleSnapshot($Url,$Pin,$Owner) {
             if($Url -cne $url -or $Pin -cne $second){throw 'Unexpected authorization'}
             if(++$state.Calls -eq 2){$null=G @('-C',$source,'update-index','--cacheinfo',"160000,$third,dep")}
@@ -116,6 +158,7 @@ try {
     $pending=Get-GuardedPopulationMarker $source
     & {
         $state=[pscustomobject]@{Calls=0}
+        function Assert-RemoteSubmoduleChildren($Snapshot,$Owner) {}
         function Get-VerifiedSubmoduleSnapshot($Url,$Pin,$Owner) {
             if(++$state.Calls -eq 3){'incomplete'|Set-Content -LiteralPath $pending}
             return [pscustomobject]@{Base=$second;Default='main';Repository='fixture/dependency';RepositoryId=123}
@@ -132,6 +175,7 @@ try {
     $childPending=Get-GuardedPopulationMarker $child
     'incomplete'|Set-Content -LiteralPath $childPending
     & {
+        function Assert-RemoteSubmoduleChildren($Snapshot,$Owner) {}
         function Get-VerifiedSubmoduleSnapshot($Url,$Pin,$Owner) {
             return [pscustomobject]@{Base=$second;Default='main';Repository='fixture/dependency';RepositoryId=123}
         }
@@ -147,6 +191,7 @@ try {
     $secret='fixture-origin-secret-'+[guid]::NewGuid().ToString('N')
     $null=G @('-C',$child,'remote','set-url','origin',"https://fixture:$secret@github.com/fixture/dependency.git")
     & {
+        function Assert-RemoteSubmoduleChildren($Snapshot,$Owner) {}
         function Get-VerifiedSubmoduleSnapshot($Url,$Pin,$Owner) {
             return [pscustomobject]@{Base=$second;Default='main';Repository='fixture/dependency';RepositoryId=123}
         }
@@ -162,6 +207,7 @@ try {
     $other=(New-Item -ItemType Directory -Path (Join-Path $root 'wrong-worktree')).FullName
     & {
         $state=[pscustomobject]@{Calls=0}
+        function Assert-RemoteSubmoduleChildren($Snapshot,$Owner) {}
         function Get-VerifiedSubmoduleSnapshot($Url,$Pin,$Owner) {
             if(++$state.Calls -eq 2){$null=G @('-C',$child,'config','core.worktree',$other)}
             return [pscustomobject]@{Base=$second;Default='main';Repository='fixture/dependency';RepositoryId=123}
@@ -180,6 +226,7 @@ try {
     $outside=(New-Item -ItemType Directory -Path (Join-Path $root 'redirect-target')).FullName
     & {
         $state=[pscustomobject]@{Calls=0}
+        function Assert-RemoteSubmoduleChildren($Snapshot,$Owner) {}
         function Get-VerifiedSubmoduleSnapshot($Url,$Pin,$Owner) {
             if(++$state.Calls -eq 2){
                 if($IsWindows){$null=New-Item -ItemType Junction -Path $metadataAncestor -Target $outside}
@@ -224,6 +271,7 @@ try {
     if(!(Test-Path -LiteralPath $marker)){throw 'Positive-control clean filter did not execute'}
     [IO.File]::Delete($marker)
     & {
+        function Assert-RemoteSubmoduleChildren($Snapshot,$Owner) {}
         function Get-VerifiedSubmoduleSnapshot($Url,$Pin,$Owner) {
             return [pscustomobject]@{Base=$second;Default='main';Repository='fixture/dependency';RepositoryId=123}
         }

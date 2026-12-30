@@ -140,6 +140,7 @@ function Invoke-MergeConflictRepair {
         @{pr=$pr.number;head=$head;base=$baseSha;run=$runDir} | ConvertTo-Json -Compress | Set-Content -LiteralPath $attemptPath
         $stage='merge conflict Git integration'
         Set-RunStage $stage
+        Assert-SubmoduleCommitSources $worktree $baseSha $cfg
         $merge=Invoke-GuardedCheckoutGit $worktree @('merge','--no-commit','--no-ff','--no-autostash',$baseSha) -Capture
         $paths=@(Get-ConflictPaths $worktree)
         if ($merge.exitCode -ne 0) {
@@ -334,6 +335,7 @@ function Merge-ImplementationBase([string]$Tree,[string]$Target,[scriptblock]$Ve
         throw 'Retained unpublished edits prevent safe base integration; nothing was overwritten.'
     }
     Test-Cancellation
+    Assert-SubmoduleCommitSources $Tree $Target $Config
     $ff=Invoke-NativeCaptured git @('-C',$Tree,'merge-base','--is-ancestor',$before,$Target)
     if($ff.exitCode -eq 0){
         $null=Invoke-GuardedCheckoutGit $Tree @('merge','--ff-only','--no-autostash',$Target)

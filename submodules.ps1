@@ -96,7 +96,10 @@ function Get-SubmoduleDeclarations([string[]]$Git,[string]$Tree) {
     if ($indexed.exitCode -or $working.exitCode -or $indexed.output -cne $working.output) {
         throw 'Submodule declarations must match the resolved index.'
     }
-    foreach ($entry in $indexed.output.Split([char]0,[StringSplitOptions]::RemoveEmptyEntries)) {
+    ConvertFrom-SubmoduleDeclarations $indexed.output
+}
+function ConvertFrom-SubmoduleDeclarations([string]$Raw) {
+    foreach ($entry in $Raw.Split([char]0,[StringSplitOptions]::RemoveEmptyEntries)) {
         if ($entry -cnotmatch '\Asubmodule\.(.+)\.(path|url)\r?\n([^\r\n]+)\z') {
             throw 'Unsupported submodule declaration.'
         }
@@ -104,6 +107,76 @@ function Get-SubmoduleDeclarations([string[]]$Git,[string]$Tree) {
     }
 }
 
+function Get-SubmoduleSource($Pin,[object[]]$Declarations,[string[]]$ApprovedUrls,[switch]$LocalFixture) {
+    Assert-SafeSubmodulePath $Pin.Path
+    $paths=@($Declarations | Where-Object { $_.Key -ceq 'path' -and $_.Value -ieq $Pin.Path })
+    if ($paths.Count -ne 1 -or $paths[0].Value -cne $Pin.Path) {throw 'Gitlink declaration is missing or ambiguous.'}
+    $name=$paths[0].Name
+    Assert-SafeSubmodulePath $name
+    if (@($Declarations | Where-Object { $_.Name -ieq $name -and $_.Key -ceq 'path' }).Count -ne 1){throw 'Submodule name is ambiguous.'}
+    $urls=@($Declarations | Where-Object { $_.Name -ieq $name -and $_.Key -ceq 'url' })
+    if ($urls.Count -ne 1 -or $urls[0].Name -cne $name -or ($LocalFixture -and $urls[0].Value -cnotin $ApprovedUrls)) {throw 'Submodule source requires repository-specific approval.'}
+    $url=$urls[0].Value
+    if ($LocalFixture) {
+        if (![IO.Path]::IsPathFullyQualified($url)) {throw 'Invalid fixture source.'}
+    } elseif ($url -cnotmatch '^https://[a-zA-Z0-9][a-zA-Z0-9.-]*(?::[0-9]{1,5})?/[a-zA-Z0-9_.-]+(/[a-zA-Z0-9_.-]+)*\z' -or $url -match '/\.{1,2}(/|$)') {
+        throw 'Unsupported submodule source. Use an approved absolute HTTPS URL.'
+    }
+    return [pscustomobject]@{Name=$name;Url=$url;Commit=$Pin.Commit;Path=$Pin.Path}
+}
+function Get-CommitSubmoduleSources([string]$Tree,[string]$Head,[string[]]$ApprovedUrls,[switch]$LocalFixture) {
+    if ($Head -cnotmatch '^[a-f0-9]{40,64}$'){throw 'Invalid immutable parent commit.'}
+    $git=Get-GuardedCheckoutArguments $Tree
+    Assert-SubmoduleGitConfig $git
+    $pins=@(Get-SubmodulePins $git $Head)
+    if (!$pins.Count){return}
+    $raw=Invoke-NativeCaptured git ($git+@('config','--no-includes','--blob',"${Head}:.gitmodules",'--null','--get-regexp','^submodule\..*\.(path|url)$'))
+    if ($raw.exitCode){throw 'Committed submodule declarations could not be read.'}
+    $declarations=@(ConvertFrom-SubmoduleDeclarations $raw.output)
+    foreach($pin in $pins){Get-SubmoduleSource $pin $declarations $ApprovedUrls -LocalFixture:$LocalFixture}
+}
+# Inspect verified remote trees through immutable GitHub object metadata;
+# no candidate-controlled files, hooks, filters or checkout are used.
+function Assert-RemoteSubmoduleChildren($Snapshot,$Owner,[int]$Depth=0,[scriptblock]$ReadMetadata={param($endpoint) Get-SubmoduleGitHubData $endpoint},[scriptblock]$ReadSnapshot={param($url,$pin,$owner) Get-VerifiedSubmoduleSnapshot $url $pin $owner}) {
+    if ($Depth -ge 32 -or $Snapshot.Tree -cnotmatch '^[a-f0-9]{40}$'){throw 'Incomplete or excessively nested submodule tree evidence.'}
+    $tree=& $ReadMetadata "repos/$($Snapshot.Repository)/git/trees/$($Snapshot.Tree)?recursive=1"
+    if ($tree.sha -cne $Snapshot.Tree -or $tree.truncated -isnot [bool] -or $tree.truncated -or $tree.tree -isnot [array]){throw 'Incomplete immutable submodule tree.'}
+    $pins=@(foreach($entry in $tree.tree){
+        if ($entry.mode -ceq '160000'){
+            if($entry.type -cne 'commit' -or $entry.sha -cnotmatch '^[a-f0-9]{40}$'){throw 'Invalid remote gitlink.'}
+            [pscustomobject]@{Commit=$entry.sha;Path=$entry.path}
+        }
+    })
+    if (!$pins.Count){return}
+    if ($pins.Count -gt 256){throw 'Submodule tree exceeds safe inspection bound.'}
+    $manifest=@($tree.tree|Where-Object {$_.path -ceq '.gitmodules'})
+    if($manifest.Count -ne 1 -or $manifest[0].mode -cne '100644' -or $manifest[0].type -cne 'blob' -or $manifest[0].sha -cnotmatch '^[a-f0-9]{40}$'){throw 'Remote submodule declaration blob could not be verified.'}
+    $blob=& $ReadMetadata "repos/$($Snapshot.Repository)/git/blobs/$($manifest[0].sha)"
+    if($blob.sha -cne $manifest[0].sha -or $blob.encoding -cne 'base64' -or $blob.size -lt 0 -or $blob.size -gt 1048576){throw 'Remote submodule declaration evidence is invalid.'}
+    $bytes=[Convert]::FromBase64String($blob.content)
+    if($bytes.Length -ne $blob.size){throw 'Remote submodule declaration size differs.'}
+    $temp=[IO.Path]::GetTempFileName()
+    try {
+        [IO.File]::WriteAllBytes($temp,$bytes)
+        $raw=Invoke-PrivateGit @('config','--no-includes','--file',$temp,'--null','--get-regexp','^submodule\..*\.(path|url)$')
+        if($raw.exitCode){throw 'Remote submodule declarations could not be parsed.'}
+        $declarations=@(ConvertFrom-SubmoduleDeclarations $raw.output)
+    } finally {[IO.File]::Delete($temp)}
+    foreach($pin in $pins){
+        $source=Get-SubmoduleSource $pin $declarations @()
+        $child=& $ReadSnapshot $source.Url $source.Commit $Owner
+        Assert-RemoteSubmoduleChildren $child $Owner ($Depth+1) $ReadMetadata $ReadSnapshot
+    }
+}
+function Assert-SubmoduleCommitSources([string]$Tree,[string]$Head,$Config) {
+    try {
+        $owner=if ($Config -and $Config.PSObject.Properties['submoduleOwner']) {$Config.submoduleOwner}
+        foreach($source in @(Get-CommitSubmoduleSources $Tree $Head)){
+            $snapshot=Get-VerifiedSubmoduleSnapshot $source.Url $source.Commit $owner
+            Assert-RemoteSubmoduleChildren $snapshot $owner
+        }
+    } catch {throw (New-GuardedCheckoutFailure $_)}
+}
 function Assert-SubmoduleGitConfig([string[]]$Git) {
     # The worker supplies hooksPath, disables recursion and leaves LFS filters
     # for the isolated build. Reject other executable or URL-rewriting config.
@@ -188,25 +261,9 @@ function Update-PinnedSubmodules(
     $declarations=@(Get-SubmoduleDeclarations $git $Tree)
     $gitDir=Get-PlainAbsolutePath (Invoke-Checked git ($git+@('rev-parse','--absolute-git-dir')))
     foreach ($pin in $pins) {
-        Assert-SafeSubmodulePath $pin.Path
-        $paths=@($declarations | Where-Object { $_.Key -ceq 'path' -and $_.Value -ieq $pin.Path })
-        if ($paths.Count -ne 1 -or $paths[0].Value -cne $pin.Path) { throw 'Gitlink declaration is missing or ambiguous.' }
-        $name=$paths[0].Name
-        Assert-SafeSubmodulePath $name
-        if (@($declarations | Where-Object { $_.Name -ieq $name -and $_.Key -ceq 'path' }).Count -ne 1) {
-            throw 'Submodule name is ambiguous.'
-        }
-        $urls=@($declarations | Where-Object { $_.Name -ieq $name -and $_.Key -ceq 'url' })
-        if ($urls.Count -ne 1 -or $urls[0].Name -cne $name -or ($LocalFixture -and $urls[0].Value -cnotin $ApprovedUrls)) {
-            throw 'Submodule source requires repository-specific approval.'
-        }
-        $url=$urls[0].Value
-        if ($LocalFixture) {
-            if (![IO.Path]::IsPathFullyQualified($url)) { throw 'Invalid fixture source.' }
-        } elseif ($url -cnotmatch '^https://[a-zA-Z0-9][a-zA-Z0-9.-]*(?::[0-9]{1,5})?/[a-zA-Z0-9_.-]+(/[a-zA-Z0-9_.-]+)*\z' -or
-            $url -match '/\.{1,2}(/|$)') {
-            throw 'Unsupported submodule source. Use an approved absolute HTTPS URL.'
-        }
+        $source=Get-SubmoduleSource $pin $declarations $ApprovedUrls -LocalFixture:$LocalFixture
+        $name=$source.Name
+        $url=$source.Url
         $snapshot=$null
         if (!$LocalFixture -and !$LocalRecheck) {
             try { $snapshot=Get-VerifiedSubmoduleSnapshot $url $pin.Commit $Owner } catch {
@@ -247,6 +304,7 @@ function Update-PinnedSubmodules(
         } else {Assert-FreshSubmoduleDestination $child $metadata}
 
         if (!$LocalFixture -and !$LocalRecheck) { $before=Get-VerifiedSubmoduleSnapshot $url $pin.Commit $Owner; if ($before.Base -cne $snapshot.Base -or $before.Default -cne $snapshot.Default -or $before.Repository -cne $snapshot.Repository -or $before.RepositoryId -ne $snapshot.RepositoryId) {throw 'Submodule authorization changed before checkout.'} }
+        if (!$LocalFixture -and !$VerifyOnly -and $current -cne $pin.Commit) {Assert-RemoteSubmoduleChildren $before $Owner}
         Assert-AuthorizedCheckoutIdentity $Tree $identity
         Assert-GuardedCheckoutPopulation $Tree
         if ((Get-CheckoutSubmoduleFingerprint $Tree) -cne $fingerprint) {throw 'Submodule declarations or pins changed before checkout.'}

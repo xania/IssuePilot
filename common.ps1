@@ -114,7 +114,7 @@ function Set-LocalAgentEnvironment($Info) {
     Set-ProcessEnvironmentOverrides $Info (Get-LocalAgentEnvironmentOverrides)
 }
 
-function Invoke-SandboxProbeProcess([string] $ProviderName,[string[]] $Arguments,[int]$TimeoutSeconds=60,[scriptblock]$CheckCancellation) {
+function Invoke-SandboxProbeProcess([string] $ProviderName,[string[]] $Arguments,[int]$TimeoutSeconds=60,[scriptblock]$CheckCancellation,[scriptblock]$BeforeStart) {
     # Reuse the same narrow child wrapper as real agents, but only run Codex's
     # no-model sandbox command. Never alter the parent process environment.
     $request = Join-Path ([IO.Path]::GetTempPath()) ("issuepilot-sandbox-probe-"+[guid]::NewGuid().ToString('N')+'.json')
@@ -129,6 +129,7 @@ function Invoke-SandboxProbeProcess([string] $ProviderName,[string[]] $Arguments
         $info.RedirectStandardOutput=$info.RedirectStandardError=$true
         if ($ProviderName -eq 'Ollama') { Set-ProcessEnvironmentOverrides $info (Get-LocalAgentEnvironmentOverrides) }
         foreach ($arg in @('-NoProfile','-File',"$PSScriptRoot/agent.ps1",$request)) { $info.ArgumentList.Add($arg) }
+        if ($BeforeStart){& $BeforeStart}
         $proc=[Diagnostics.Process]::Start($info)
         $stdout=$proc.StandardOutput.ReadToEndAsync()
         $stderr=$proc.StandardError.ReadToEndAsync()

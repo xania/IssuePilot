@@ -147,6 +147,7 @@ function Invoke-RepositoryVerification($Policy,[string]$Tree,[string]$Head,[stri
     if (!$IsWindows -or (Get-ConfiguredWindowsSandbox $cfg) -cne 'mxc') {
         throw 'Repository verification requires strict Windows MXC.'
     }
+    $authorization=New-AgentCheckoutAuthorization $Tree $Head
     $adapter=Assert-TrustedVerificationScript $Policy @($Tree,$state,$root)
     $arguments=@('sandbox','--permission-profile',':workspace','--include-managed-config')
     $arguments+=@(Get-WindowsSandboxArguments $selectedProvider)
@@ -154,10 +155,14 @@ function Invoke-RepositoryVerification($Policy,[string]$Tree,[string]$Head,[stri
     $arguments+=@('-C',$Tree,'--',(Get-LocalAgentShell),'-NoProfile','-NonInteractive','-File',$adapter,$Tree,$Head)
     Test-Cancellation
     $startedAt=[datetime]::UtcNow.ToString("yyyy-MM-dd'T'HH:mm:ss'Z'")
-    $capture=Invoke-SandboxProbeProcess $selectedProvider $arguments -TimeoutSeconds 1200 -CheckCancellation { Test-Cancellation }
+    Assert-AgentWorktreeSubmodules $Tree $cfg $authorization
+    $capture=Invoke-SandboxProbeProcess $selectedProvider $arguments -TimeoutSeconds 1200 -CheckCancellation { Test-Cancellation } -BeforeStart {
+        Test-Cancellation
+        Assert-AgentWorktreeSubmodules $Tree $cfg $authorization
+    }
     Test-Cancellation
     $result=ConvertFrom-RepositoryVerificationEnvelope $capture $Head
-    Prepare-WorktreeSubmodules $Tree $cfg $Head -VerifyOnly
+    Assert-AgentWorktreeSubmodules $Tree $cfg $authorization
     if ((Invoke-Checked git @('-C',$Tree,'rev-parse','HEAD')) -cne $Head -or
         (Invoke-GuardedCheckoutGit $Tree @('status','--porcelain','--untracked-files=all','--ignore-submodules=all'))) {
         throw 'Repository verification changed the candidate.'

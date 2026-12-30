@@ -23,6 +23,9 @@ function G([string[]]$Arguments) {
     return ($result -join [Environment]::NewLine)
 }
 function Test-Cancellation {}
+function Assert-SubmoduleCommitSources($Tree,$Head,$Config) {
+    $null=@(Get-CommitSubmoduleSources $Tree $Head -ApprovedUrls @($Config.fixtureUrls) -LocalFixture)
+}
 function Prepare-WorktreeSubmodules($Tree,$Config,$ExpectedHead,[switch]$VerifyOnly) {
     Assert-GuardedCheckoutPopulation $Tree
     Update-PinnedSubmodules $Tree @($Config.fixtureUrls) $ExpectedHead -LocalFixture -VerifyOnly:$VerifyOnly

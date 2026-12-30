@@ -26,7 +26,7 @@ function New-ReadMetadata($Comparison,[bool]$Moved,[bool]$DefaultChanged,[bool]$
                 $state.RefReads++
                 return [pscustomobject]@{ref='refs/heads/trunk';object=[pscustomobject]@{type='commit';sha=if($Moved -and $state.RefReads -gt 1){$o}else{$b}}}
             }
-            "^repos/owner/module/commits/$p$" { return [pscustomobject]@{sha=$p} }
+            "^repos/owner/module/commits/$p$" { return [pscustomobject]@{sha=$p;commit=[pscustomobject]@{tree=[pscustomobject]@{sha=('d'*40)}}} }
             '^repos/owner/module/compare/.*[?&]page=([0-9]+)$' {
                 if($Comparison -is [array]) {return $Comparison[[int]$Matches[1]-1]}
                 return $Comparison
@@ -35,8 +35,17 @@ function New-ReadMetadata($Comparison,[bool]$Moved,[bool]$DefaultChanged,[bool]$
         }
     }.GetNewClosure()
 }
-function Verify($Comparison,[bool]$Moved=$false,[bool]$Changed=$false,[bool]$OwnerChanged=$false) {
-    Get-VerifiedSubmoduleSnapshot 'https://github.com/owner/module.git' $pin $owner (New-ReadMetadata $Comparison $Moved $Changed $OwnerChanged)
+function New-SignatureEvidence([string]$Mode='owner') {
+    return {
+        param($Repository,$Sha)
+        $actor=[pscustomobject]@{login='owner';databaseId=42}
+        $signer=if($Mode -eq 'owner'){$actor}else{[pscustomobject]@{login='web-flow';databaseId=19864447}}
+        $pr=[pscustomobject]@{baseRepository=[pscustomobject]@{databaseId=if($Mode -eq 'wrong-repo'){99}else{17}};author=$actor;mergedBy=if($Mode -eq 'foreign-merger'){[pscustomobject]@{login='foreign';databaseId=99}}else{$actor};mergeCommit=[pscustomobject]@{oid=if($Mode -eq 'wrong-sha'){'e'*40}else{$Sha}}}
+        [pscustomobject]@{databaseId=17;nameWithOwner=$Repository;object=[pscustomobject]@{oid=$Sha;author=[pscustomobject]@{user=$actor};signature=[pscustomobject]@{isValid=$Mode -ne 'invalid';state='VALID';wasSignedByGitHub=$Mode -ne 'owner';signer=$signer};associatedPullRequests=[pscustomobject]@{nodes=@($pr)}}}
+    }.GetNewClosure()
+}
+function Verify($Comparison,[bool]$Moved=$false,[bool]$Changed=$false,[bool]$OwnerChanged=$false,[string]$Mode='owner') {
+    Get-VerifiedSubmoduleSnapshot 'https://github.com/owner/module.git' $pin $owner (New-ReadMetadata $Comparison $Moved $Changed $OwnerChanged) (New-SignatureEvidence $Mode)
 }
 function Reject($Comparison,[bool]$Moved=$false,[bool]$Changed=$false,[bool]$OwnerChanged=$false) {
     $stopped=$false
@@ -53,6 +62,14 @@ Reject (New-Compare @() 'ahead' $base 2)
 Reject (New-Compare @((New-Evidence $pin))) $true
 Reject (New-Compare @((New-Evidence $pin))) $false $true
 Reject (New-Compare @((New-Evidence $pin))) $false $false $true
+$web=New-Compare @((New-Evidence $pin 42 $true 19864447))
+$verified=Verify $web $false $false $false 'webflow'
+if($verified.Pin -cne $pin){throw 'Owner-attributed GitHub merge rejected'}
+foreach($mode in @('wrong-repo','foreign-merger','wrong-sha','invalid')){
+    $held=$false
+    try {$null=Verify $web $false $false $false $mode}catch{$held=$true}
+    if(!$held){throw "Unsafe web-flow evidence accepted: $mode"}
+}
 $first=@(1..100|ForEach-Object {New-Evidence ('{0:x40}' -f $_)})
 $pages=@((New-Compare $first 'ahead' $base 101),(New-Compare @((New-Evidence $pin)) 'ahead' $base 101))
 $verified=Verify $pages
@@ -64,3 +81,36 @@ $stopped=$false
 try{$null=Get-VerifiedSubmoduleSnapshot 'https://github.com/foreign/module.git' $pin $owner}catch{$stopped=$true}
 if(!$stopped){throw 'Foreign repository accepted'}
 'PASS: exact default-relative range, foreign ancestor, unsigned or web-flow-only commit, incomplete compare, changed tip/default/owner, already merged pin, foreign source.'
+# Recursive immutable proof: nested source is parsed from the verified blob
+# before a worktree is populated. No network or candidate scripts are used.
+. "$PSScriptRoot/../native.ps1"
+. "$PSScriptRoot/../workspace.ps1"
+$treeId='d'*40;$childTree='e'*40;$manifest='f'*40
+foreach($foreign in @($false,$true)){
+    $nestedUrl=if($foreign){'https://github.com/foreign/leaf.git'}else{'https://github.com/owner/leaf.git'}
+    $body="[submodule `"leaf`"]`n path = leaf`n url = $nestedUrl`n"
+    $bytes=[Text.Encoding]::UTF8.GetBytes($body)
+    $state=[pscustomobject]@{Calls=0}
+    $metadata={
+        param($Endpoint)
+        if($Endpoint -ceq "repos/owner/module/git/trees/${treeId}?recursive=1"){
+            return [pscustomobject]@{sha=$treeId;truncated=$false;tree=@([pscustomobject]@{path='.gitmodules';mode='100644';type='blob';sha=$manifest},[pscustomobject]@{path='leaf';mode='160000';type='commit';sha=$pin})}
+        }
+        if($Endpoint -ceq "repos/owner/module/git/blobs/$manifest"){
+            return [pscustomobject]@{sha=$manifest;encoding='base64';size=$bytes.Length;content=[Convert]::ToBase64String($bytes)}
+        }
+        if($Endpoint -ceq "repos/owner/leaf/git/trees/${childTree}?recursive=1"){
+            return [pscustomobject]@{sha=$childTree;truncated=$false;tree=@()}
+        }
+        throw "Unexpected fixture endpoint $Endpoint"
+    }.GetNewClosure()
+    $snapshot={
+        param($url,$sha,$owner)
+        $state.Calls++
+        if($url -cne 'https://github.com/owner/leaf.git' -or $sha -cne $pin){throw 'Foreign nested pin'}
+        return [pscustomobject]@{Repository='owner/leaf';Tree=$childTree;Pin=$sha}
+    }.GetNewClosure()
+    $held=$false
+    try {Assert-RemoteSubmoduleChildren ([pscustomobject]@{Repository='owner/module';Tree=$treeId}) $owner 0 $metadata $snapshot} catch {$held=$true;if(!$foreign){throw}}
+    if($held -ne $foreign -or $state.Calls -ne 1){throw 'Nested source proof failed'}
+}

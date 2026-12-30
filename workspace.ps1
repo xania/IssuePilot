@@ -30,11 +30,12 @@ function Assert-GuardedCheckoutPopulation([string]$Path) {
     if (!(Test-Path -LiteralPath $index -PathType Leaf)) {throw 'Retained candidate has no populated index; preserve it for inspection.'}
     $null=Get-PlainAbsolutePath $index
 }
-function Complete-NewIssueWorktree([string]$Path,$Authorization,[scriptblock]$VerifyBeforePopulate) {
+function Complete-NewIssueWorktree([string]$Path,$Authorization,$Config,[scriptblock]$VerifyBeforePopulate) {
     if ($VerifyBeforePopulate) {$null=& $VerifyBeforePopulate $Path}
     if (@(Get-ChildItem -LiteralPath $Path -Force | Where-Object Name -cne '.git').Count) {
         throw 'New candidate is unexpectedly populated; preserve it for review.'
     }
+    Assert-SubmoduleCommitSources $Path $Authorization.Head $Config
     Assert-AuthorizedCheckoutIdentity $Path $Authorization
     if ((Invoke-Checked git @('-C',$Path,'rev-parse','HEAD')) -cne $Authorization.Head) {throw 'Authorized commit changed before population.'}
     $marker=Get-GuardedPopulationMarker $Path
@@ -61,10 +62,11 @@ function Confirm-GuardedWorktree([string]$Path,[string]$Head,$Config) {
 # by exact identity validation, safe population and submodule checking.
 function New-GuardedWorktree([string]$Checkout,[string]$Path,[string]$Head,$Config,[string[]]$Registration,[scriptblock]$VerifyBeforePopulate) {
     if ($Head -cnotmatch '^[a-f0-9]{40,64}$') {throw 'Invalid exact checkout identity.'}
+    Assert-SubmoduleCommitSources $Checkout $Head $Config
     $null=Invoke-GuardedCheckoutGit $Checkout (@('worktree','add','--no-checkout')+$Registration)
     if ((Invoke-Checked git @('-C',$Path,'rev-parse','HEAD')) -cne $Head) {throw 'Guarded checkout identity changed before population.'}
     $authorization=New-AgentCheckoutAuthorization $Path $Head -BeforePopulation
-    Complete-NewIssueWorktree $Path $authorization $VerifyBeforePopulate
+    Complete-NewIssueWorktree $Path $authorization $Config $VerifyBeforePopulate
     Assert-AuthorizedCheckoutIdentity $Path $authorization
     Confirm-GuardedWorktree $Path $Head $Config
 }
@@ -126,6 +128,7 @@ function Open-IssueWorktree {
         # Keep local commits and pending edits. Never reset or force-push.
         $tip=Invoke-Checked git @('-C',$local,'rev-parse',"refs/remotes/origin/$BranchName")
         if ($remote -cne ($tip+[char]9+$ref)) {throw 'Remote branch changed before integration.'}
+        Assert-SubmoduleCommitSources $path $tip $Config
         $null = Invoke-GuardedCheckoutGit $path @('merge','--ff-only','--no-autostash',$tip)
     }
     $expected=Invoke-Checked git @('-C',$path,'rev-parse','HEAD')
