@@ -201,6 +201,39 @@ try {
             if($worktree -or !(Test-Path (Join-Path $run 'human-disposition'))){throw 'Isolation handler did not fail closed'}
         }
         if((Get-Content (Join-Path $run 'handoff-disposition') -Raw).Trim() -ne 'blocked' -or (Get-Content (Join-Path $run 'human-disposition') -Raw) -notmatch 'without cleanup or automatic paid recovery'){throw 'Isolation failure did not use terminal human route'}
+        # Exercise the entire production catch after a model has introduced a
+        # nested repository and reported an ordinary BLOCKED failure.
+        $catchClause=$workerAst.Find({param($node) $node -is [System.Management.Automation.Language.CatchClauseAst] -and $node.Body.Extent.Text.Contains('if (Test-SelfMaintenanceIsolationError $failure)')},$true)
+        if(!$catchClause){throw 'Worker error catch missing'}
+        # A valid candidate must still reach the existing quota-pause path.
+        & {
+            $cfg=$config;$repo='xania/IssuePilot';$n=11;$local=$live;$worktree=$candidate;$runDir=$run;$selfMaintenanceRoot=$verified
+            function Test-UsagePauseError {return $true}
+            function Set-RunStage {}
+            function Request-Human {throw 'Valid candidate was incorrectly held'}
+            . ([scriptblock]::Create('$PSScriptRoot=$live; try { throw "Fixture quota pause" } '+$catchClause.Extent.Text))
+            if((Get-Content (Join-Path $run 'paused') -Raw).Trim() -ne 'codex-usage'){throw 'Valid candidate did not preserve quota pause'}
+        }
+        $nestedFailure=Join-Path $candidate 'failed-attempt-repository'
+        $null=New-Item -ItemType Directory -Path $nestedFailure
+        $null=Invoke-Checked git @('-C',$nestedFailure,'init')
+        & {
+            $cfg=$config;$repo='xania/IssuePilot';$n=11;$local=$live;$worktree=$candidate;$runDir=$run;$selfMaintenanceRoot=$verified
+            $AllowErrorTriage=$true;$Mode='Pipeline';$kind='implement';$claimed=$true;$stage='implementation'
+            function Complete-AgentHandoffs($State) {if($State -ne 'blocked'){throw 'Wrong handoff disposition'}}
+            function Request-Human($Message) {
+                if($worktree){throw 'Unsafe candidate retained as cleanup target'}
+                $Message|Set-Content (Join-Path $run 'failed-attempt-human')
+            }
+            function Test-UsagePauseError {throw 'Unsafe candidate reached quota handling'}
+            function Set-IssueStatus {throw 'Unsafe candidate reached automatic error triage'}
+            . ([scriptblock]::Create('$PSScriptRoot=$live; try { throw "Implementation BLOCKED" } '+$catchClause.Extent.Text))
+            if($worktree -or !(Test-Path (Join-Path $run 'failed-attempt-human')) -or (Test-Path (Join-Path $run 'pipeline-next'))){throw 'Failed attempt escaped terminal isolation handling'}
+        }
+        if((Get-Content (Join-Path $run 'failed-attempt-human') -Raw) -notmatch 'without cleanup or automatic paid recovery'){throw 'Failed attempt did not stop before paid recovery'}
+        $nestedFailureResolved=[IO.Path]::GetFullPath($nestedFailure)
+        if(!$nestedFailureResolved.StartsWith($candidate+[IO.Path]::DirectorySeparatorChar,[StringComparison]::OrdinalIgnoreCase)){throw 'Invalid fixture cleanup'}
+        Remove-Item -LiteralPath $nestedFailureResolved -Recurse -Force
         Assert-Rejected {Assert-SelfMaintenanceWriteBoundary $verified $verified 'Codex'}
         if((Get-Content (Join-Path $live 'worker.ps1') -Raw).Trim() -cne 'live sentinel'){throw 'Live fixture modified'}
         if(Get-ChildItem $candidate,$run -Force -File -Filter '*boundary-*.tmp'){throw 'Probe sentinels retained'}

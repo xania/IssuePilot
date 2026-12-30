@@ -388,6 +388,12 @@ try {
     Invoke-Review
 } catch {
     $failure = $_
+    # Every failed writable attempt must pass the same candidate identity gate
+    # before quota handling or scheduling another agent.
+    if ($selfMaintenanceRoot -and $worktree -and !(Test-SelfMaintenanceIsolationError $failure)) {
+        try { Assert-SelfMaintenanceCandidateIdentity $cfg $repo $n $state $worktree $local $PSScriptRoot $baseSha $selfMaintenanceRoot }
+        catch { $failure = $_ }
+    }
     if (Test-SelfMaintenanceIsolationError $failure) {
         # Do not stage, commit or remove an unverified path, nor queue a paid retry.
         $worktree=$null
