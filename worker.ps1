@@ -273,7 +273,7 @@ try {
     if ($kind -eq 'triage') { Invoke-ErrorTriage; return }
     $selfMaintenance=($kind -notin 'review','cloud-review') -and (Test-SelfMaintenanceEnabled $cfg $repo)
     if ($kind -eq 'merge-conflict') {
-        if ($selfMaintenance) {Request-Human 'Self-maintenance conflict integration requires verified candidate isolation; no conflict agent was started.';return}
+        if ($selfMaintenance) {throw (New-SelfMaintenanceIsolationError 'Self-maintenance conflict integration requires verified candidate isolation; no conflict agent was started.')}
         Invoke-MergeConflictRepair
         return
     }
@@ -398,7 +398,7 @@ try {
         # Do not stage, commit or remove an unverified path, nor queue a paid retry.
         $worktree=$null
         try { Complete-AgentHandoffs 'blocked' } catch { Write-LocalCleanupWarning 'Could not flag failed handoff.' }
-        Request-Human 'Self-maintenance isolation could not be verified. Candidate retained without cleanup or automatic paid recovery.'
+        Request-Human "$($failure.Exception.Message) Candidate retained without cleanup or automatic paid recovery."
         return
     }
     if (Test-UsagePauseError $failure) {

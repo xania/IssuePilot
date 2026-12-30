@@ -244,7 +244,14 @@ function Get-PlainAbsolutePath([string]$Path) {
     return $full
 }
 function Assert-PlainCandidateTree([string]$Path,[switch]$CandidateRoot) {
-    foreach ($entry in (Get-ChildItem -LiteralPath $Path -Force -ErrorAction Stop)) {
+    $entries=@(Get-ChildItem -LiteralPath $Path -Force -ErrorAction Stop)
+    # Bare repositories put Git metadata directly in the directory, not in .git.
+    # Reject repository-shaped directories without opening or executing Git there.
+    $names=@($entries | ForEach-Object Name)
+    if ('HEAD' -iin $names -and ('objects' -iin $names -or 'commondir' -iin $names)) {
+        throw 'Nested bare Git repository is outside self-maintenance scope.'
+    }
+    foreach ($entry in $entries) {
         if (($entry.Attributes -band [IO.FileAttributes]::ReparsePoint) -or $entry.LinkType) { throw 'Linked candidate entry.' }
         if ($entry.Name -ieq '.git') {
             if (!$CandidateRoot -or $entry.PSIsContainer) {throw 'Nested Git repository or linked worktree is outside self-maintenance scope.'}
@@ -331,8 +338,8 @@ function Assert-SelfMaintenanceWriteBoundary([string]$Root,[string]$RunDirectory
     }
 }
 
-function New-SelfMaintenanceIsolationError {
-    $failure=[InvalidOperationException]::new('Self-maintenance sandbox preflight failed; human review required. Candidate retained without cleanup.')
+function New-SelfMaintenanceIsolationError([string]$Message='Self-maintenance sandbox preflight failed; human review required.') {
+    $failure=[InvalidOperationException]::new($Message)
     $failure.Data['issuepilot-self-maintenance-isolation']=$true
     return $failure
 }

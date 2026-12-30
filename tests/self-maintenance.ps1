@@ -86,6 +86,14 @@ try {
         $nestedResolved=[IO.Path]::GetFullPath($nestedRepo)
         if(!$nestedResolved.StartsWith($candidate+[IO.Path]::DirectorySeparatorChar,[StringComparison]::OrdinalIgnoreCase)){throw 'Invalid fixture cleanup'}
         Remove-Item -LiteralPath $nestedResolved -Recurse -Force
+        $nestedBare=Join-Path $candidate 'unrelated-bare-repository'
+        $null=Invoke-Checked git @('init','--bare',$nestedBare)
+        Assert-Rejected {Assert-SelfMaintenanceLocationBeforeOpen $config 'xania/IssuePilot' 11 $state $candidate $live $live $baseSha}
+        Assert-Rejected {Get-VerifiedSelfMaintenanceRoot $config 'xania/IssuePilot' 11 $state $candidate $live $live $baseSha}
+        Assert-Rejected {Assert-SelfMaintenanceAgentPreflight $config 'xania/IssuePilot' 11 $state $candidate $live $live $baseSha $verified $run 'Codex'}
+        $bareResolved=[IO.Path]::GetFullPath($nestedBare)
+        if(!$bareResolved.StartsWith($candidate+[IO.Path]::DirectorySeparatorChar,[StringComparison]::OrdinalIgnoreCase)){throw 'Invalid fixture cleanup'}
+        Remove-Item -LiteralPath $bareResolved -Recurse -Force
         $nestedTree=Join-Path $candidate 'unrelated-linked-tree'
         $null=Invoke-Checked git @('-C',$live,'worktree','add','--detach',$nestedTree,'HEAD')
         Assert-Rejected {Assert-SelfMaintenanceLocationBeforeOpen $config 'xania/IssuePilot' 11 $state $candidate $live $live $baseSha}
@@ -159,11 +167,30 @@ try {
         Assert-Rejected {Assert-SelfMaintenanceWriteBoundary $verified $run 'fixture-escape'}
         $workerAst=[System.Management.Automation.Language.Parser]::ParseFile((Join-Path $PSScriptRoot '../worker.ps1'),[ref]$tokens,[ref]$errors)
         $conflict=$workerAst.Find({param($node) $node -is [System.Management.Automation.Language.IfStatementAst] -and $node.Extent.Text.StartsWith("if (`$kind -eq 'merge-conflict')")},$true)
+        $conflictCatch=$workerAst.Find({param($node) $node -is [System.Management.Automation.Language.CatchClauseAst] -and $node.Body.Extent.Text.Contains('if (Test-SelfMaintenanceIsolationError $failure)')},$true)
+        $requestHuman=$workerAst.Find({param($node) $node -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -eq 'Request-Human'},$true)
+        if(!$conflict -or !$conflictCatch -or !$requestHuman){throw 'Missing terminal conflict disposition'}
         & {
-            $kind='merge-conflict';$selfMaintenance=$true
-            function Request-Human($Message) {$Message|Set-Content (Join-Path $run 'conflict-hold')}
+            $kind='merge-conflict';$selfMaintenance=$true;$selfMaintenanceRoot=$null;$worktree=$null
+            $AllowErrorTriage=$true;$Mode='Pipeline';$claimed=$true;$repo='xania/IssuePilot';$n=11;$runDir=$run
+            $labels=@{human='human-review';error='error'}
+            . ([scriptblock]::Create($requestHuman.Extent.Text))
+            function Complete-AgentHandoffs($State) {if($State -ne 'blocked'){throw 'Unexpected handoff'}}
+            function Set-IssueStatus($Label,$Color) {
+                if($Label -ne 'human-review'){throw 'Conflict hold reached automatic recovery'}
+                $Label|Set-Content (Join-Path $run 'conflict-label')
+            }
+            function Invoke-Checked($Command,$Arguments) {
+                if($Command -ne 'gh' -or $Arguments -notcontains 'comment'){throw 'Unexpected action'}
+                $Arguments[-1]|Set-Content (Join-Path $run 'conflict-hold')
+                throw 'Fixture comment failure'
+            }
             function Invoke-MergeConflictRepair {throw 'Unverified conflict route launched'}
-            . ([scriptblock]::Create($conflict.Extent.Text))
+            function Test-UsagePauseError {throw 'Conflict hold reached quota handling'}
+            $failed=$false
+            try { . ([scriptblock]::Create('try { '+$conflict.Extent.Text+' } '+$conflictCatch.Extent.Text)) }
+            catch {if($_.Exception.Message -notmatch 'Fixture comment failure'){throw};$failed=$true}
+            if(!$failed -or (Get-Content (Join-Path $run 'conflict-label') -Raw).Trim() -ne 'human-review' -or (Test-Path (Join-Path $run 'pipeline-next'))){throw 'Notification failure escaped terminal isolation hold'}
         }
         if((Get-Content (Join-Path $run 'conflict-hold') -Raw) -notmatch 'no conflict agent was started'){throw 'Self-maintenance conflict route did not defer'}
         # Execute the production worker's actual Invoke-Codex entry function;
