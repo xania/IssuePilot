@@ -32,9 +32,7 @@ function Test-Cancellation {
 function Invoke-Codex($Settings,$PromptText,$Sandbox,$OutputFile) {
     Test-Cancellation
     if ($Sandbox -eq 'workspace-write' -and $selfMaintenanceRoot) {
-        $verified=Get-VerifiedSelfMaintenanceRoot $cfg $repo $n $state $worktree $local $PSScriptRoot
-        if ($verified -cne $selfMaintenanceRoot) { throw 'Self-maintenance sandbox preflight failed: candidate changed.' }
-        Assert-SelfMaintenanceWriteBoundary $verified $runDir $selectedProvider
+        Assert-SelfMaintenanceAgentPreflight $cfg $repo $n $state $worktree $local $PSScriptRoot $selfMaintenanceRoot $runDir $selectedProvider
     }
     Set-RunStage $stage
     $a = Get-AgentArguments $Settings $Sandbox $OutputFile $worktree
@@ -302,10 +300,12 @@ try {
     $baseSha = Invoke-Checked git @('-C',$local,'rev-parse',"refs/remotes/origin/$base")
     if ($kind -notin 'review','cloud-review') {
         $commonDir = Invoke-Checked git @('-C',$local,'rev-parse','--path-format=absolute','--git-common-dir')
-        $worktree = Open-IssueWorktree $branch $managedPath
         if (Test-SelfMaintenanceEnabled $cfg $repo) {
-            try { $selfMaintenanceRoot=Get-VerifiedSelfMaintenanceRoot $cfg $repo $n $state $worktree $local $PSScriptRoot }
-            catch { Request-Human 'Self-maintenance isolation could not be verified; no candidate-source exception granted.'; return }
+            # Assign the cleanup target only after all pre-open and post-open verification succeeds.
+            $selfMaintenanceRoot=Open-VerifiedSelfMaintenanceWorktree $cfg $repo $n $state $managedPath $local $PSScriptRoot $branch
+            $worktree=$selfMaintenanceRoot
+        } else {
+            $worktree = Open-IssueWorktree $branch $managedPath
         }
         $errorRepairPrompt = ''
         if ($kind -in 'repair','repair-recover') {
@@ -374,6 +374,13 @@ try {
     Invoke-Review
 } catch {
     $failure = $_
+    if (Test-SelfMaintenanceIsolationError $failure) {
+        # Do not stage, commit or remove an unverified path, nor queue a paid retry.
+        $worktree=$null
+        try { Complete-AgentHandoffs 'blocked' } catch { Write-LocalCleanupWarning 'Could not flag failed handoff.' }
+        Request-Human 'Self-maintenance isolation could not be verified. Candidate retained without cleanup or automatic paid recovery.'
+        return
+    }
     if (Test-UsagePauseError $failure) {
         $stage = 'paused'
         Set-RunStage $stage

@@ -41,9 +41,25 @@ try {
         Assert-Rejected {Get-VerifiedSelfMaintenanceRoot $config 'xania/IssuePilot' 12 $state $candidate $live $live}
         Assert-Rejected {Get-VerifiedSelfMaintenanceRoot $config 'xania/ObjectMapper' 11 $state $candidate $live $live}
         Assert-Rejected {Get-VerifiedSelfMaintenanceRoot $config 'xania/IssuePilot' 11 $state $live $live $live}
+        $next=Join-Path $state 'worktrees/xania_IssuePilot/issue-12'
+        Assert-SelfMaintenanceLocationBeforeOpen $config 'xania/IssuePilot' 12 $state $next $live $live
+        if(Test-Path $next){throw 'Pre-open check mutated the filesystem'}
+        $null=New-Item -ItemType Junction -Path $next -Target $live
+        try {Assert-Rejected {Assert-SelfMaintenanceLocationBeforeOpen $config 'xania/IssuePilot' 12 $state $next $live $live}}
+        finally {Remove-Item -LiteralPath $next -Force}
         $link=Join-Path $candidate 'escape'
         $null=New-Item -ItemType Junction -Path $link -Target $live
         Assert-Rejected {Get-VerifiedSelfMaintenanceRoot $config 'xania/IssuePilot' 11 $state $candidate $live $live}
+        # Invoke the same opening gate used by the worker. A malicious retained
+        # tree must be rejected before even the *mocked* Git open can mutate it.
+        & {
+            function Open-IssueWorktree($BranchName,$DefaultPath) {
+                'unexpected-open' | Set-Content (Join-Path $run 'open-touched')
+                return $DefaultPath
+            }
+            Assert-Rejected {Open-VerifiedSelfMaintenanceWorktree $config 'xania/IssuePilot' 11 $state $candidate $live $live 'readypilot/issue-11'}
+            if(Test-Path (Join-Path $run 'open-touched')){throw 'Rejected worktree was opened before validation'}
+        }
         Remove-Item -LiteralPath $link -Force
         $null=Invoke-Checked git @('-C',$live,'remote','set-url','origin','https://github.com/xania/Other.git')
         Assert-Rejected {Get-VerifiedSelfMaintenanceRoot $config 'xania/IssuePilot' 11 $state $candidate $live $live}
@@ -62,6 +78,41 @@ try {
         Assert-SelfMaintenanceWriteBoundary $verified $run 'Codex'
         Assert-SelfMaintenanceWriteBoundary $verified $run 'Ollama'
         Assert-Rejected {Assert-SelfMaintenanceWriteBoundary $verified $run 'fixture-escape'}
+        # Execute the production worker's actual Invoke-Codex entry function;
+        # the first operation after cancellation must reject a bad scope before
+        # any agent launch or run-stage setup. Test normal, recovery, fallback.
+        $workerAst=[System.Management.Automation.Language.Parser]::ParseFile((Join-Path $PSScriptRoot '../worker.ps1'),[ref]$tokens,[ref]$errors)
+        $invoke=$workerAst.Find({param($node) $node -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -eq 'Invoke-Codex'},$true)
+        & {
+            . ([scriptblock]::Create($invoke.Extent.Text))
+            function Test-Cancellation {}
+            function Set-RunStage {throw 'Model launch was reached after isolation failure'}
+            $repo='xania/IssuePilot';$n=11;$local=$live;$worktree=$candidate;$runDir=$run;$selfMaintenanceRoot=$verified
+            foreach($kind in 'implement','recover','repair-recover'){
+                foreach($selectedProvider in 'Codex','Ollama','fixture-escape'){
+                    $selfMaintenanceRoot=if($selectedProvider -eq 'fixture-escape'){$verified}else{$live}
+                    $held=$false
+                    try {Invoke-Codex @{} 'fixture' 'workspace-write' (Join-Path $run 'report') } catch {
+                        if (!(Test-SelfMaintenanceIsolationError $_)){throw}
+                        $held=$true
+                    }
+                    if(!$held){throw 'Unverified model attempt proceeded'}
+                }
+            }
+        }
+        # Exercise the exact isolation branch of the worker's error handler
+        # without invoking any other branch or running a dispatcher.
+        $handler=$workerAst.Find({param($node) $node -is [System.Management.Automation.Language.IfStatementAst] -and $node.Extent.Text.StartsWith('if (Test-SelfMaintenanceIsolationError $failure)')},$true)
+        if(!$handler){throw 'Worker isolation error branch missing'}
+        & {
+            function Complete-AgentHandoffs($State) {'blocked'|Set-Content (Join-Path $run 'handoff-disposition')}
+            function Request-Human($Message) {if($worktree){throw 'Rejected worktree still eligible for cleanup'};$Message|Set-Content (Join-Path $run 'human-disposition')}
+            $worktree=$candidate
+            try {throw (New-SelfMaintenanceIsolationError)} catch {$failure=$_}
+            . ([scriptblock]::Create($handler.Extent.Text))
+            if($worktree -or !(Test-Path (Join-Path $run 'human-disposition'))){throw 'Isolation handler did not fail closed'}
+        }
+        if((Get-Content (Join-Path $run 'handoff-disposition') -Raw).Trim() -ne 'blocked' -or (Get-Content (Join-Path $run 'human-disposition') -Raw) -notmatch 'without cleanup or automatic paid recovery'){throw 'Isolation failure did not use terminal human route'}
         Assert-Rejected {Assert-SelfMaintenanceWriteBoundary $verified $verified 'Codex'}
         if((Get-Content (Join-Path $live 'worker.ps1') -Raw).Trim() -cne 'live sentinel'){throw 'Live fixture modified'}
         if(Get-ChildItem $candidate,$run -Force -File -Filter '*boundary-*.tmp'){throw 'Probe sentinels retained'}

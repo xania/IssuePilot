@@ -210,7 +210,7 @@ function Test-SelfMaintenanceEnabled($Config,[string]$Repository) {
     if (!$Config.PSObject.Properties['selfMaintenanceRepositories']) { return $false }
     $allowed=$Config.selfMaintenanceRepositories
     if ($allowed -isnot [array] -or @($allowed | Where-Object { $_ -isnot [string] -or $_ -cne 'xania/IssuePilot' }).Count -or $allowed.Count -gt 1) {
-        throw 'Invalid trusted self-maintenance repository configuration.'
+        throw (New-SelfMaintenanceIsolationError)
     }
     return ($Repository -ieq 'xania/IssuePilot' -and 'xania/IssuePilot' -cin $allowed -and 'xania' -cin $Config.owners)
 }
@@ -285,4 +285,59 @@ function Assert-SelfMaintenanceWriteBoundary([string]$Root,[string]$RunDirectory
     } finally {
         Remove-Item -LiteralPath $inside,$outside -ErrorAction SilentlyContinue
     }
+}
+
+function New-SelfMaintenanceIsolationError {
+    $failure=[InvalidOperationException]::new('Self-maintenance sandbox preflight failed; human review required. Candidate retained without cleanup.')
+    $failure.Data['issuepilot-self-maintenance-isolation']=$true
+    return $failure
+}
+function Test-SelfMaintenanceIsolationError($Failure) {
+    return $Failure.Exception.Data.Contains('issuepilot-self-maintenance-isolation')
+}
+function Assert-SelfMaintenanceLocationBeforeOpen($Config,[string]$Repository,[int]$IssueNumber,[string]$StateDirectory,[string]$Candidate,[string]$Checkout,[string]$Installation) {
+    if (!(Test-SelfMaintenanceEnabled $Config $Repository) -or !$IsWindows -or (Get-ConfiguredWindowsSandbox $Config) -cne 'mxc' -or $IssueNumber -le 0) {
+        throw 'Self-maintenance requires trusted repository opt-in and strict Windows MXC.'
+    }
+    $expected=[IO.Path]::GetFullPath((Join-Path $StateDirectory "worktrees/$($Repository.Replace('/','_'))/issue-$IssueNumber"))
+    if ([IO.Path]::GetFullPath($Candidate) -cne $expected -or $expected -ieq [IO.Path]::GetFullPath($Installation) -or $expected -ieq [IO.Path]::GetFullPath($Checkout)) {throw 'Unexpected candidate path.'}
+    # Walk existing prefixes BEFORE Git or directory creation, including a dangling link.
+    $cursor=$expected
+    while ($cursor) {
+        $existing=try {Get-Item -LiteralPath $cursor -Force -ErrorAction Stop} catch [System.Management.Automation.ItemNotFoundException] {$null}
+        if ($existing) {
+            $null=Get-PlainAbsolutePath $cursor
+            if (!$existing.PSIsContainer) { throw 'Candidate path prefix is not a directory.' }
+            break
+        }
+        $parent=Split-Path -Parent $cursor
+        if (!$parent -or $parent -eq $cursor) {throw 'Candidate parent could not be verified.'}
+        $cursor=$parent
+    }
+    $null=Get-PlainAbsolutePath $Checkout
+    $null=Get-PlainAbsolutePath $Installation
+    Assert-PushDestination $Checkout $Repository
+    $origin=@(git -C $Checkout remote get-url origin)
+    if ($LASTEXITCODE -or $origin.Count -ne 1 -or (Get-GitHubRepository $origin[0]) -ine $Repository){throw 'Candidate repository identity is not verified.'}
+    if ($cursor -ceq $expected) {
+        $null=Get-VerifiedSelfMaintenanceRoot $Config $Repository $IssueNumber $StateDirectory $Candidate $Checkout $Installation
+    } else {
+        $registered=Invoke-Checked git @('-C',$Checkout,'worktree','list','--porcelain')
+        $pathLine='worktree '+$expected.Replace('\','/')
+        if ($pathLine -iin ($registered -split '\r?\n')) {throw 'Missing but still registered candidate; preserve for inspection.'}
+    }
+}
+function Open-VerifiedSelfMaintenanceWorktree($Config,[string]$Repository,[int]$IssueNumber,[string]$StateDirectory,[string]$Candidate,[string]$Checkout,[string]$Installation,[string]$BranchName) {
+    try {
+        Assert-SelfMaintenanceLocationBeforeOpen $Config $Repository $IssueNumber $StateDirectory $Candidate $Checkout $Installation
+        $opened=Open-IssueWorktree $BranchName $Candidate
+        return Get-VerifiedSelfMaintenanceRoot $Config $Repository $IssueNumber $StateDirectory $opened $Checkout $Installation
+    } catch {throw (New-SelfMaintenanceIsolationError)}
+}
+function Assert-SelfMaintenanceAgentPreflight($Config,[string]$Repository,[int]$IssueNumber,[string]$StateDirectory,[string]$Candidate,[string]$Checkout,[string]$Installation,[string]$ExpectedRoot,[string]$RunDirectory,[string]$ProviderName) {
+    try {
+        $verified=Get-VerifiedSelfMaintenanceRoot $Config $Repository $IssueNumber $StateDirectory $Candidate $Checkout $Installation
+        if ($verified -cne $ExpectedRoot) {throw 'Candidate changed.'}
+        Assert-SelfMaintenanceWriteBoundary $verified $RunDirectory $ProviderName
+    } catch {throw (New-SelfMaintenanceIsolationError)}
 }
