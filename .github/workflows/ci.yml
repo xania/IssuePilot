@@ -14,7 +14,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        group: [integration, implementation-base, merge-conflict, remaining]
+        group: [integration, implementation-base, merge-conflict, parallel-review, remaining]
     steps:
       - name: Checkout repository
         uses: actions/checkout@v6
@@ -36,7 +36,7 @@ jobs:
             if ($errors.Count) { throw "PowerShell syntax check failed: $($script.Name)" }
           }
           $allTests = @(Get-ChildItem tests -File -Filter '*.ps1' | Sort-Object Name)
-          $dedicated = @('integration', 'implementation-base', 'merge-conflict')
+          $dedicated = @('integration', 'implementation-base', 'merge-conflict', 'parallel-review')
           if ($env:REGRESSION_GROUP -ceq 'remaining') {
             $tests = @($allTests | Where-Object { $_.BaseName -cnotin $dedicated })
           } elseif ($env:REGRESSION_GROUP -cin $dedicated) {

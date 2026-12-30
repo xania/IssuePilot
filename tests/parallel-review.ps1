@@ -55,6 +55,17 @@ try {
         Assert-True (@(G @('-C',"$dir/clones/fixture/project",'worktree','list')).Count -eq 1) 'Resumed CI-gate left a verification worktree registered in the separate repository'
         'PASS: independent review starts while CI pending; stored approval survives, status-only gate merges same head without re-review'
     } finally {Pop-Location}
+} catch {
+    # This fixture contains only disposable synthetic repositories and mocked
+    # service credentials. Surface the native Git failure before cleanup.
+    foreach ($log in @(Get-ChildItem -LiteralPath "$dir/state/runs" -Filter run.log -File -Recurse -ErrorAction SilentlyContinue)) {
+        $diagnostics=@(Select-String -LiteralPath $log.FullName -Pattern 'worktree remove|fatal:|error:|Local cleanup:' -Context 0,2)
+        if ($diagnostics.Count) {
+            Write-Host ('Fixture Git diagnostics: '+$log.FullName)
+            $diagnostics | ForEach-Object {Write-Host $_.ToString()}
+        }
+    }
+    throw
 } finally {
     $full=[IO.Path]::GetFullPath($dir)
     $temp=[IO.Path]::GetFullPath([IO.Path]::GetTempPath()).TrimEnd([IO.Path]::DirectorySeparatorChar)+[IO.Path]::DirectorySeparatorChar
