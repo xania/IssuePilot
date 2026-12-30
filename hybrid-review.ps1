@@ -128,6 +128,18 @@ function Get-ExactReviewChecks([string]$Sha,[string]$BaseSha) {
         elseif($required.State -eq 'passed' -and $all.State -eq 'passed'){
             Get-ExactCommitCiState $repo $Sha (@($required.Names)+@($all.Names))
         } else{'unverified'}
+    $policy=Get-Variable -Name verificationPolicy -ValueOnly -ErrorAction SilentlyContinue
+    if ($state -ceq 'passed' -and $Sha -cmatch '^[0-9a-f]{40}\z') {
+        try {
+            $verification=Read-HybridRecord "verification-$Sha"
+            if ($policy -or $verification) {
+                $state=if ($policy -and (Test-RepositoryVerificationRecord $verification $policy $Sha $BaseSha)) {
+                    if ($verification.PSObject.Properties['warnings'] -and $verification.warnings.Count) { Publish-PersistedVerificationWarnings $policy $repo $Sha $BaseSha $locks $labels.implement }
+                    Get-RepositoryVerificationCiState $policy $verification $repo $Sha $required.Names
+                } else { 'unverified' }
+            }
+        } catch { $state='unverified' }
+    }
     $current=Get-HybridPR
     if(!(Test-HybridPR $current $Sha $BaseSha)){$state='stale'}
     return [pscustomobject]@{Current=$current;State=$state;Required=$required.State;All=$all.State}
@@ -151,6 +163,10 @@ function Set-ReviewCiFailure {
     # buy another review; use the existing error-triage/correction workflow.
     Set-RunStage 'ci failed'
     Add-Content -LiteralPath $script:LogFile -Value 'Exact-head CI failed; independent code review retained.'
+    if (Get-Variable -Name verificationPolicy -ValueOnly -ErrorAction SilentlyContinue) {
+        Write-Host "Exact-head CI failed for $($pr.url); waiting for new CI evidence with independent review retained."
+        return
+    }
     Set-IssueStatus $labels.error 'B60205'
     if((Get-Variable -Name AllowErrorTriage -ValueOnly -ErrorAction SilentlyContinue) -and $Mode -ne 'Review'){
         Set-Content -LiteralPath (Join-Path $runDir 'pipeline-next') 'error-triage'
@@ -172,13 +188,14 @@ function Invoke-HybridAutoMerge([string]$Sha,[string]$BaseSha,[switch]$Wait) {
     }
     # One status-only check from a paid-review worker. A separate, bounded
     # status-only job can wait for CI and later scans reuse this same approval.
-    $polls=if($Wait){30}else{1}
+    $policy=Get-Variable -Name verificationPolicy -ValueOnly -ErrorAction SilentlyContinue
+    $polls=if($Wait -and !$policy){30}else{1}
     for($poll=0;$poll -lt $polls;$poll++){
         Test-Cancellation
         $checks=Get-ExactReviewChecks $Sha $BaseSha
         if($checks.State -eq 'stale'){Requeue-StaleReview $checks.Current $Sha $BaseSha;return}
         if($checks.State -eq 'failed'){Set-ReviewCiFailure;return}
-        if($checks.State -eq 'unverified' -and $Wait -and $poll -eq $polls-1){
+        if($checks.State -eq 'unverified' -and !$policy -and $Wait -and $poll -eq $polls-1){
             Request-Human "Automatic merge stopped: required CI checks remain absent or unverified for $($pr.url).";return
         }
         if($checks.State -eq 'passed'){
@@ -194,7 +211,7 @@ function Invoke-HybridAutoMerge([string]$Sha,[string]$BaseSha,[switch]$Wait) {
                 if($final.State -eq 'failed'){Set-ReviewCiFailure;return}
                 if($final.State -in 'pending','unverified'){
                     # Marking ready can trigger another CI run. Keep approval.
-                    if($final.State -eq 'unverified' -and $Wait -and $poll -eq $polls-1){Request-Human 'CI evidence remains unverified after marking ready.';return}
+                    if($final.State -eq 'unverified' -and !$policy -and $Wait -and $poll -eq $polls-1){Request-Human 'CI evidence remains unverified after marking ready.';return}
                     Set-RunStage 'waiting for CI checks'
                 } elseif($final.State -ne 'passed' -or $current.isDraft -or $current.mergeable -ne 'MERGEABLE' -or
                     $current.mergeStateStatus -ne 'CLEAN' -or $current.reviewDecision -eq 'CHANGES_REQUESTED' -or

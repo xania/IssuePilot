@@ -114,7 +114,7 @@ function Set-LocalAgentEnvironment($Info) {
     Set-ProcessEnvironmentOverrides $Info (Get-LocalAgentEnvironmentOverrides)
 }
 
-function Invoke-SandboxProbeProcess([string] $ProviderName,[string[]] $Arguments) {
+function Invoke-SandboxProbeProcess([string] $ProviderName,[string[]] $Arguments,[int]$TimeoutSeconds=60,[scriptblock]$CheckCancellation) {
     # Reuse the same narrow child wrapper as real agents, but only run Codex's
     # no-model sandbox command. Never alter the parent process environment.
     $request = Join-Path ([IO.Path]::GetTempPath()) ("issuepilot-sandbox-probe-"+[guid]::NewGuid().ToString('N')+'.json')
@@ -132,12 +132,20 @@ function Invoke-SandboxProbeProcess([string] $ProviderName,[string[]] $Arguments
         $proc=[Diagnostics.Process]::Start($info)
         $stdout=$proc.StandardOutput.ReadToEndAsync()
         $stderr=$proc.StandardError.ReadToEndAsync()
-        if (!$proc.WaitForExit(60000)) { throw 'MXC readiness probe timed out.' }
+        $clock=[Diagnostics.Stopwatch]::StartNew()
+        while (!$proc.WaitForExit(250)) {
+            if ($CheckCancellation) { & $CheckCancellation }
+            if ($clock.Elapsed.TotalSeconds -ge $TimeoutSeconds) { throw 'MXC command timed out.' }
+        }
+        if (![Threading.Tasks.Task]::WaitAll(@($stdout,$stderr),5000)) { throw 'MXC command output was incomplete.' }
         return [pscustomobject]@{ExitCode=$proc.ExitCode;Output=$stdout.GetAwaiter().GetResult();Diagnostic=$stderr.GetAwaiter().GetResult()}
     } finally {
         if ($proc) {
             try {
-                if (!$proc.HasExited) { $proc.Kill($true); $proc.WaitForExit() }
+                if (!$proc.HasExited) {
+                    $proc.Kill($true)
+                    if (!$proc.WaitForExit(5000)) { throw 'MXC command termination could not be confirmed.' }
+                }
             } finally { $proc.Dispose() }
         }
         Remove-Item -LiteralPath $request -ErrorAction SilentlyContinue
@@ -386,7 +394,7 @@ function Get-LiveBranchCommit([string]$Repository,[string]$Branch) {
     return $record.object.sha
 }
 function Get-OpenPR($Name,$Number) {
-    $fields = 'number,url,headRefOid,headRefName,baseRefName,baseRefOid,isCrossRepository,state,mergeable,mergeStateStatus'
+    $fields = 'number,url,headRefOid,headRefName,baseRefName,baseRefOid,isDraft,isCrossRepository,state,mergeable,mergeStateStatus'
     $prs = @( (Invoke-Checked gh @('pr','list','-R',$Name,'--state','open','--head',"readypilot/issue-$Number",'--json',$fields) | ConvertFrom-Json) | Where-Object { -not $_.isCrossRepository })
     if (!$prs.Count) {
         $links = (Invoke-Checked gh @('issue','view',"$Number",'-R',$Name,'--json','closedByPullRequestsReferences') | ConvertFrom-Json).closedByPullRequestsReferences
@@ -463,7 +471,8 @@ function Test-CiReviewApproval($Record,$Pull) {
     return ($Record -and $Pull -and $Pull.state -ceq 'OPEN' -and $Record.pr -eq $Pull.number -and
         $Record.url -ceq $Pull.url -and $Record.sha -ceq $Pull.headRefOid -and $Record.base -ceq $Pull.baseRefOid)
 }
-function Get-JobPriority([string]$Kind) {
+function Get-JobPriority([string]$Kind,[string[]]$IssueLabels=@()) {
+    if ($Kind -eq 'implement' -and 'priority-low' -in $IssueLabels -and 'verification-warning' -in $IssueLabels) { return 2 }
     switch ($Kind) { 'triage' { return -3 }; 'repair' { return -2 }; 'repair-recover' { return -2 }; 'merge-conflict' { return -1.5 }; 'cloud-review' {return -1}; 'ci-gate' {return -0.5}; 'review' {return 0}; default { return 1 } }
 }
 function Test-JobMode([string] $Kind,[string] $Mode) {

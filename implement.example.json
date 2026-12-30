@@ -3,6 +3,7 @@
   "provider": "Ollama",
   "windowsSandbox": null,
   "selfMaintenanceRepositories": [],
+  "verificationAdapters": {},
   "cloudFallback": false,
   "errorTriage": false,
   "maxTriageAgents": 3,

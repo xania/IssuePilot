@@ -21,6 +21,7 @@ jobs:
         run: |
           $ErrorActionPreference = 'Stop'
           $scripts = @(Get-ChildItem -File -Filter '*.ps1')
+          $scripts += @(Get-ChildItem adapters -File -Filter '*.ps1')
           $scripts += @(Get-ChildItem tests -File -Filter '*.ps1')
           foreach ($script in $scripts) {
             $tokens = $null

@@ -10,7 +10,9 @@ $codingStandards = Get-CodingStandards
 . "$PSScriptRoot/handoff.ps1"
 . "$PSScriptRoot/error-triage.ps1"
 . "$PSScriptRoot/merge-conflict.ps1"
+. "$PSScriptRoot/verification.ps1"
 Assert-Repository $repo
+$verificationPolicy=Get-RepositoryVerification $cfg $repo
 $null = New-Item -Type Directory -Path $runDir -Force
 $script:LogFile = Join-Path $runDir 'run.log'
 $key = Get-Key $repo $n
@@ -463,7 +465,15 @@ try {
                 $integrated=Merge-ImplementationBase $worktree $baseSha $verifyMergeCandidate {param($paths) Invoke-ConflictAgent $paths "implementation-final-merge-$integrationAttempt"}
                 $verifiedHead=Assert-ImplementationCandidate $worktree $local $branch $initialRefs.Head
                 if(Invoke-Checked git @('-C',$worktree,'status','--porcelain','--untracked-files=all')){throw 'Uncommitted content after implementation.'}
-                if($integrated){
+                if($verificationPolicy){
+                    $recordSuffix="verification-$verifiedHead"
+                    $verification=Read-HybridRecord $recordSuffix
+                    if (!(Test-RepositoryVerificationRecord $verification $verificationPolicy $verifiedHead $baseSha)) {
+                        $verification=Invoke-RepositoryVerification $verificationPolicy $worktree $verifiedHead $baseSha
+                        Write-HybridRecord $recordSuffix $verification
+                    }
+                    & $verifyMergeCandidate
+                } elseif($integrated){
                     Invoke-IntegratedCandidateVerification $worktree $verifiedHead $baseSha $integrationAttempt
                     & $verifyMergeCandidate
                 }
@@ -484,6 +494,11 @@ try {
             Assert-ImplementationRefContinuity $initialRefs $publicationRefs
             if($publicationRefs.Base -cne $baseSha){throw 'Base advanced immediately before publication.'}
             $pr=$publicationRefs.Pull
+            if ($verificationPolicy -and $verification.status -ceq 'audit-pending') {
+                Assert-AuditPendingDraft $pr
+                if (!$diff.Trim() -and !$pr) { throw 'Publication requires a draft while audit is pending.' }
+                Write-Host "Audit pending for $verifiedHead. Fresh strict CI is required before merge."
+            }
         } catch {
             if(Test-SelfMaintenanceIsolationError $_){throw}
             throw (New-ImplementationIntegrationError $_.Exception.Message)
@@ -515,7 +530,11 @@ try {
                 for($confirmation=0;$confirmation -lt 6;$confirmation++){
                     Test-Cancellation
                     $pr=Get-ConflictPR $pr.url
-                    if(Test-IntegrationPR $pr $expectedPull $repo $n){$prConfirmed=$true;break}
+                    if(Test-IntegrationPR $pr $expectedPull $repo $n){
+                        if ($verificationPolicy -and $verification.status -ceq 'audit-pending') { Assert-AuditPendingDraft $pr }
+                        $prConfirmed=$true
+                        break
+                    }
                     if($confirmation -lt 5){Start-Sleep -Seconds 1}
                 }
                 if(!$prConfirmed){throw 'Published PR did not confirm the exact verified head.'}
@@ -538,6 +557,7 @@ try {
         return
     }
     if (!$linked) { return }
+    if ($verificationPolicy -and $pr.PSObject.Properties['baseRefOid']) { Publish-PersistedVerificationWarnings $verificationPolicy $repo $pr.headRefOid $pr.baseRefOid $locks $labels.implement }
     if (!$AllowPaidReview -or $Mode -eq 'Implement' -or ($Mode -eq 'Pipeline' -and $kind -notin 'review','cloud-review')) {
         $stage = 'review deferred'
         Set-RunStage $stage
