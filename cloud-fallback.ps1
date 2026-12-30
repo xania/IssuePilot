@@ -89,7 +89,7 @@ function Test-ImplementationInfrastructureDiagnostic([string] $Diagnostic) {
 }
 
 # Only current terminal diagnostics and unresolved failed tool commands qualify.
-function Get-ImplementationFallbackReason([string] $Report, [string] $Failure) {
+function Get-ImplementationFallbackReason([string] $Report, [string] $Failure,[switch]$SelfMaintenanceBoundary) {
     $lines = @(if ($Report -and (Test-Path -LiteralPath $Report)) { Get-Content -LiteralPath $Report })
     $verdict = if ($lines.Count) { [string]$lines[0] } else { '' }
     if ($verdict -ceq 'REVIEW') { return 'human-decision' }
@@ -125,11 +125,26 @@ function Get-ImplementationFallbackReason([string] $Report, [string] $Failure) {
     # Exclude explicit historical recovery rather than discarding terminal evidence.
     if ($lines.Count -gt 1) { $evidence += @($lines | Select-Object -Skip 1 | Where-Object {$_ -notmatch '(?i)\b(?:resolved|recovered|succeeded|fixed)\b'}) }
     if (Test-ImplementationInfrastructureDiagnostic ($evidence -join "`n")) { return 'infrastructure-or-verification' }
+    if ($SelfMaintenanceBoundary) {
+        foreach ($line in (($evidence -join "`n") -split '\r?\n')) {
+            if ($line -match '(?i)\b(?:assert(?:ion|ed)?|expected|actual|should|test case)\b') {continue}
+            if ($line -match '(?i)\b(?:sandbox|mxc)\b[^\r\n]*\b(?:denied|blocked|read.only|permission failure|access failure)\b|\b(?:denied|blocked)\b[^\r\n]*\b(?:sandbox|mxc)\b') {return 'infrastructure-or-verification'}
+        }
+    }
     if ($verdict -ceq 'NEEDS_CLOUD' -or $verdict -ceq 'CODE_FAILURE') { return 'substantive-code-failure' }
     if ($verdict -ceq 'COMPLETE' -and $jsonl -and (Test-UnresolvedLocalVerificationFailure $jsonl)) { return 'substantive-code-failure' }
     return 'unknown-incomplete'
 }
 
+function Assert-SelfMaintenanceAttemptResult([string]$VerifiedRoot,[string]$Sandbox,[string]$Report) {
+    if (!$VerifiedRoot -or $Sandbox -ne 'workspace-write') {return}
+    # Do not start another model to diagnose a self-maintenance boundary denial.
+    try {$reason=Get-ImplementationFallbackReason $Report '' -SelfMaintenanceBoundary}
+    catch {throw (New-SelfMaintenanceIsolationError 'Self-maintenance attempt diagnostics could not be verified.')}
+    if ($reason -eq 'infrastructure-or-verification') {
+        throw (New-SelfMaintenanceIsolationError 'Self-maintenance reported a sandbox or verification-environment failure; no automatic recovery.')
+    }
+}
 function Test-ImplementationVerificationBlocked([string] $Report) {
     return (Get-ImplementationFallbackReason $Report '') -in 'infrastructure-or-verification','substantive-code-failure'
 }

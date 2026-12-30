@@ -116,12 +116,13 @@ function Invoke-Codex($Settings,$PromptText,$Sandbox,$OutputFile) {
         $quota = if ($selectedProvider -eq 'Codex') { Get-UsageLimit "$OutputFile.jsonl" "$OutputFile.stderr" }
         if ($quota) {
             Set-UsagePause $quota.resumeAt
+            Assert-SelfMaintenanceAttemptResult $selfMaintenanceRoot $Sandbox $OutputFile
             throw (New-UsagePauseError)
         }
-        Complete-UsageProbe $probe
-        throw "$selectedProvider agent exited with code $exitCode. See $OutputFile.stderr"
     }
     Complete-UsageProbe $probe
+    Assert-SelfMaintenanceAttemptResult $selfMaintenanceRoot $Sandbox $OutputFile
+    if ($exitCode) {throw "$selectedProvider agent exited with code $exitCode. See $OutputFile.stderr"}
 }
 
 function Request-Human($reason) {

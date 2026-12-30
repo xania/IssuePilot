@@ -7,6 +7,9 @@ function Complete-NewIssueWorktree([string]$Path,[scriptblock]$VerifyBeforePopul
         throw 'New candidate is unexpectedly populated; preserve it for review.'
     }
     $null=Invoke-Checked git @('-C',$Path,'restore','--source=HEAD','--staged','--worktree','--','.')
+    # A tracked Git configuration include can become active during population.
+    # Verify again before subsequent merge or other Git mutation.
+    $null=& $VerifyBeforePopulate $Path
 }
 function Open-IssueWorktree {
     param([string] $BranchName, [string] $DefaultPath, [scriptblock]$VerifyBeforePopulate)

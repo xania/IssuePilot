@@ -1,6 +1,7 @@
 $ErrorActionPreference='Stop'
 Set-StrictMode -Version Latest
 . (Join-Path $PSScriptRoot '../workspace.ps1')
+. (Join-Path $PSScriptRoot '../cloud-fallback.ps1')
 $tokens=$null;$errors=$null
 $ast=[System.Management.Automation.Language.Parser]::ParseFile((Join-Path $PSScriptRoot '../common.ps1'),[ref]$tokens,[ref]$errors)
 foreach($name in 'Get-ConfiguredWindowsSandbox','Get-GitHubRepository','Get-WindowsSandboxArguments'){
@@ -63,10 +64,18 @@ try {
             $conditionalRun=Join-Path $fixture 'conditional-run'
             $newCandidate=Join-Path $conditionalState 'worktrees/xania_IssuePilot/issue-12'
             $positiveCandidate=Join-Path $conditionalState 'worktrees/xania_IssuePilot/issue-13'
+            $afterCandidate=Join-Path $conditionalState 'worktrees/xania_IssuePilot/issue-14'
+            $conditionalRemoteTip=''
+            $mergeMarker=Join-Path $conditionalRun 'unexpected-merge'
             $null=New-Item -ItemType Directory -Path $conditionalLive,$conditionalRun,(Split-Path -Parent $newCandidate) -Force
             function Invoke-Checked($Command,$Arguments) {
                 if($Command -ne 'git'){throw 'Nonfixture command'}
-                if('ls-remote' -in $Arguments){return ''}
+                if('ls-remote' -in $Arguments){
+                    if($conditionalRemoteTip -and 'refs/heads/readypilot/issue-14' -in $Arguments){return "$conditionalRemoteTip`trefs/heads/readypilot/issue-14"}
+                    return ''
+                }
+                if('fetch' -in $Arguments -and $conditionalRemoteTip){return ''}
+                if('merge' -in $Arguments -and $afterCandidate -in $Arguments){'unexpected'|Set-Content $mergeMarker;throw 'Unverified merge reached'}
                 $result=@(& git @Arguments);if($LASTEXITCODE){throw 'Fixture Git command failed'};return ($result -join [Environment]::NewLine)
             }
             $local=$conditionalLive
@@ -100,6 +109,27 @@ try {
             $null=Invoke-Checked git @('-C',$local,'branch','readypilot/issue-13',$baseSha)
             $opened=Open-VerifiedSelfMaintenanceWorktree $config 'xania/IssuePilot' 13 $conditionalState $positiveCandidate $local $local $baseSha 'readypilot/issue-13'
             if($opened -cne $positiveCandidate -or [IO.File]::ReadAllText((Join-Path $opened 'data.txt')) -cne 'fixture' -or (Invoke-Checked git @('-C',$opened,'status','--porcelain')).Trim() -or (Test-Path $sentinel)){throw 'Verified named worktree did not populate cleanly'}
+            # A tracked include becomes active only AFTER restore; both local
+            # and remote branch tips exercise the actual subsequent merge path.
+            $tracked=Join-Path $local 'tracked-config'
+            $null=Invoke-Checked git @('config','--file',$tracked,'filter.fixture.smudge',("sh '"+$filterScript.Replace('\','/')+"'"))
+            $null=Invoke-Checked git @('-C',$local,'add','tracked-config')
+            $null=Invoke-Checked git @('-C',$local,'-c','user.name=Fixture','-c','user.email=fixture@example.invalid','commit','-m','tracked include')
+            $branchTip=Invoke-Checked git @('-C',$local,'rev-parse','HEAD')
+            $null=Invoke-Checked git @('-C',$local,'branch','readypilot/issue-14',$branchTip)
+            [IO.File]::WriteAllText((Join-Path $local 'data.txt'),'newer fixture')
+            $null=Invoke-Checked git @('-C',$local,'add','data.txt')
+            $null=Invoke-Checked git @('-C',$local,'-c','user.name=Fixture','-c','user.email=fixture@example.invalid','commit','-m','remote advance')
+            $conditionalRemoteTip=Invoke-Checked git @('-C',$local,'rev-parse','HEAD')
+            $null=Invoke-Checked git @('-C',$local,'update-ref','refs/remotes/origin/readypilot/issue-14',$conditionalRemoteTip)
+            $null=Invoke-Checked git @('-C',$local,'update-ref','refs/remotes/origin/main',$conditionalRemoteTip)
+            $baseSha=$conditionalRemoteTip
+            $targetInclude=Join-Path $afterCandidate 'tracked-config'
+            $null=Invoke-Checked git @('-C',$local,'config','--add','include.path',$targetInclude)
+            try {
+                Assert-Rejected {Open-VerifiedSelfMaintenanceWorktree $config 'xania/IssuePilot' 14 $conditionalState $afterCandidate $local $local $baseSha 'readypilot/issue-14'}
+                if(!(Test-Path $targetInclude) -or !(Invoke-Checked git @('-C',$afterCandidate,'config','--get','filter.fixture.smudge')) -or (Test-Path $mergeMarker) -or (Test-Path $sentinel) -or (Invoke-Checked git @('-C',$afterCandidate,'rev-parse','HEAD')) -cne $branchTip){throw 'Post-population revalidation failed before merge'}
+            } finally {$null=Invoke-Checked git @('-C',$local,'config','--unset-all','include.path')}
         }
         $link=Join-Path $candidate 'escape'
         $null=New-Item -ItemType Junction -Path $link -Target $live
@@ -389,6 +419,20 @@ try {
         # nested repository and reported an ordinary BLOCKED failure.
         $catchClause=$workerAst.Find({param($node) $node -is [System.Management.Automation.Language.CatchClauseAst] -and $node.Body.Extent.Text.Contains('if (Test-SelfMaintenanceIsolationError $failure)')},$true)
         if(!$catchClause){throw 'Worker error catch missing'}
+        # Successful preflight does not permit recovery after a sandbox denial.
+        & {
+            $cfg=$config;$repo='xania/IssuePilot';$n=11;$local=$live;$worktree=$candidate;$runDir=$run;$selfMaintenanceRoot=$verified;$Sandbox='workspace-write'
+            $AllowErrorTriage=$true;$Mode='Pipeline';$kind='implement';$claimed=$true;$stage='implementation'
+            $OutputFile=Join-Path $run 'denied-agent-report'
+            "BLOCKED`nSandbox denied access to the requested path."|Set-Content $OutputFile
+            Assert-SelfMaintenanceAgentPreflight $cfg $repo $n $state $worktree $local $live $baseSha $selfMaintenanceRoot $runDir 'Codex'
+            function Complete-AgentHandoffs($State) {if($State -ne 'blocked'){throw 'Wrong handoff'}}
+            function Request-Human($Message) {if($worktree){throw 'Rejected worktree still eligible for cleanup'};$Message|Set-Content (Join-Path $run 'denial-human')}
+            function Test-UsagePauseError {throw 'Boundary failure was not terminal'}
+            function Set-IssueStatus {throw 'Boundary failure reached automatic error triage'}
+            . ([scriptblock]::Create('try { Assert-SelfMaintenanceAttemptResult $selfMaintenanceRoot $Sandbox $OutputFile } '+$catchClause.Extent.Text))
+            if($worktree -or !(Test-Path (Join-Path $run 'denial-human')) -or (Test-Path (Join-Path $run 'pipeline-next'))){throw 'Agent sandbox denial did not stop automatic recovery'}
+        }
         # A valid candidate must still reach the existing quota-pause path.
         & {
             $cfg=$config;$repo='xania/IssuePilot';$n=11;$local=$live;$worktree=$candidate;$runDir=$run;$selfMaintenanceRoot=$verified
