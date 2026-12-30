@@ -1,8 +1,11 @@
 # Cross-provider fallback is selected by the dispatcher from the owner's local configuration.
 function Test-UnresolvedLocalVerificationFailure([string[]] $Jsonl,[switch]$ExactCommand) {
     $verifications = [Collections.Generic.Dictionary[string,bool]]::new([StringComparer]::Ordinal)
-    # Read exact attempt logs chronologically; for conflict recovery only
-    # rerunning the same failed command can clear its failure.
+    # After an interrupted conflict session, command text alone cannot prove
+    # whether a failure was verification. Fail closed on any unresolved
+    # command failure across quota attempts; only an exact successful rerun
+    # clears it. Uninterrupted runs keep the existing verification categories.
+    $trackInterruptedCommands=$ExactCommand -and $Jsonl.Count -gt 1
     $lines = foreach ($path in $Jsonl) {
         if ($path -and (Test-Path -LiteralPath $path)) { Get-Content -LiteralPath $path }
     }
@@ -18,13 +21,10 @@ function Test-UnresolvedLocalVerificationFailure([string[]] $Jsonl,[switch]$Exac
             elseif ($command -match '(?i)\bdotnet\s+restore\b') {'dotnet-restore'}
             elseif ($command -match '(?i)\b(?:npm|pnpm|yarn|bun)\s+(?:run\s+)?test\b') {'js-test'}
             elseif ($command -match '(?i)\b(?:pytest|go\s+test|cargo\s+test|mvn\s+test|gradle\s+test)\b') {$Matches[0].ToLowerInvariant()}
-        # Explicit PowerShell script execution may be the repository's entire
-        # verification suite (including CI). Preserve the exact invocation in
-        # conflict recovery without changing ordinary fallback classification.
-        $scriptVerification=$ExactCommand -and (
-            $command -match '(?is)\b(?:pwsh|powershell)(?:\.exe)?\b.*?\s-(?:file|f)(?=\s)' -or
-            $command -match '(?im)(?:^|[;&|])\s*&?\s*["'']?[\w./\\:-]+\.ps1(?=["'']|\s|$)')
-        if ($family -or $scriptVerification) {
+        # Even without interruption, include PowerShell script references
+        # regardless of quoting, shell wrapper, or script path spelling.
+        $scriptVerification=$ExactCommand -and $command -match '(?i)\.ps1\b'
+        if ($family -or $scriptVerification -or $trackInterruptedCommands) {
             $key=if ($ExactCommand) { $command } else { $family }
             $verifications[$key]=($item.exit_code -eq 0)
         }
@@ -123,7 +123,7 @@ function Invoke-PaidAgent($Settings,$Prompt,$Sandbox,[string]$Prefix,[string]$St
         try {
             Write-Host "Running $StageName for issue #$n with explicitly enabled Codex."
             $attemptPrompt=if ($RequireVerifiedCompletion -and $quotaRetries) {
-                $Prompt + [Environment]::NewLine + 'Inspect retained work and rerun any previously failed verification. Do not claim COMPLETE with unresolved failures.'
+                $Prompt + [Environment]::NewLine + 'Inspect retained work and previous command failures. Re-run unresolved failed commands only when safe and within scope; if they cannot be successfully re-verified, report BLOCKED. Do not claim COMPLETE with unresolved failures.'
             } else { $Prompt }
             Invoke-Codex -Settings $Settings -PromptText $attemptPrompt -Sandbox $Sandbox -OutputFile $report
             if ($RequireVerifiedCompletion -and (Test-Path -LiteralPath $report) -and (Get-Content -LiteralPath $report -TotalCount 1) -ceq 'COMPLETE') {

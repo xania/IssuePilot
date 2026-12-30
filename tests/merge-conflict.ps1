@@ -24,6 +24,15 @@ function Test-Cancellation {}
 
 function Test-RecordedProcess($Path) { return $false }
 function Test-PendingErrorRepair($Key) { return $false }
+function Get-QuotaVerificationCommand([string]$Scenario) {
+    switch -Wildcard ($Scenario) {
+        'cloud-quota-pwsh-command-*' { return 'pwsh -NoProfile -Command "./tests/merge-conflict.ps1"' }
+        'cloud-quota-pwsh-quoted-*' { return '& "tests/my test script.ps1"' }
+        'cloud-quota-pwsh-*' { return 'pwsh -NoProfile -NonInteractive -File tests/merge-conflict.ps1' }
+        'cloud-quota-custom-*' { return './custom-check' }
+        default { return 'dotnet test' }
+    }
+}
 function Write-VerificationFixture([string]$Report,[string]$Command,[int]$ExitCode) {
     @{type='item.completed';item=@{type='command_execution';command=$Command;exit_code=$ExitCode}} |
         ConvertTo-Json -Depth 5 -Compress | Add-Content -LiteralPath "$Report.jsonl"
@@ -106,7 +115,7 @@ function Invoke-Codex($Settings,$PromptText,$Sandbox,$OutputFile) {
                 # test locks directory, not mutable state across mocks.
                 Set-UsagePause ([DateTimeOffset]::UtcNow.ToUnixTimeSeconds()+4)
             } else {
-                $failedCommand=if ($script:scenario -like 'cloud-quota-pwsh-*') { 'pwsh -NoProfile -NonInteractive -File tests/merge-conflict.ps1' } else { 'dotnet test' }
+                $failedCommand=Get-QuotaVerificationCommand $script:scenario
                 Write-VerificationFixture $OutputFile $failedCommand 1
             }
             throw (New-UsagePauseError)
@@ -120,7 +129,7 @@ function Invoke-Codex($Settings,$PromptText,$Sandbox,$OutputFile) {
                 Assert-True (!(Get-BlockingUsagePause)) 'Retried before quota reset'
             }
             if ($script:scenario -like 'cloud-quota*-reverified') {
-                $verifiedCommand=if ($script:scenario -like 'cloud-quota-pwsh-*') { 'pwsh -NoProfile -NonInteractive -File tests/merge-conflict.ps1' } else { 'dotnet test' }
+                $verifiedCommand=Get-QuotaVerificationCommand $script:scenario
                 Write-VerificationFixture $OutputFile $verifiedCommand 0
             }
             if ($script:scenario -like 'cloud-quota*-unverified') {
@@ -197,14 +206,14 @@ try {
     Assert-True ($script:agentCalls -eq 2 -and $script:status -eq $labels.review) "Quota resume did not publish: $script:humanReason"
     Assert-True ((Invoke-Checked git @('-C',$remote,'show','readypilot/issue-1:conflict.txt')) -eq 'base and topic') 'Quota-resumed content not pushed'
     Assert-True (!(Test-Path (Join-Path $locks "$key.merge-conflict.json"))) 'Successful publication did not clear attempt'
-    foreach ($scenario in 'cloud-quota-unverified','cloud-quota-pwsh-unverified') {
+    foreach ($scenario in 'cloud-quota-unverified','cloud-quota-pwsh-unverified','cloud-quota-pwsh-command-unverified','cloud-quota-pwsh-quoted-unverified','cloud-quota-custom-unverified') {
         $remote=New-Scenario $scenario
         Invoke-MergeConflictRepair
         Assert-True ($script:agentCalls -eq 2 -and $script:status -eq $labels.human) "$scenario previous failed test was lost across quota retries"
         Assert-True ((Invoke-Checked git @('-C',$remote,'rev-parse','refs/heads/readypilot/issue-1')) -eq $prFixture.headRefOid) "$scenario unverified quota retry published"
         Assert-True (Test-Path (Join-Path $locks "$key.merge-conflict.json")) "$scenario failed quota verification lost retained attempt"
     }
-    foreach ($scenario in 'cloud-quota-reverified','cloud-quota-pwsh-reverified') {
+    foreach ($scenario in 'cloud-quota-reverified','cloud-quota-pwsh-reverified','cloud-quota-pwsh-command-reverified','cloud-quota-pwsh-quoted-reverified','cloud-quota-custom-reverified') {
         $remote=New-Scenario $scenario
         Invoke-MergeConflictRepair
         Assert-True ($script:agentCalls -eq 2 -and $script:status -eq $labels.review) "$scenario successful re-verification did not publish: $script:humanReason"
