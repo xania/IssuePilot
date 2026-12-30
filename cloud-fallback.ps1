@@ -143,7 +143,7 @@ function Test-SelfMaintenanceSuccessfulCommandDiagnostic([string]$Output) {
     # code expression; it is not a standalone PowerShell error record.
     $clean=$Output -replace '\x1b\[[0-?]*[ -/]*[@-~]',''
     foreach ($line in ($clean -split '\r?\n')) {
-        if ($line -match '(?i)^\s*(?:(?:Set-Content|Add-Content|Out-File|New-Item|Copy-Item|Move-Item|Remove-Item|Rename-Item|Clear-Content|Set-ItemProperty|Write-Error)\s*:\s*|(?:MethodInvocationException|UnauthorizedAccessException)\s*:\s*|(?:Error|fatal)\s*:\s*)(?:[^\r\n]*?\b(?:access to (?:the )?path [^\r\n]+? is denied|access (?:is )?denied|permission denied|unauthorizedaccessexception|sandbox[^\r\n]*denied|mxc[^\r\n]*denied)\b)' -or
+        if ($line -match '(?i)^\s*(?:(?:[A-Za-z][A-Za-z0-9]*-[A-Za-z][A-Za-z0-9-]*)\s*:\s*|(?:MethodInvocationException|UnauthorizedAccessException)\s*:\s*|(?:Error|fatal)\s*:\s*)(?:[^\r\n]*?\b(?:access to (?:the )?path [^\r\n]+? is denied|access (?:is )?denied|permission denied|unauthorizedaccessexception|sandbox[^\r\n]*denied|mxc[^\r\n]*denied)\b)' -or
             $line -match '(?i)^\s*(?:MXC|Sandbox)\s+(?:denied|blocked)\b|^\s*(?:access (?:is )?denied|permission denied|access to (?:the )?path [^\r\n]+? is denied)[.!]?\s*$') {return $true}
     }
     return $false
@@ -180,6 +180,11 @@ function Test-SelfMaintenanceEvidence([string]$Report,[string]$Failure) {
         if ($event.type -cnotin 'item.started','item.completed') {continue}
         if (!$event.PSObject.Properties['item'] -or $event.item -isnot [pscustomobject] -or !$event.item.PSObject.Properties['type'] -or $event.item.type -isnot [string]) {throw 'Invalid agent evidence item'}
         $item=$event.item
+        if ($item.type -ceq 'error') {
+            if (!$item.PSObject.Properties['message'] -or $item.message -isnot [string] -or [string]::IsNullOrWhiteSpace($item.message)) {throw 'Invalid structured error item'}
+            if (Test-SelfMaintenanceDenial $item.message) {return $true}
+            continue
+        }
         if ($item.type -cne 'command_execution') {continue}
         if ($turnState -cne 'started' -or !$item.PSObject.Properties['id'] -or $item.id -isnot [string] -or [string]::IsNullOrWhiteSpace($item.id) -or
             !$item.PSObject.Properties['command'] -or $item.command -isnot [string] -or [string]::IsNullOrWhiteSpace($item.command)) {

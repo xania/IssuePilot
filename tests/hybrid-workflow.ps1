@@ -189,6 +189,10 @@ try {
                     Write-FixtureCommand 'two' 'Set-Content fixture' 0 'Retried command' $log
                 } elseif($key -like '*-zeroexit-*'){
                     Write-FixtureCommand 'one' 'Set-Content fixture' 0 ([char]27+'[31;1m'+"Set-Content: Access to the path 'C:\candidate\worker.ps1' is denied."+[char]27+'[0m') $log
+                } elseif($key -like '*-structureditem-*'){
+                    Write-FixtureRecord 'item.completed' @{type='error';message='MXC denied write'} $log
+                } elseif($key -like '*-genericcmdlet-*'){
+                    Write-FixtureCommand 'one' 'native fixture' 0 "Export-Csv: Access to the path 'C:\candidate\worker.ps1' is denied." $log
                 } elseif($key -like '*-plaindenial-*'){
                     Write-FixtureCommand 'one' 'native fixture' 0 "Access is denied.`nUnrelated successful command" $log
                 } elseif($key -like '*-missingoutput-*'){
@@ -236,7 +240,7 @@ try {
             $e.Data['test-quota']=$true
             throw $e
         }
-        foreach($evidence in 'native','zeroexit','plaindenial','stderr','exception','malformed','missingoutput','invalidoutput','invalidexit','missingitem','unmatched','unmatchedcompletion','mismatch','duplicate','missinglog','emptylog','incompleteturn'){
+        foreach($evidence in 'native','zeroexit','structureditem','genericcmdlet','plaindenial','stderr','exception','malformed','missingoutput','invalidoutput','invalidexit','missingitem','unmatched','unmatchedcompletion','mismatch','duplicate','missinglog','emptylog','incompleteturn'){
             foreach($verdict in 'CODE_FAILURE','REVIEW'){
                 Reset-Test "self-maintenance-evidence-$evidence-$verdict"
                 $held=$false

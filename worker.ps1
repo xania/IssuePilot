@@ -37,13 +37,19 @@ function Invoke-Codex($Settings,$PromptText,$Sandbox,$OutputFile) {
     # All process outcomes (success, failure, interruption, cleanup failure)
     # cross this single boundary before the dispatcher can interpret them.
     $failureDiagnostic=''
+    $prelaunchQuotaPause=$false
     try {
         Invoke-CodexProcess $Settings $PromptText $Sandbox $OutputFile
     } catch {
         $failureDiagnostic=$_.Exception.Message
+        # Only the trusted reservation operation may certify that a quota
+        # pause occurred before any process start was attempted.
+        $prelaunchQuotaPause=([bool]$_.Exception.Data['IssuePilotPrelaunchQuotaPause'] -and (Test-UsagePauseError $_))
         throw
     } finally {
-        Assert-SelfMaintenanceAttemptResult $selfMaintenanceRoot $Sandbox $OutputFile $failureDiagnostic
+        if (!$prelaunchQuotaPause) {
+            Assert-SelfMaintenanceAttemptResult $selfMaintenanceRoot $Sandbox $OutputFile $failureDiagnostic
+        }
     }
 }
 function Confirm-SelfMaintenanceProcessStopped($Process) {
@@ -79,6 +85,7 @@ function Invoke-CodexProcess($Settings,$PromptText,$Sandbox,$OutputFile) {
     $agentMarker = Join-Path $locks "$key.agent"
     $proc = $probe = $localGate = $outCopy = $errCopy = $null
     $exitCode = 0
+    $protectedAttempt=($Sandbox -eq 'workspace-write' -and $selfMaintenanceRoot)
     $stdout = [IO.File]::Create("$OutputFile.jsonl")
     $stderr = [IO.File]::Create("$OutputFile.stderr")
     try {
@@ -95,7 +102,11 @@ function Invoke-CodexProcess($Settings,$PromptText,$Sandbox,$OutputFile) {
             $gate = Enter-UsageLock
             try {
                 Test-Cancellation
-                $probe = Reserve-UsageProbe
+                try { $probe = Reserve-UsageProbe }
+                catch {
+                    if (Test-UsagePauseError $_) { $_.Exception.Data['IssuePilotPrelaunchQuotaPause']=$true }
+                    throw
+                }
                 $proc = [Diagnostics.Process]::Start($info)
             } finally { $gate.Dispose() }
         }
@@ -115,14 +126,16 @@ function Invoke-CodexProcess($Settings,$PromptText,$Sandbox,$OutputFile) {
                 throw (New-UsagePauseError)
             }
         }
-        $outCopy.Wait()
-        $errCopy.Wait()
+        if (!$protectedAttempt) {
+            $outCopy.Wait()
+            $errCopy.Wait()
+        }
+        # Protected attempts drain only via bounded confirmation in finally.
         $exitCode = $proc.ExitCode
     } catch {
         Complete-UsageProbe $probe
         throw
     } finally {
-        $protectedAttempt=($Sandbox -eq 'workspace-write' -and $selfMaintenanceRoot)
         $releaseAgentMarker=!$protectedAttempt
         try {
             if ($protectedAttempt) {
@@ -387,7 +400,7 @@ try {
         }
         if ($diff.Trim()) {
             if ($selfMaintenanceRoot) { Assert-SelfMaintenanceCandidateIdentity $cfg $repo $n $state $worktree $local $PSScriptRoot $baseSha $selfMaintenanceRoot }
-            $null = Invoke-Checked git @('-C',$worktree,'push','origin',"HEAD:refs/heads/$branch")
+            Publish-IssueBranch $worktree $branch -BranchOnly:([bool]$selfMaintenanceRoot)
             if ([IO.Path]::GetFullPath($worktree) -eq [IO.Path]::GetFullPath($managedPath)) {
                 $published = Invoke-Checked git @('-C',$worktree,'rev-parse','HEAD')
             }

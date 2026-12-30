@@ -74,6 +74,13 @@ function Set-SelfMaintenanceTerminalHold([string]$LockDirectory,[string]$Reposit
     $hold=Join-Path $LockDirectory "$key.isolation-hold"
     $Reason|Set-Content -LiteralPath $hold -ErrorAction Stop
 }
+function Publish-IssueBranch([string]$Path,[string]$BranchName,[switch]$BranchOnly) {
+    $arguments=@('-C',$Path)
+    if ($BranchOnly) {
+        $arguments+=@('-c','remote.origin.mirror=false','push','--no-follow-tags','--recurse-submodules=no')
+    } else {$arguments+=@('push')}
+    $null=Invoke-Checked git ($arguments+@('origin',"HEAD:refs/heads/$BranchName"))
+}
 function Save-IssueChanges([string] $Message) {
     $scope=Get-Variable -Name selfMaintenanceRoot -ValueOnly -ErrorAction SilentlyContinue
     if ($scope) { Assert-SelfMaintenanceCandidateIdentity $cfg $repo $n $state $worktree $local $PSScriptRoot $baseSha $scope }

@@ -2,7 +2,7 @@ $ErrorActionPreference='Stop'
 Set-StrictMode -Version Latest
 . (Join-Path $PSScriptRoot '../workspace.ps1')
 $commonAst=[Management.Automation.Language.Parser]::ParseFile((Join-Path $PSScriptRoot '../common.ps1'),[ref]$null,[ref]$null)
-foreach($name in 'Get-ConfiguredWindowsSandbox','Get-GitHubRepository','Get-Key'){
+foreach($name in 'Get-ConfiguredWindowsSandbox','Get-GitHubRepository','Get-Key','New-UsagePauseError','Test-UsagePauseError'){
     $fn=$commonAst.Find({param($node) $node -is [Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -eq $name},$true)
     . ([scriptblock]::Create($fn.Extent.Text))
 }
@@ -16,15 +16,15 @@ $temp=[IO.Path]::GetFullPath([IO.Path]::GetTempPath()).TrimEnd([IO.Path]::Direct
 $root=(New-Item -ItemType Directory -Path (Join-Path $temp ('issuepilot-finalization-'+[guid]::NewGuid().ToString('N')))).FullName
 try {
     $workerAst=[Management.Automation.Language.Parser]::ParseFile((Join-Path $PSScriptRoot '../worker.ps1'),[ref]$null,[ref]$null)
-    foreach($name in 'Confirm-SelfMaintenanceProcessStopped','Confirm-SelfMaintenanceCapture'){
+    foreach($name in 'Confirm-SelfMaintenanceProcessStopped','Confirm-SelfMaintenanceCapture','Invoke-CodexProcess','Invoke-Codex'){
         $fn=$workerAst.Find({param($node) $node -is [Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -eq $name},$true)
         . ([scriptblock]::Create($fn.Extent.Text))
     }
     $cleanup=$workerAst.Find({param($node) $node -is [Management.Automation.Language.TryStatementAst] -and $node.Finally -and $node.Finally.Extent.Text.Contains('$releaseAgentMarker=!$protectedAttempt')},$true)
     if(!$cleanup){throw 'Missing real transport cleanup'}
-    foreach($case in 'kill-failed','capture-failed','complete'){
+    foreach($case in 'kill-failed','capture-failed','capture-undrained','complete'){
         & {
-            $Sandbox='workspace-write';$selfMaintenanceRoot=$root
+            $Sandbox='workspace-write';$selfMaintenanceRoot=$root;$protectedAttempt=$true
             $OutputFile=Join-Path $root "$case-output";$agentMarker=Join-Path $root "$case.agent"
             'fixture process'|Set-Content -LiteralPath $agentMarker
             $proc=[pscustomobject]@{HasExited=($case -ne 'kill-failed')}
@@ -32,10 +32,12 @@ try {
             $proc|Add-Member ScriptMethod Dispose {}
             $stdout=[IO.MemoryStream]::new();$stderr=[IO.MemoryStream]::new();$localGate=$null
             $outCopy=[Threading.Tasks.Task]::CompletedTask
-            $errCopy=if($case -eq 'capture-failed'){[Threading.Tasks.Task]::FromCanceled([Threading.CancellationToken]::new($true))}else{[Threading.Tasks.Task]::CompletedTask}
+            $errCopy=if($case -eq 'capture-failed'){[Threading.Tasks.Task]::FromCanceled([Threading.CancellationToken]::new($true))}elseif($case -eq 'capture-undrained'){[Threading.Tasks.TaskCompletionSource[bool]]::new().Task}else{[Threading.Tasks.Task]::CompletedTask}
             $held=$false
+            $clock=[Diagnostics.Stopwatch]::StartNew()
             try {& ([scriptblock]::Create('& '+$cleanup.Finally.Extent.Text))}
             catch {if(!(Test-SelfMaintenanceIsolationError $_)){throw};$held=$true}
+            if($case -eq 'capture-undrained' -and $clock.Elapsed.TotalSeconds -gt 15){throw 'Undrained output exceeded the bounded wait'}
             if($case -eq 'complete'){
                 if($held -or (Test-Path -LiteralPath $agentMarker)){throw 'Confirmed stopped and drained process retained marker'}
             } elseif(!$held -or !(Test-Path -LiteralPath $agentMarker) -or !(Test-Path -LiteralPath "$OutputFile.jsonl.incomplete")){
@@ -43,6 +45,58 @@ try {
             }
         }
     }
+    # Check that the real post-exit wait guard bypasses the unbounded
+    # ordinary transport wait for protected attempts. The actual protected
+    # finally above exercises a genuinely never-completing task.
+    $waitGuard=$workerAst.Find({param($node) $node -is [Management.Automation.Language.IfStatementAst] -and $node.Extent.Text.StartsWith('if (!$protectedAttempt)') -and $node.Extent.Text.Contains('$outCopy.Wait()')},$true)
+    if(!$waitGuard){throw 'Missing protected process wait guard'}
+    & {
+        $protectedAttempt=$true
+        $outCopy=[pscustomobject]@{};$errCopy=[pscustomobject]@{}
+        $outCopy|Add-Member ScriptMethod Wait {throw 'Unbounded protected output wait'}
+        $errCopy|Add-Member ScriptMethod Wait {throw 'Unbounded protected error wait'}
+        . ([scriptblock]::Create($waitGuard.Extent.Text))
+    }
+    # Exercise actual wrapper + actual raw transport through the trusted
+    # reservation path. It must preserve a genuine before-launch quota race.
+    & {
+        $selfMaintenanceRoot=$root;$repo='xania/IssuePilot';$n=19;$stage='fixture';$selectedProvider='Codex'
+        $state=$root;$worktree=$root;$local=$root;$runDir=$root;$baseSha='fixture'
+        $locks=$root;$key=Get-Key $repo $n
+        $cfg=[pscustomobject]@{codex=[pscustomobject]@{executable='pwsh'}}
+        function Test-Cancellation {}
+        function Assert-SelfMaintenanceAgentPreflight {}
+        function Set-RunStage {}
+        function Get-AgentArguments {return @('-NoProfile','-NonInteractive')}
+        function Set-LocalAgentEnvironment {}
+        function Enter-UsageLock {[IO.MemoryStream]::new()}
+        function Reserve-UsageProbe {throw (New-UsagePauseError)}
+        function Complete-UsageProbe($Probe) {if($Probe){throw 'Unexpected paid probe'}}
+        $output=Join-Path $root 'prelaunch-quota'
+        $paused=$false
+        try {Invoke-Codex @{} 'fixture' 'workspace-write' $output}
+        catch {if(!(Test-UsagePauseError $_) -or !$_.Exception.Data['IssuePilotPrelaunchQuotaPause']){throw};$paused=$true}
+        if(!$paused -or (Get-Item -LiteralPath "$output.jsonl").Length -ne 0 -or (Test-Path -LiteralPath "$output.jsonl.incomplete") -or (Test-Path -LiteralPath (Join-Path $locks "$key.agent"))){throw 'Before-launch quota was not preserved'}
+    }
+    # A real disposable remote proves tags are not published even if config
+    # ordinarily follows them or mirrors all references.
+    $publication=Join-Path $root 'publication'
+    $remote=Join-Path $root 'remote.git'
+    $null=Invoke-Checked git @('init','--bare',$remote)
+    $null=Invoke-Checked git @('init',$publication)
+    $null=Invoke-Checked git @('-C',$publication,'config','user.name','Fixture')
+    $null=Invoke-Checked git @('-C',$publication,'config','user.email','fixture@example.invalid')
+    $null=Invoke-Checked git @('-C',$publication,'config','commit.gpgsign','false')
+    'fixture'|Set-Content (Join-Path $publication 'source.txt')
+    $null=Invoke-Checked git @('-C',$publication,'add','source.txt')
+    $null=Invoke-Checked git @('-C',$publication,'commit','-m','fixture')
+    $null=Invoke-Checked git @('-C',$publication,'tag','-a','unrelated-tag','-m','fixture')
+    $null=Invoke-Checked git @('-C',$publication,'remote','add','origin',$remote)
+    $null=Invoke-Checked git @('-C',$publication,'config','push.followTags','true')
+    $null=Invoke-Checked git @('-C',$publication,'config','remote.origin.mirror','true')
+    Publish-IssueBranch $publication 'readypilot/issue-19' -BranchOnly
+    $refs=Invoke-Checked git @('-C',$remote,'for-each-ref','--format=%(refname)')
+    if($refs -cne 'refs/heads/readypilot/issue-19'){throw "Unexpected published refs $refs"}
     if($IsWindows){
         $live=Join-Path $root 'live'
         $state=Join-Path $root 'state'
