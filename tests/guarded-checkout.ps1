@@ -81,6 +81,22 @@ try {
             $null=G @('-C',$child,'update-ref','--no-deref','HEAD',$second)
         }
     }
+    # An unchanged pin with changing trusted metadata is held with its
+    # exact pin and a sanitized, actionable reason, also at handover.
+    & {
+        $state=[pscustomobject]@{Calls=0}
+        function Get-VerifiedSubmoduleSnapshot($Url,$Pin,$Owner){
+            $state.Calls++
+            return [pscustomobject]@{Base=if($state.Calls -eq 3){$first}else{$second};Default='main';Repository='fixture/dependency';RepositoryId=123}
+        }
+        $held=$false
+        try {Prepare-WorktreeSubmodules $source $cfg $head -VerifyOnly} catch {
+            $held=Test-SubmoduleInfrastructureError $_
+            $public=Get-SubmodulePublicReason $_ 'fixture/project' 'readypilot/issue-27'
+            if($public -notlike "*$second*Submodule authorization changed before handover.*"){throw 'Pin race diagnostic missing'}
+        }
+        if(!$held){throw 'Changed trusted snapshot accepted'}
+    }
     # Change the actual child HEAD after its final remote authorization lookup.
     # Local working files remain identical because the two commits share a tree.
     & {

@@ -123,7 +123,11 @@ function New-SubmoduleProofFailure([string]$Pin,$Failure) {
         'Incomplete submodule commit range pagination.',
         'Incomplete immutable submodule tree.',
         'Remote submodule declaration evidence is invalid.',
-        'Submodule source requires repository-specific approval.'
+        'Submodule source requires repository-specific approval.',
+        'Submodule authorization changed before checkout.',
+        'Submodule authorization changed before handover.',
+        'Submodule declarations or pins changed before checkout.',
+        'Submodule declarations or pins changed before materialization.'
     )) { $reason=$Failure.Exception.Message }
     $safePin=if($Pin -cmatch '^[a-f0-9]{40,64}$'){$Pin}else{'unknown'}
     $exception=[InvalidOperationException]::new("Submodule pin ${safePin}: $reason",$Failure.Exception)
@@ -289,92 +293,92 @@ function Update-PinnedSubmodules(
     $declarations=@(Get-SubmoduleDeclarations $git $Tree)
     $gitDir=Get-PlainAbsolutePath (Invoke-Checked git ($git+@('rev-parse','--absolute-git-dir')))
     foreach ($pin in $pins) {
-        $source=Get-SubmoduleSource $pin $declarations $ApprovedUrls -LocalFixture:$LocalFixture
-        $name=$source.Name
-        $url=$source.Url
-        $snapshot=$null
-        if (!$LocalFixture -and !$LocalRecheck) {
-            try { $snapshot=Get-VerifiedSubmoduleSnapshot $url $pin.Commit $Owner } catch {
-                throw (New-SubmoduleProofFailure $pin.Commit $_)
+        try {
+            $source=Get-SubmoduleSource $pin $declarations $ApprovedUrls -LocalFixture:$LocalFixture
+            $name=$source.Name
+            $url=$source.Url
+            $snapshot=$null
+            if (!$LocalFixture -and !$LocalRecheck) {
+                $snapshot=Get-VerifiedSubmoduleSnapshot $url $pin.Commit $Owner
             }
-        }
-        $child=Join-Path $Tree $pin.Path
-        $metadata=Join-Path $gitDir "modules/$name"
-        $parent=Split-Path -Parent $metadata
-        while ($parent -ine (Join-Path $gitDir 'modules')) {
-            if (Test-Path -LiteralPath (Join-Path $parent 'HEAD')) {
-                throw 'Submodule metadata overlaps another module.'
+            $child=Join-Path $Tree $pin.Path
+            $metadata=Join-Path $gitDir "modules/$name"
+            $parent=Split-Path -Parent $metadata
+            while ($parent -ine (Join-Path $gitDir 'modules')) {
+                if (Test-Path -LiteralPath (Join-Path $parent 'HEAD')) {
+                    throw 'Submodule metadata overlaps another module.'
+                }
+                $parent=Split-Path -Parent $parent
             }
-            $parent=Split-Path -Parent $parent
-        }
-        # Check even missing destinations' existing ancestors before Git writes.
-        Assert-SubmoduleDestinations $child $metadata
-        $childGit=@('-C',$child)+$options
-        $pointer=Get-Item -LiteralPath (Join-Path $child '.git') -Force -ErrorAction SilentlyContinue
-        $current=''
-        $childIdentity=$null
-        if ($pointer) {
-            if ($pointer.PSIsContainer -or $pointer.LinkType -or ($pointer.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
-                throw 'Unsupported submodule Git metadata.'
-            }
-            $line=(Get-Content -LiteralPath $pointer.FullName -Raw).TrimEnd("`r","`n")
-            if (!$line.StartsWith('gitdir: ') -or [IO.Path]::GetFullPath($line.Substring(8),$child) -cne [IO.Path]::GetFullPath($metadata)) {
-                throw 'Submodule Git metadata is outside its worktree registration.'
-            }
-            $null=Get-PlainAbsolutePath $metadata
-            $childIdentity=Get-AuthorizedCheckoutIdentity $child -Submodule
-            $current=Invoke-Checked git ($childGit+@('rev-parse','--verify','HEAD'))
-            Assert-RetainedSubmodule $child $childGit $childIdentity $current $pin.Commit $url
-        } else {Assert-FreshSubmoduleDestination $child $metadata}
+            # Check even missing destinations' existing ancestors before Git writes.
+            Assert-SubmoduleDestinations $child $metadata
+            $childGit=@('-C',$child)+$options
+            $pointer=Get-Item -LiteralPath (Join-Path $child '.git') -Force -ErrorAction SilentlyContinue
+            $current=''
+            $childIdentity=$null
+            if ($pointer) {
+                if ($pointer.PSIsContainer -or $pointer.LinkType -or ($pointer.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+                    throw 'Unsupported submodule Git metadata.'
+                }
+                $line=(Get-Content -LiteralPath $pointer.FullName -Raw).TrimEnd("`r","`n")
+                if (!$line.StartsWith('gitdir: ') -or [IO.Path]::GetFullPath($line.Substring(8),$child) -cne [IO.Path]::GetFullPath($metadata)) {
+                    throw 'Submodule Git metadata is outside its worktree registration.'
+                }
+                $null=Get-PlainAbsolutePath $metadata
+                $childIdentity=Get-AuthorizedCheckoutIdentity $child -Submodule
+                $current=Invoke-Checked git ($childGit+@('rev-parse','--verify','HEAD'))
+                Assert-RetainedSubmodule $child $childGit $childIdentity $current $pin.Commit $url
+            } else {Assert-FreshSubmoduleDestination $child $metadata}
 
-        if (!$LocalFixture -and !$LocalRecheck) { try {$before=Get-VerifiedSubmoduleSnapshot $url $pin.Commit $Owner} catch {throw (New-SubmoduleProofFailure $pin.Commit $_)}; if ($before.Base -cne $snapshot.Base -or $before.Default -cne $snapshot.Default -or $before.Repository -cne $snapshot.Repository -or $before.RepositoryId -ne $snapshot.RepositoryId) {throw 'Submodule authorization changed before checkout.'} }
-        if (!$LocalFixture -and !$VerifyOnly -and $current -cne $pin.Commit) {try {Assert-RemoteSubmoduleChildren $before $Owner} catch {throw (New-SubmoduleProofFailure $pin.Commit $_)}}
-        Assert-AuthorizedCheckoutIdentity $Tree $identity
-        Assert-GuardedCheckoutPopulation $Tree
-        if ((Get-CheckoutSubmoduleFingerprint $Tree) -cne $fingerprint) {throw 'Submodule declarations or pins changed before checkout.'}
-        if ($pointer) {
-            Assert-RetainedSubmodule $child $childGit $childIdentity $current $pin.Commit $url
-        } else {Assert-FreshSubmoduleDestination $child $metadata}
-        if ($current -cne $pin.Commit) {
-            if ($VerifyOnly) { throw 'Submodule checkout does not match its pin.' }
-            if ($current -and (Invoke-NativeCaptured git ($childGit+@('cat-file','-e',"$($pin.Commit)^{commit}"))).exitCode) {
-                $null=Invoke-Checked git ($childGit+@('fetch','--no-tags','--no-recurse-submodules','--no-write-fetch-head','--',$url,$pin.Commit))
-            }
-            # Scope initialization to one verified path. Descend only after
-            # reading and authorizing that commit's own gitlinks and URLs.
-            $update=@('submodule','update','--init','--checkout')
-            if ($current) { $update+='--no-fetch' }
-            $registration=@('-c',"submodule.$name.url=$url",'-c',"submodule.$name.active=true")
-            # Git resolves submodule update from an index. Give it a private
-            # snapshot of the already authorized pins, never the live index.
+            if (!$LocalFixture -and !$LocalRecheck) { $before=Get-VerifiedSubmoduleSnapshot $url $pin.Commit $Owner; if ($before.Base -cne $snapshot.Base -or $before.Default -cne $snapshot.Default -or $before.Repository -cne $snapshot.Repository -or $before.RepositoryId -ne $snapshot.RepositoryId) {throw 'Submodule authorization changed before checkout.'} }
+            if (!$LocalFixture -and !$VerifyOnly -and $current -cne $pin.Commit) {Assert-RemoteSubmoduleChildren $before $Owner}
             Assert-AuthorizedCheckoutIdentity $Tree $identity
             Assert-GuardedCheckoutPopulation $Tree
-            if ((Get-CheckoutSubmoduleFingerprint $Tree) -cne $fingerprint) {throw 'Submodule declarations or pins changed before materialization.'}
-            $privateIndex=Join-Path $gitDir ('issuepilot-index-'+[guid]::NewGuid().ToString('N'))
-            if ($env:GIT_INDEX_FILE) {throw 'Unexpected alternate Git index.'}
-            try {
-                [IO.File]::Copy((Join-Path $gitDir 'index'),$privateIndex,$false)
-                if ((Get-CheckoutSubmoduleFingerprint $Tree $privateIndex) -cne $fingerprint) {throw 'Private index differs from the authorized submodule snapshot.'}
-                Assert-SubmoduleGitConfig $git
-                if ($pointer) {
-                    Assert-RetainedSubmodule $child $childGit $childIdentity $current $pin.Commit $url
-                } else {Assert-FreshSubmoduleDestination $child $metadata}
-                $updated=Invoke-PrivateGit ($git+$registration+$update+@('--',$pin.Path)) $privateIndex
-                if($updated.exitCode){throw 'Verified submodule update failed; retain candidate.'}
-            } finally {
-                [IO.File]::Delete($privateIndex)
+            if ((Get-CheckoutSubmoduleFingerprint $Tree) -cne $fingerprint) {throw 'Submodule declarations or pins changed before checkout.'}
+            if ($pointer) {
+                Assert-RetainedSubmodule $child $childGit $childIdentity $current $pin.Commit $url
+            } else {Assert-FreshSubmoduleDestination $child $metadata}
+            if ($current -cne $pin.Commit) {
+                if ($VerifyOnly) { throw 'Submodule checkout does not match its pin.' }
+                if ($current -and (Invoke-NativeCaptured git ($childGit+@('cat-file','-e',"$($pin.Commit)^{commit}"))).exitCode) {
+                    $null=Invoke-Checked git ($childGit+@('fetch','--no-tags','--no-recurse-submodules','--no-write-fetch-head','--',$url,$pin.Commit))
+                }
+                # Scope initialization to one verified path. Descend only after
+                # reading and authorizing that commit's own gitlinks and URLs.
+                $update=@('submodule','update','--init','--checkout')
+                if ($current) { $update+='--no-fetch' }
+                $registration=@('-c',"submodule.$name.url=$url",'-c',"submodule.$name.active=true")
+                # Git resolves submodule update from an index. Give it a private
+                # snapshot of the already authorized pins, never the live index.
+                Assert-AuthorizedCheckoutIdentity $Tree $identity
+                Assert-GuardedCheckoutPopulation $Tree
+                if ((Get-CheckoutSubmoduleFingerprint $Tree) -cne $fingerprint) {throw 'Submodule declarations or pins changed before materialization.'}
+                $privateIndex=Join-Path $gitDir ('issuepilot-index-'+[guid]::NewGuid().ToString('N'))
+                if ($env:GIT_INDEX_FILE) {throw 'Unexpected alternate Git index.'}
+                try {
+                    [IO.File]::Copy((Join-Path $gitDir 'index'),$privateIndex,$false)
+                    if ((Get-CheckoutSubmoduleFingerprint $Tree $privateIndex) -cne $fingerprint) {throw 'Private index differs from the authorized submodule snapshot.'}
+                    Assert-SubmoduleGitConfig $git
+                    if ($pointer) {
+                        Assert-RetainedSubmodule $child $childGit $childIdentity $current $pin.Commit $url
+                    } else {Assert-FreshSubmoduleDestination $child $metadata}
+                    $updated=Invoke-PrivateGit ($git+$registration+$update+@('--',$pin.Path)) $privateIndex
+                    if($updated.exitCode){throw 'Verified submodule update failed; retain candidate.'}
+                } finally {
+                    [IO.File]::Delete($privateIndex)
+                }
+                Assert-SubmoduleGitConfig $childGit
+                Assert-SubmoduleOrigin $childGit $url
+                Assert-CompleteSubmoduleCheckout $childGit
             }
-            Assert-SubmoduleGitConfig $childGit
-            Assert-SubmoduleOrigin $childGit $url
-            Assert-CompleteSubmoduleCheckout $childGit
-        }
-        Update-PinnedSubmodules $child $ApprovedUrls $pin.Commit -VerifyOnly:$VerifyOnly -LocalFixture:$LocalFixture -Owner $Owner -LocalRecheck:$LocalRecheck -Nested -VerifiedIdentities $VerifiedIdentities
-        if (!$LocalFixture -and !$LocalRecheck) {
-            try {$checked=Get-VerifiedSubmoduleSnapshot $url $pin.Commit $Owner} catch {throw (New-SubmoduleProofFailure $pin.Commit $_)}
-            if ($checked.Base -cne $snapshot.Base -or $checked.Default -cne $snapshot.Default -or $checked.Repository -cne $snapshot.Repository -or $checked.RepositoryId -ne $snapshot.RepositoryId) {
-                throw 'Submodule authorization changed before handover.'
+            Update-PinnedSubmodules $child $ApprovedUrls $pin.Commit -VerifyOnly:$VerifyOnly -LocalFixture:$LocalFixture -Owner $Owner -LocalRecheck:$LocalRecheck -Nested -VerifiedIdentities $VerifiedIdentities
+            if (!$LocalFixture -and !$LocalRecheck) {
+                $checked=Get-VerifiedSubmoduleSnapshot $url $pin.Commit $Owner
+                if ($checked.Base -cne $snapshot.Base -or $checked.Default -cne $snapshot.Default -or $checked.Repository -cne $snapshot.Repository -or $checked.RepositoryId -ne $snapshot.RepositoryId) {
+                    throw 'Submodule authorization changed before handover.'
+                }
             }
-        }
+        } catch {throw (New-SubmoduleProofFailure $pin.Commit $_)}
     }
     Assert-AuthorizedCheckoutIdentity $Tree $identity
     Assert-GuardedCheckoutPopulation $Tree
