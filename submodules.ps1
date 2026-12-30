@@ -127,7 +127,14 @@ function New-SubmoduleProofFailure([string]$Pin,$Failure) {
         'Submodule authorization changed before checkout.',
         'Submodule authorization changed before handover.',
         'Submodule declarations or pins changed before checkout.',
-        'Submodule declarations or pins changed before materialization.'
+        'Submodule declarations or pins changed before materialization.',
+        'Retained dirty or partial submodule checkout.',
+        'Verified submodule update failed; retain candidate.',
+        'Submodule Git configuration could not be verified.',
+        'Submodule metadata overlaps another module.',
+        'Unsupported submodule Git metadata.',
+        'Submodule Git metadata is outside its worktree registration.',
+        'Retained partial submodule initialization.'
     )) { $reason=$Failure.Exception.Message }
     $safePin=if($Pin -cmatch '^[a-f0-9]{40,64}$'){$Pin}else{'unknown'}
     $exception=[InvalidOperationException]::new("Submodule pin ${safePin}: $reason",$Failure.Exception)
@@ -352,7 +359,14 @@ function Update-PinnedSubmodules(
                 # snapshot of the already authorized pins, never the live index.
                 Assert-AuthorizedCheckoutIdentity $Tree $identity
                 Assert-GuardedCheckoutPopulation $Tree
-                if ((Get-CheckoutSubmoduleFingerprint $Tree) -cne $fingerprint) {throw 'Submodule declarations or pins changed before materialization.'}
+                if ((Get-CheckoutSubmoduleFingerprint $Tree) -cne $fingerprint) {throw 'Submodule declarations or pins changed before materialization.',
+        'Retained dirty or partial submodule checkout.',
+        'Verified submodule update failed; retain candidate.',
+        'Submodule Git configuration could not be verified.',
+        'Submodule metadata overlaps another module.',
+        'Unsupported submodule Git metadata.',
+        'Submodule Git metadata is outside its worktree registration.',
+        'Retained partial submodule initialization.'}
                 $privateIndex=Join-Path $gitDir ('issuepilot-index-'+[guid]::NewGuid().ToString('N'))
                 if ($env:GIT_INDEX_FILE) {throw 'Unexpected alternate Git index.'}
                 try {

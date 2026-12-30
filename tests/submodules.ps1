@@ -282,7 +282,7 @@ try {
     if (!$blocked -or !(Test-Path "$nestedPath/.git")) {throw 'Obsolete nested module checkout was missed or destroyed.'}
     Move-Item -LiteralPath $module -Destination (Join-Path $root 'offline')
     $failed=$false
-    try { Update-PinnedSubmodules $failedTree $sources $base -LocalFixture } catch { $failed=$_.Exception.Message -ceq 'Verified submodule update failed; retain candidate.' }
+    try { Update-PinnedSubmodules $failedTree $sources $base -LocalFixture } catch { $failed=$_.Exception.Message -cmatch '^Submodule pin [a-f0-9]{40}: Verified submodule update failed; retain candidate\.$' }
     if (!$failed -or (G @('-C',$failedTree,'rev-parse','HEAD')) -cne $base) { throw 'Fetch failure did not preserve candidate identity.' }
     'PASS: pinned nested setup, changed base, restart, no-op, retained dirt and blocked fetch using local Git'
 } finally {
