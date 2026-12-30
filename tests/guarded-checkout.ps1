@@ -55,6 +55,42 @@ try {
         }
     }
     $null=G @('-C',$child,'update-ref','HEAD',$second)
+    # The second metadata read must not allow the live index to choose a
+    # different commit. Give the child an older authorized-looking checkout,
+    # add a distinct third pin available locally, and mutate the parent index.
+    $null=G @('-C',$dep,'commit','-qm','third','--allow-empty')
+    $third=G @('-C',$dep,'rev-parse','HEAD')
+    $null=G @('-C',$child,'fetch','--no-tags',$dep,$third)
+    $null=G @('-C',$child,'update-ref','HEAD',$first)
+    & {
+        $state=[pscustomobject]@{Calls=0}
+        function Get-VerifiedSubmoduleSnapshot($Url,$Pin,$Owner) {
+            if($Url -cne $url -or $Pin -cne $second){throw 'Unexpected authorization'}
+            if(++$state.Calls -eq 2){$null=G @('-C',$source,'update-index','--cacheinfo',"160000,$third,dep")}
+            return [pscustomobject]@{Base=$second;Default='main';Repository='fixture/dependency';RepositoryId=123}
+        }
+        $held=$false
+        try {Prepare-WorktreeSubmodules $source $cfg $head} catch {$held=Test-SubmoduleInfrastructureError $_}
+        if(!$held -or $state.Calls -ne 2 -or (G @('-C',$child,'rev-parse','HEAD')) -cne $first){
+            throw 'Unauthorized pin was materialized or the checkout was not held'
+        }
+    }
+    $null=G @('-C',$source,'update-index','--cacheinfo',"160000,$second,dep")
+    $null=G @('-C',$child,'update-ref','HEAD',$second)
+    $pending=Get-GuardedPopulationMarker $source
+    & {
+        $state=[pscustomobject]@{Calls=0}
+        function Get-VerifiedSubmoduleSnapshot($Url,$Pin,$Owner) {
+            if(++$state.Calls -eq 3){'incomplete'|Set-Content -LiteralPath $pending}
+            return [pscustomobject]@{Base=$second;Default='main';Repository='fixture/dependency';RepositoryId=123}
+        }
+        $held=$false
+        try {Assert-AgentWorktreeSubmodules $source $cfg (New-AgentCheckoutAuthorization $source $head)} catch {$held=Test-SubmoduleInfrastructureError $_}
+        if(!$held -or $state.Calls -ne 3 -or !(Test-Path -LiteralPath $pending)){
+            throw 'A late pending population marker was not held'
+        }
+    }
+    [IO.File]::Delete($pending)
     # Positive control: ordinary parent status can run a child-local clean
     # filter. The actual retained conflict workspace inspection must not.
     $retained=Join-Path $root 'retained'

@@ -451,16 +451,16 @@ try {
             $stage='base integration before implementation'
             Set-RunStage $stage
             $null=Merge-ImplementationBase $worktree $baseSha $verifyMergeCandidate {param($paths) Invoke-ConflictAgent $paths 'implementation-start-merge'} $cfg
-            $null=Assert-ImplementationCandidate $worktree $local $branch $initialRefs.Head
+            $implementationStartHead=Assert-ImplementationCandidate $worktree $local $branch $initialRefs.Head
+            $agentCheckoutAuthorization=New-AgentCheckoutAuthorization $worktree $implementationStartHead
             $beforeImplementation=Get-ImplementationRefs $local $repo $n $base $branch
+            Assert-AgentWorktreeSubmodules $worktree $cfg $agentCheckoutAuthorization
             Assert-ImplementationRefContinuity $initialRefs $beforeImplementation
             if($beforeImplementation.Base -cne $baseSha){throw 'Base advanced before implementation; retain the candidate.'}
         } catch {
             if ((Test-SelfMaintenanceIsolationError $_) -or (Test-SubmoduleInfrastructureError $_)) { throw }
             throw (New-ImplementationIntegrationError $_.Exception.Message)
         }
-        $implementationStartHead=Invoke-Checked git @('-C',$worktree,'rev-parse','HEAD')
-        $agentCheckoutAuthorization=New-AgentCheckoutAuthorization $worktree $implementationStartHead
         . "$PSScriptRoot/implementation.ps1"
         if ($kind -in 'repair','repair-recover') {
             $record=Read-HybridRecord 'error-repair'; $record.state='consumed'; Write-HybridRecord 'error-repair' $record

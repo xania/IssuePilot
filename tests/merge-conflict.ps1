@@ -85,7 +85,7 @@ function Invoke-Checked([string]$File,[string[]]$Arguments) {
         if ($Arguments[0] -eq 'api') { return (@{state='open';labels=@(@{name=$script:status});number=$n}|ConvertTo-Json -Depth 4 -Compress) }
         throw 'Unexpected GitHub call'
     }
-    if ($Arguments.Count -gt 2 -and $Arguments[2] -eq 'push' -and $script:scenario -in 'push-delete','push-rewind','push-change') {
+    if ($File -ceq 'git' -and $Arguments -ccontains 'push' -and $script:scenario -in 'push-delete','push-rewind','push-change') {
         $ref='refs/heads/readypilot/issue-1'
         $raceArgs=switch ($script:scenario) {
             'push-delete' { @('-d',$ref) }
