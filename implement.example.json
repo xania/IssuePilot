@@ -2,6 +2,7 @@
   "baseBranch": null,
   "provider": "Ollama",
   "windowsSandbox": null,
+  "selfMaintenanceRepositories": [],
   "cloudFallback": false,
   "errorTriage": false,
   "maxTriageAgents": 3,

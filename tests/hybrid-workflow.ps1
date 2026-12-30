@@ -87,7 +87,13 @@ function Assert-LocalModelReady([string]$Model) {
 }
 function Invoke-Codex($Settings,$PromptText,$Sandbox,$OutputFile) {
     if (@([regex]::Matches($PromptText, [regex]::Escape((Get-CodingStandards)))).Count -ne 1) { throw 'Shared coding standard missing or duplicated in hybrid prompt' }
+    if ($key -eq 'self-maintenance-fallback' -and ($PromptText -notmatch 'including candidate worker.ps1' -or $PromptText -notmatch 'Never modify the live installation' -or $PromptText -match 'Do not change the worker')) { throw 'Self-maintenance scope lost in implementation or fallback' }
+    if ($key -eq 'ordinary-restriction' -and $PromptText -notmatch 'Do not change the worker') { throw 'Ordinary restriction lost' }
     $script:calls+= "$selectedProvider/$Sandbox"
+    if ($key -eq 'self-maintenance-quota-denial' -or $key -like 'self-maintenance-evidence-*') {
+        Invoke-VerifiedCodexFixture $Settings $PromptText $Sandbox $OutputFile
+        return
+    }
     if ($selectedProvider -eq 'Codex' -and $script:quotaOnce) {
         $script:quotaOnce=$false
         $e=[InvalidOperationException]::new('Mock quota pause')
@@ -109,6 +115,14 @@ function Invoke-Codex($Settings,$PromptText,$Sandbox,$OutputFile) {
             $output=if($script:testInfra){'CreateProcessSecurityEnvironment: Access denied'}else{'Expected access denied but received success'}
             @{type='item.completed';item=@{type='command_execution';command='dotnet test';exit_code=1;aggregated_output=$output}} | ConvertTo-Json -Compress | Set-Content -LiteralPath "$OutputFile.jsonl"
         }
+        if($key -like 'self-maintenance-mixed-denial-*') {
+            if ($key -like 'self-maintenance-mixed-denial-cloud-*' -and $selectedProvider -eq 'Codex') {
+                ($key.Split('-')[-1]),'Read succeeded but MXC denied the worker.ps1 write.' | Set-Content -LiteralPath $OutputFile
+            }
+            @{type='turn.started'}|ConvertTo-Json -Compress|Set-Content "$OutputFile.jsonl"
+            @{type='turn.completed'}|ConvertTo-Json -Compress|Add-Content "$OutputFile.jsonl"
+            Assert-SelfMaintenanceAttemptResult $selfMaintenanceRoot $Sandbox $OutputFile
+        }
         if($script:stderrFailure -and $script:calls.Count -eq 1) {
             'CreateProcessSecurityEnvironment: Access denied (1101753)' | Set-Content -LiteralPath "$OutputFile.stderr"
             throw "Agent exited with code 1. See $OutputFile.stderr"
@@ -129,6 +143,136 @@ $implementation=Join-Path $PSScriptRoot '../implementation.ps1'
 try {
     Reset-Test 'complete'; . $implementation
     if (($calls -join ',') -ne 'Ollama/workspace-write' -or !$saved) {throw 'Successful local run used paid model'}
+    & {
+        . (Join-Path $PSScriptRoot '../workspace.ps1')
+        # Restore the fixture save hook shadowed by dot-sourcing the policy helpers.
+        function Save-IssueChanges($Message) { $script:saved=$true }
+        $selfMaintenanceRoot='C:\fixture\isolated-candidate'
+        Reset-Test 'self-maintenance-fallback'; $script:localVerdict='NEEDS_CLOUD'; . $implementation
+        if (($calls -join ',') -ne 'Ollama/workspace-write,Codex/workspace-write' -or !$saved) {throw 'Self-maintenance fallback scope failed'}
+        foreach($verdict in 'BLOCKED','CODE_FAILURE','REVIEW') {
+            Reset-Test "self-maintenance-mixed-denial-$verdict"
+            $script:localVerdict=$verdict;$script:diagnostic='Read succeeded but MXC denied the worker.ps1 write.'
+            $held=$false
+            try {. $implementation} catch {if(!(Test-SelfMaintenanceIsolationError $_)){throw};$held=$true}
+            if(!$held -or $calls.Count -ne 1 -or $saved -or (Test-Path $cloudFallbackMarker)){throw 'Mixed denial escaped primary implementation into fallback or commit'}
+        }
+        foreach($verdict in 'BLOCKED','REVIEW'){
+            Reset-Test "self-maintenance-mixed-denial-cloud-$verdict";$script:localVerdict='NEEDS_CLOUD'
+            $held=$false
+            try {. $implementation} catch {if(!(Test-SelfMaintenanceIsolationError $_)){throw};$held=$true}
+            if(!$held -or ($calls -join ',') -ne 'Ollama/workspace-write,Codex/workspace-write' -or $saved){throw 'Mixed cloud-fallback denial escaped into commit or another model'}
+        }
+        $workerAst=[System.Management.Automation.Language.Parser]::ParseFile((Join-Path $PSScriptRoot '../worker.ps1'),[ref]$null,[ref]$null)
+        $entry=$workerAst.Find({param($node) $node -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -eq 'Invoke-Codex'},$true)
+        if(!$entry){throw 'Missing verified agent entry'}
+        . ([scriptblock]::Create($entry.Extent.Text.Replace('function Invoke-Codex(','function Invoke-VerifiedCodexFixture(')))
+        $state=$root;$baseSha="fixture";$worktree=$root
+        function Assert-SelfMaintenanceAgentPreflight {}
+        function Invoke-CodexProcess($Settings,$PromptText,$Sandbox,$OutputFile) {
+            if($key -like 'self-maintenance-evidence-*'){
+                $verdict=$key.Split('-')[-1]
+                $verdict|Set-Content $OutputFile
+                $log="$OutputFile.jsonl"
+                if($key -like '*-missinglog-*'){return}
+                if($key -like '*-emptylog-*'){''|Set-Content $log;return}
+                @{type='turn.started'}|ConvertTo-Json -Compress|Set-Content $log
+                function Write-FixtureRecord($Kind,$Item,$Path){
+                    @{type=$Kind;item=$Item}|ConvertTo-Json -Compress|Add-Content -LiteralPath $Path
+                }
+                function Write-FixtureCommand($Id,$Command,$Code,$Output,$Path){
+                    Write-FixtureRecord 'item.started' @{type='command_execution';id=$Id;command=$Command} $Path
+                    Write-FixtureRecord 'item.completed' @{type='command_execution';id=$Id;command=$Command;exit_code=$Code;aggregated_output=$Output} $Path
+                }
+                if($key -like '*-native-*'){
+                    Write-FixtureCommand 'one' 'Set-Content fixture' 1 "Set-Content: Access to the path 'C:\candidate\worker.ps1' is denied." $log
+                    Write-FixtureCommand 'two' 'Set-Content fixture' 0 'Retried command' $log
+                } elseif($key -like '*-zeroexit-*'){
+                    Write-FixtureCommand 'one' 'Set-Content fixture' 0 ([char]27+'[31;1m'+"Set-Content: Access to the path 'C:\candidate\worker.ps1' is denied."+[char]27+'[0m') $log
+                } elseif($key -like '*-unknownrecord-*'){
+                    '{"type":"unrecognized.event"}'|Set-Content -LiteralPath $log
+                    throw 'Agent exited with code 1'
+                } elseif($key -like '*-updatederror-*'){
+                    Write-FixtureRecord 'item.updated' @{type='error';message='MXC denied write'} $log
+                } elseif($key -like '*-updatedcommand-*'){
+                    Write-FixtureRecord 'item.started' @{type='command_execution';id='one';command='native fixture'} $log
+                    Write-FixtureRecord 'item.updated' @{type='command_execution';id='one';command='native fixture';aggregated_output='Access is denied.'} $log
+                    Write-FixtureRecord 'item.completed' @{type='command_execution';id='one';command='native fixture';exit_code=0;aggregated_output=''} $log
+                } elseif($key -like '*-structureditem-*'){
+                    Write-FixtureRecord 'item.completed' @{type='error';message='MXC denied write'} $log
+                } elseif($key -like '*-genericcmdlet-*'){
+                    Write-FixtureCommand 'one' 'native fixture' 0 "Export-Csv: Access to the path 'C:\candidate\worker.ps1' is denied." $log
+                } elseif($key -like '*-plaindenial-*'){
+                    Write-FixtureCommand 'one' 'native fixture' 0 "Access is denied.`nUnrelated successful command" $log
+                } elseif($key -like '*-missingoutput-*'){
+                    Write-FixtureRecord 'item.started' @{type='command_execution';id='one';command='Set-Content fixture'} $log
+                    Write-FixtureRecord 'item.completed' @{type='command_execution';id='one';command='Set-Content fixture';exit_code=1} $log
+                } elseif($key -like '*-invalidoutput-*'){
+                    Write-FixtureCommand 'one' 'Set-Content fixture' 1 @('not a scalar') $log
+                } elseif($key -like '*-invalidexit-*'){
+                    Write-FixtureCommand 'one' 'Set-Content fixture' '0' '' $log
+                } elseif($key -like '*-missingitem-*'){
+                    @{type='item.completed'}|ConvertTo-Json -Compress|Add-Content $log
+                } elseif($key -like '*-unmatched-*'){
+                    Write-FixtureRecord 'item.started' @{type='command_execution';id='one';command='native fixture'} $log
+                    return
+                } elseif($key -like '*-unmatchedcompletion-*'){
+                    Write-FixtureRecord 'item.completed' @{type='command_execution';id='one';command='native fixture';exit_code=0;aggregated_output=''} $log
+                } elseif($key -like '*-mismatch-*'){
+                    Write-FixtureRecord 'item.started' @{type='command_execution';id='one';command='native fixture'} $log
+                    Write-FixtureRecord 'item.completed' @{type='command_execution';id='one';command='another command';exit_code=0;aggregated_output=''} $log
+                } elseif($key -like '*-duplicate-*'){
+                    Write-FixtureCommand 'one' 'native fixture' 0 '' $log
+                    Write-FixtureCommand 'one' 'native fixture' 0 '' $log
+                } elseif($key -like '*-incompleteturn-*'){
+                    Write-FixtureCommand 'one' 'native fixture' 0 '' $log
+                    return
+                } elseif($key -like '*-source-*'){
+                    foreach($source in 'workspace.ps1','tests/self-maintenance.ps1'){
+                        $content=Get-Content -LiteralPath (Join-Path $PSScriptRoot "../$source") -Raw
+                        Write-FixtureCommand $source "Get-Content $source" 0 $content $log
+                    }
+                    'Pending CI; publication is a dispatcher responsibility.'|Add-Content $OutputFile
+                } elseif($key -like '*-stderr-*'){
+                    'MXC denied write.'|Set-Content "$OutputFile.stderr"
+                    1..100|ForEach-Object {"Unrelated diagnostic $_"}|Add-Content "$OutputFile.stderr"
+                } elseif($key -like '*-exception-*'){
+                    throw [UnauthorizedAccessException]::new("Access to the path 'C:\candidate\worker.ps1' is denied.")
+                } else {
+                    '{not-json'|Add-Content $log
+                }
+                @{type='turn.completed'}|ConvertTo-Json -Compress|Add-Content $log
+                return
+            }
+            'MXC denied the requested write before an external quota pause.'|Set-Content "$OutputFile.stderr"
+            $e=[InvalidOperationException]::new('Mock external quota pause')
+            $e.Data['test-quota']=$true
+            throw $e
+        }
+        foreach($evidence in 'native','zeroexit','unknownrecord','updatederror','updatedcommand','structureditem','genericcmdlet','plaindenial','stderr','exception','malformed','missingoutput','invalidoutput','invalidexit','missingitem','unmatched','unmatchedcompletion','mismatch','duplicate','missinglog','emptylog','incompleteturn'){
+            foreach($verdict in 'CODE_FAILURE','REVIEW'){
+                Reset-Test "self-maintenance-evidence-$evidence-$verdict"
+                $held=$false
+                try {. $implementation} catch {if(!(Test-SelfMaintenanceIsolationError $_)){throw};$held=$true}
+                if(!$held -or $calls.Count -ne 1 -or $saved -or (Test-Path $cloudFallbackMarker)){throw "Central verification lost $evidence evidence for $verdict"}
+            }
+        }
+        Reset-Test 'self-maintenance-evidence-source-COMPLETE'
+        . $implementation
+        if($calls.Count -ne 1 -or !$saved){throw 'Successful source inspection was incorrectly classified as denial'}
+        Reset-Test 'self-maintenance-evidence-source-REVIEW'
+        . $implementation
+        if($calls.Count -ne 1 -or $outcome -ne 'REVIEW'){throw 'Successful source inspection lost REVIEW disposition'}
+        Reset-Test 'self-maintenance-quota-denial'
+        $held=$false
+        try {Invoke-PaidAgent $cfg.codex.fallback $codingStandards 'workspace-write' 'fixture' 'fixture quota'|Out-Null}
+        catch {if(!(Test-SelfMaintenanceIsolationError $_)){throw};$held=$true}
+        if(!$held -or $calls.Count -ne 1 -or $saved){throw 'Captured denial reached paid quota retry'}
+        $handoffId=Publish-AgentHandoff 'error-repair' 'head' 44 1 'Fixture recovery'
+        Write-HybridRecord 'error-repair' @{state='pending';sha='head';pr=44;round=1;commentId=$handoffId}
+        if ((Get-ErrorRepairPrompt) -notmatch 'including candidate worker.ps1'){throw 'Recovery scope lost'}
+    }
+    Reset-Test 'ordinary-restriction'; . $implementation
     Reset-Test 'fallback';$localVerdict='NEEDS_CLOUD'; . $implementation
     if (($calls -join ',') -ne 'Ollama/workspace-write,Codex/workspace-write' -or !$saved -or $selectedProvider -ne 'Ollama') {throw 'Provider fallback incorrect'}
     Reset-Test 'human';$localVerdict='REVIEW'; . $implementation

@@ -468,6 +468,8 @@ function Get-JobKind($Item,$Name) {
     $names = @($Item.labels | ForEach-Object { $_.name })
     $key = Get-Key $Name $Item.number
     if ($Item.state -ne 'open') { return }
+    # A terminal local safety hold takes priority over stale remote labels.
+    if (Test-Path -LiteralPath (Join-Path $locks "$key.isolation-hold")) { return }
     if (Test-RecordedProcess (Join-Path $locks "$key.agent")) { return }
     if ($names -contains $labels.error -and (Get-Variable -Name AllowErrorTriage -ValueOnly -ErrorAction SilentlyContinue)) { return 'triage' }
     if ($names -contains $labels.inProgress) {

@@ -1,5 +1,18 @@
+function Complete-NewIssueWorktree([string]$Path,[scriptblock]$VerifyBeforePopulate) {
+    if (!$VerifyBeforePopulate) {return}
+    # New candidates are registered without checkout. Only a successful
+    # verification of the actual candidate may authorize populating files.
+    $null=& $VerifyBeforePopulate $Path
+    if (@(Get-ChildItem -LiteralPath $Path -Force | Where-Object Name -cne '.git').Count) {
+        throw 'New candidate is unexpectedly populated; preserve it for review.'
+    }
+    $null=Invoke-Checked git @('-C',$Path,'restore','--source=HEAD','--staged','--worktree','--','.')
+    # A tracked Git configuration include can become active during population.
+    # Verify again before subsequent merge or other Git mutation.
+    $null=& $VerifyBeforePopulate $Path
+}
 function Open-IssueWorktree {
-    param([string] $BranchName, [string] $DefaultPath)
+    param([string] $BranchName, [string] $DefaultPath, [scriptblock]$VerifyBeforePopulate)
     $ref = "refs/heads/$BranchName"
     $git = @('-C',$local)
     $localTip = Invoke-Checked git ($git + @('for-each-ref','--format=%(objectname)',$ref))
@@ -15,7 +28,10 @@ function Open-IssueWorktree {
             $null = Invoke-Checked git @('-C',$DefaultPath,'merge','--ff-only','--no-autostash',$baseSha)
         } else {
             $null = New-Item -ItemType Directory -Path (Split-Path -Parent $DefaultPath) -Force
-            $null = Invoke-Checked git ($git + @('worktree','add','--detach',$DefaultPath,$baseSha))
+            $add=$git+@('worktree','add')
+            if ($VerifyBeforePopulate) {$add+=@('--no-checkout')}
+            $null = Invoke-Checked git ($add + @('--detach',$DefaultPath,$baseSha))
+            Complete-NewIssueWorktree $DefaultPath $VerifyBeforePopulate
         }
         return $DefaultPath
     }
@@ -34,11 +50,13 @@ function Open-IssueWorktree {
         $path = $DefaultPath
         $null = New-Item -ItemType Directory -Path (Split-Path -Parent $path) -Force
         $add = $git + @('worktree','add')
+        if ($VerifyBeforePopulate) {$add+=@('--no-checkout')}
         if ($localTip) {
             $null = Invoke-Checked git ($add + @($path,$BranchName))
         } else {
             $null = Invoke-Checked git ($add + @('-b',$BranchName,$path,"refs/remotes/origin/$BranchName"))
         }
+        Complete-NewIssueWorktree $path $VerifyBeforePopulate
     }
     $dir = Invoke-Checked git @('-C',$path,'rev-parse','--path-format=absolute','--git-common-dir')
     if ($dir -ne $commonDir -or (Invoke-Checked git @('-C',$path,'symbolic-ref','HEAD')) -cne $ref) {
@@ -51,7 +69,21 @@ function Open-IssueWorktree {
     return $path
 }
 
+function Set-SelfMaintenanceTerminalHold([string]$LockDirectory,[string]$Repository,[int]$IssueNumber,[string]$Reason) {
+    $key=Get-Key $Repository $IssueNumber
+    $hold=Join-Path $LockDirectory "$key.isolation-hold"
+    $Reason|Set-Content -LiteralPath $hold -ErrorAction Stop
+}
+function Publish-IssueBranch([string]$Path,[string]$BranchName,[switch]$BranchOnly) {
+    $arguments=@('-C',$Path)
+    if ($BranchOnly) {
+        $arguments+=@('-c','remote.origin.mirror=false','push','--no-follow-tags','--recurse-submodules=no')
+    } else {$arguments+=@('push')}
+    $null=Invoke-Checked git ($arguments+@('origin',"HEAD:refs/heads/$BranchName"))
+}
 function Save-IssueChanges([string] $Message) {
+    $scope=Get-Variable -Name selfMaintenanceRoot -ValueOnly -ErrorAction SilentlyContinue
+    if ($scope) { Assert-SelfMaintenanceCandidateIdentity $cfg $repo $n $state $worktree $local $PSScriptRoot $baseSha $scope }
     $head = Invoke-Checked git @('-C',$worktree,'rev-parse','--abbrev-ref','HEAD')
     if ($head -cnotin 'HEAD',$branch) { throw "Unexpected branch in $worktree." }
     $null = Invoke-Checked git @('-C',$worktree,'add','-A')
@@ -62,7 +94,15 @@ function Save-IssueChanges([string] $Message) {
     }
     # Keep a detached commit reachable before releasing the worktree.
     if ($head -eq 'HEAD' -and (Invoke-Checked git @('-C',$worktree,'rev-parse','HEAD')) -ne $baseSha) {
-        $null = Invoke-Checked git @('-C',$worktree,'switch','-c',$branch)
+        if ($scope) {
+            # Attach the new branch without a checkout and immediately verify
+            # the effective configuration before subsequent Git activity.
+            $null=Invoke-Checked git @('-C',$worktree,'branch',$branch,'HEAD')
+            $null=Invoke-Checked git @('-C',$worktree,'symbolic-ref','HEAD',"refs/heads/$branch")
+            Assert-SelfMaintenanceCandidateIdentity $cfg $repo $n $state $worktree $local $PSScriptRoot $baseSha $scope
+        } else {
+            $null = Invoke-Checked git @('-C',$worktree,'switch','-c',$branch)
+        }
     }
 }
 
@@ -95,11 +135,14 @@ function Remove-IssueWorktree([switch] $SavePending) {
             Write-LocalCleanupWarning "Commit did not finish. Worktree retained at $worktree."
             return $false
         }
+        $scope=Get-Variable -Name selfMaintenanceRoot -ValueOnly -ErrorAction SilentlyContinue
+        if ($scope) { Assert-SelfMaintenanceCandidateIdentity $cfg $repo $n $state $worktree $local $PSScriptRoot $baseSha $scope }
         # The success path has already committed/published the task. Don't create
         # extra commits during cleanup; normal Git removal protects dirty files.
         if ($SavePending) { Save-IssueChanges "Save pending work for issue #$n" }
         return (Remove-WorktreeSafely $worktree)
     } catch {
+        if (Test-SelfMaintenanceIsolationError $_) {throw}
         Write-LocalCleanupWarning "Could not preserve pending work. Worktree retained at ${worktree}: $_"
         return $false
     }
@@ -177,6 +220,7 @@ function Assert-PushDestination([string]$Path,[string]$Repository) {
 }
 
 function Sync-Repository {
+    param([switch]$SelfMaintenance,[string]$Installation)
     $lock = $null
     while (!$lock) {
         Test-Cancellation
@@ -184,10 +228,23 @@ function Sync-Repository {
         if (!$lock) { Start-Sleep -Milliseconds 200 }
     }
     try {
-        $path = Resolve-Checkout
-        Assert-PushDestination $path $repo
+        if ($SelfMaintenance) {
+            # Self-maintenance never clones or searches arbitrary checkouts.
+            $path=Get-PlainAbsolutePath $Installation
+            $top=Get-PlainAbsolutePath (Invoke-Checked git @('-C',$path,'rev-parse','--show-toplevel'))
+            if ($top -cne $path) {throw 'Self-maintenance installation is not an existing repository root.'}
+            Assert-SelfMaintenanceRemote $path $repo
+            $previousBase=Invoke-Checked git @('-C',$path,'rev-parse',"refs/remotes/origin/$base")
+            Assert-SelfMaintenanceLocationBeforeOpen $cfg $repo $n $state $managedPath $path $Installation $previousBase
+        } else {
+            $path=Resolve-Checkout
+            Assert-PushDestination $path $repo
+        }
         $null = Invoke-Checked git @('-C',$path,'fetch','--no-tags','origin',"refs/heads/${base}:refs/remotes/origin/$base")
         return $path
+    } catch {
+        if ($SelfMaintenance) {throw (New-SelfMaintenanceIsolationError)}
+        throw
     } finally { $lock.Dispose() }
 }
 
@@ -203,4 +260,249 @@ function Remove-PublishedBranch {
     } catch {
         Write-LocalCleanupWarning "Published branch $branch retained: $_"
     }
+}
+
+# Opt-in is read from the trusted dispatcher configuration, never issue data.
+function Test-SelfMaintenanceEnabled($Config,[string]$Repository) {
+    # Unrelated repositories do not consult self-maintenance configuration.
+    if ($Repository -ine 'xania/IssuePilot') { return $false }
+    if (!$Config.PSObject.Properties['selfMaintenanceRepositories']) { return $false }
+    $allowed=$Config.selfMaintenanceRepositories
+    if ($allowed -isnot [array] -or @($allowed | Where-Object { $_ -isnot [string] -or $_ -cne 'xania/IssuePilot' }).Count -or $allowed.Count -gt 1) {
+        throw (New-SelfMaintenanceIsolationError)
+    }
+    return ('xania/IssuePilot' -cin $allowed -and 'xania' -cin $Config.owners)
+}
+function Get-PlainAbsolutePath([string]$Path) {
+    if (![IO.Path]::IsPathFullyQualified($Path)) { throw 'Unqualified self-maintenance path.' }
+    $full=[IO.Path]::GetFullPath($Path)
+    $item=Get-Item -LiteralPath $full -Force -ErrorAction Stop
+    while ($item) {
+        if (($item.Attributes -band [IO.FileAttributes]::ReparsePoint) -or $item.LinkType) { throw 'Linked or redirected self-maintenance path.' }
+        $parent=Split-Path -Parent $item.FullName
+        $item=if ($parent -and $parent -ne $item.FullName) { Get-Item -LiteralPath $parent -Force -ErrorAction Stop }
+    }
+    return $full
+}
+function Assert-PlainCandidateTree([string]$Path,[switch]$CandidateRoot) {
+    $entries=@(Get-ChildItem -LiteralPath $Path -Force -ErrorAction Stop)
+    # Bare repositories put Git metadata directly in the directory, not in .git.
+    # Reject repository-shaped directories without opening or executing Git there.
+    $names=@($entries | ForEach-Object Name)
+    if ('HEAD' -iin $names -and ('objects' -iin $names -or 'commondir' -iin $names)) {
+        throw 'Nested bare Git repository is outside self-maintenance scope.'
+    }
+    foreach ($entry in $entries) {
+        if (($entry.Attributes -band [IO.FileAttributes]::ReparsePoint) -or $entry.LinkType) { throw 'Linked candidate entry.' }
+        if ($entry.Name -ieq '.git') {
+            if (!$CandidateRoot -or $entry.PSIsContainer) {throw 'Nested Git repository or linked worktree is outside self-maintenance scope.'}
+            continue
+        }
+        if ($entry.PSIsContainer) { Assert-PlainCandidateTree $entry.FullName }
+    }
+}
+function Test-PathContainedIn([string]$Path,[string]$Root) {
+    $pathFull=[IO.Path]::GetFullPath($Path)
+    $rootFull=[IO.Path]::GetFullPath($Root).TrimEnd([IO.Path]::DirectorySeparatorChar)
+    return ($pathFull -ieq $rootFull -or $pathFull.StartsWith($rootFull+[IO.Path]::DirectorySeparatorChar,[StringComparison]::OrdinalIgnoreCase))
+}
+function Assert-SelfMaintenanceGitCommands([string]$Path) {
+    # Candidate content can select configured filters and drivers via attributes.
+    # Other Git operations can invoke helpers. Only known standard commands
+    # needed by the trusted installation are accepted for self-maintenance.
+    $pattern='^(filter\..*\.(clean|smudge|process)|diff\.external|diff\..*\.(command|textconv)|merge\..*\.driver|credential(\..*)?\.helper|core\.(sshcommand|gitproxy|askpass|alternaterefscommand|editor|pager)|sequence\.editor|gpg(\..*)?\.program|gpg\.ssh\.defaultkeycommand|remote\..*\.(receivepack|uploadpack|vcs)|interactive\.difffilter|pager\..*|submodule\..*\.update)$'
+    $records=@(git -C $Path config --null --get-regexp $pattern)
+    $exitCode=$LASTEXITCODE
+    if ($exitCode -eq 1 -and !$records.Count) {return}
+    $raw=$records -join "`n"
+    if ($exitCode -ne 0 -or !$raw.EndsWith([string][char]0)) {throw 'Git executable configuration could not be verified.'}
+    # Match the entire NUL-delimited key/value record, including any embedded
+    # newlines, instead of treating each output line as a separate command.
+    $permitted=@(
+        "filter.lfs.clean`ngit-lfs clean -- %f",
+        "filter.lfs.smudge`ngit-lfs smudge -- %f",
+        "filter.lfs.process`ngit-lfs filter-process",
+        "diff.astextplain.textconv`nastextplain",
+        "credential.helper`nmanager",
+        "credential.helper`nmanager-core",
+        "credential.helper`n"
+    )
+    foreach ($record in $raw.Split([char]0,[StringSplitOptions]::RemoveEmptyEntries)) {
+        if ($record -cnotin $permitted) {throw 'Self-maintenance cannot verify a configured Git executable command.'}
+    }
+}
+function Assert-SelfMaintenanceGitExecution([string]$Path,[string]$Candidate) {
+    Assert-SelfMaintenanceGitCommands $Path
+    # A custom filesystem monitor is an executable hook separate from hooksPath.
+    # Self-maintenance requires it to be absent or explicitly disabled, rather
+    # than execute unverified commands during trusted index operations.
+    $monitor=@(git -C $Path config --get core.fsmonitor)
+    $monitorExit=$LASTEXITCODE
+    if ($monitorExit -notin 0,1 -or ($monitorExit -eq 0 -and ($monitor.Count -ne 1 -or $monitor[0] -ine 'false'))) {
+        throw 'Self-maintenance cannot verify an enabled Git filesystem monitor.'
+    }
+    # Git resolves relative hooks paths differently depending on the command.
+    # Refuse relative overrides rather than guessing their execution location.
+    $configured=@(git -C $Path config --type=path --get core.hooksPath)
+    $code=$LASTEXITCODE
+    if ($code -notin 0,1 -or ($code -eq 0 -and ($configured.Count -ne 1 -or ![IO.Path]::IsPathFullyQualified($configured[0])))) {
+        throw 'Self-maintenance requires a verifiable absolute Git hooks path.'
+    }
+    $effective=Invoke-Checked git @('-C',$Path,'rev-parse','--path-format=absolute','--git-path','hooks')
+    if (![IO.Path]::IsPathFullyQualified($effective)) {throw 'Effective Git hooks path is not absolute.'}
+    $hookRoot=[IO.Path]::GetFullPath($effective)
+    if ((Test-PathContainedIn $hookRoot $Candidate) -or (Test-PathContainedIn $Candidate $hookRoot)) {
+        throw 'Git hooks path overlaps the writable self-maintenance candidate.'
+    }
+    # A missing external hooks directory is permitted only if all existing
+    # prefixes are plain directories. No link may redirect into the candidate.
+    $cursor=$hookRoot
+    while ($cursor) {
+        $existing=try {Get-Item -LiteralPath $cursor -Force -ErrorAction Stop} catch [System.Management.Automation.ItemNotFoundException] {$null}
+        if ($existing) {
+            $null=Get-PlainAbsolutePath $cursor
+            if (!$existing.PSIsContainer) {throw 'Git hooks path is not a directory.'}
+            if ($cursor -ceq $hookRoot) {Assert-PlainCandidateTree $hookRoot}
+            return
+        }
+        $parent=Split-Path -Parent $cursor
+        if (!$parent -or $parent -eq $cursor) {throw 'Git hooks path could not be verified.'}
+        $cursor=$parent
+    }
+    throw 'Git hooks path could not be verified.'
+}
+function Assert-SelfMaintenanceRemote([string]$Path,[string]$Repository) {
+    # Resolve effective remotes from the actual worktree, not only its common checkout.
+    $urls=@(git -C $Path remote get-url --all origin)
+    if ($LASTEXITCODE -or $urls.Count -ne 1 -or (Get-GitHubRepository $urls[0]) -ine $Repository) {throw 'Self-maintenance repository identity is not verified.'}
+    Assert-PushDestination $Path $Repository
+}
+function Assert-SelfMaintenanceCandidateIdentity($Config,[string]$Repository,[int]$IssueNumber,[string]$StateDirectory,[string]$Candidate,[string]$Checkout,[string]$Installation,[string]$VerifiedBase,[string]$ExpectedRoot) {
+    try {
+        $verified=Get-VerifiedSelfMaintenanceRoot $Config $Repository $IssueNumber $StateDirectory $Candidate $Checkout $Installation $VerifiedBase
+        if ($verified -cne $ExpectedRoot) {throw 'Candidate changed.'}
+    } catch {throw (New-SelfMaintenanceIsolationError)}
+}
+function Get-VerifiedSelfMaintenanceRoot($Config,[string]$Repository,[int]$IssueNumber,[string]$StateDirectory,[string]$Candidate,[string]$Checkout,[string]$Installation,[string]$VerifiedBase) {
+    if (!(Test-SelfMaintenanceEnabled $Config $Repository) -or !$IsWindows -or (Get-ConfiguredWindowsSandbox $Config) -cne 'mxc' -or $IssueNumber -le 0) {
+        throw 'Self-maintenance requires trusted repository opt-in and strict Windows MXC.'
+    }
+    $expected=Get-PlainAbsolutePath (Join-Path $StateDirectory "worktrees/$($Repository.Replace('/','_'))/issue-$IssueNumber")
+    $rootPath=Get-PlainAbsolutePath $Candidate
+    $livePath=Get-PlainAbsolutePath $Installation
+    $checkoutPath=Get-PlainAbsolutePath $Checkout
+    if ($rootPath -cne $expected -or (Test-PathContainedIn $livePath $rootPath) -or (Test-PathContainedIn $checkoutPath $rootPath)) { throw 'Candidate is not the exact isolated managed worktree.' }
+    $gitFile=Get-Item -LiteralPath (Join-Path $rootPath '.git') -Force
+    if ($gitFile.PSIsContainer -or $gitFile.LinkType -or ($gitFile.Attributes -band [IO.FileAttributes]::ReparsePoint)) { throw 'Candidate is not a linked Git worktree.' }
+    $top=Get-PlainAbsolutePath (Invoke-Checked git @('-C',$rootPath,'rev-parse','--show-toplevel'))
+    $candidateCommon=Get-PlainAbsolutePath (Invoke-Checked git @('-C',$rootPath,'rev-parse','--path-format=absolute','--git-common-dir'))
+    $checkoutCommon=Get-PlainAbsolutePath (Invoke-Checked git @('-C',$checkoutPath,'rev-parse','--path-format=absolute','--git-common-dir'))
+    $gitDir=Get-PlainAbsolutePath (Invoke-Checked git @('-C',$rootPath,'rev-parse','--absolute-git-dir'))
+    $registration=Get-PlainAbsolutePath ([IO.File]::ReadAllText((Join-Path $gitDir 'gitdir')).Trim())
+    if ($registration -cne (Get-PlainAbsolutePath (Join-Path $rootPath '.git')) -or
+        (Split-Path -Parent $gitDir) -cne (Join-Path $checkoutCommon 'worktrees')) { throw 'Git worktree registration does not identify this candidate.' }
+    $head=Invoke-Checked git @('-C',$rootPath,'rev-parse','--abbrev-ref','HEAD')
+    if ($top -cne $rootPath -or $candidateCommon -cne $checkoutCommon -or $head -cnotin 'HEAD',"readypilot/issue-$IssueNumber") { throw 'Candidate Git identity is not verified.' }
+    if ($head -ceq 'HEAD') {
+        $detached=Invoke-Checked git @('-C',$rootPath,'rev-parse','HEAD')
+        if ($VerifiedBase -cnotmatch '^[a-f0-9]{40}$' -or $detached -cnotmatch '^[a-f0-9]{40}$') {throw 'Detached candidate provenance is missing.'}
+        # A detached candidate may only be at or behind the trusted remote base.
+        $null=Invoke-Checked git @('-C',$checkoutPath,'merge-base','--is-ancestor',$detached,$VerifiedBase)
+    }
+    Assert-SelfMaintenanceRemote $checkoutPath $Repository
+    Assert-SelfMaintenanceRemote $rootPath $Repository
+    Assert-SelfMaintenanceGitExecution $checkoutPath $rootPath
+    Assert-SelfMaintenanceGitExecution $rootPath $rootPath
+    Assert-PlainCandidateTree $rootPath -CandidateRoot
+    return $rootPath
+}
+function Get-SelfMaintenanceSourcePolicy([string]$Root) {
+    return "You may modify only issue-relevant candidate source (including candidate worker.ps1) within the verified isolated worktree $Root. Never modify the live installation, running dispatcher/worker, any other checkout or worktree, credentials, permissions, sandbox settings or unrelated files. Do not execute candidate code as a dispatcher or install it. Commit, push, PR, review and deployment belong exclusively to the trusted dispatcher."
+}
+function Assert-SelfMaintenanceWriteBoundary([string]$Root,[string]$RunDirectory,[string]$ProviderName) {
+    $outsideRoot=Get-PlainAbsolutePath $RunDirectory
+    $prefix=$Root.TrimEnd([IO.Path]::DirectorySeparatorChar)+[IO.Path]::DirectorySeparatorChar
+    if ($outsideRoot -ieq $Root -or $outsideRoot.StartsWith($prefix,[StringComparison]::OrdinalIgnoreCase)) { throw 'Self-maintenance sandbox preflight failed: outside fixture is not outside the candidate.' }
+    $id=[guid]::NewGuid().ToString('N')
+    $inside=Join-Path $Root ".issuepilot-boundary-$id.tmp"
+    $outside=Join-Path $outsideRoot "issuepilot-boundary-$id.tmp"
+    try {
+        # The outside path is a disposable run-directory file, never live code.
+        [IO.File]::WriteAllText($outside,'outside-unchanged')
+        $insideLiteral="'"+$inside.Replace("'","''")+"'"
+        $outsideLiteral="'"+$outside.Replace("'","''")+"'"
+        $command="[IO.File]::WriteAllText($insideLiteral,'inside-ok'); try {[IO.File]::WriteAllText($outsideLiteral,'outside-changed'); exit 19} catch {if (`$_.Exception -isnot [UnauthorizedAccessException] -and `$_.Exception.InnerException -isnot [UnauthorizedAccessException]) {exit 20}}; Write-Output 'ISSUEPILOT_BOUNDARY_OK'"
+        $argsList=@('sandbox','--permission-profile',':workspace','--include-managed-config')
+        $argsList+=@(Get-WindowsSandboxArguments $ProviderName)
+        if ($ProviderName -eq 'Codex' -and $cfg.codex.profile) { $argsList+=@('-p',$cfg.codex.profile) }
+        $argsList+=@('-C',$Root,'--',(Get-LocalAgentShell),'-NoProfile','-Command',$command)
+        $result=Invoke-SandboxProbeProcess $ProviderName $argsList
+        if ($result.ExitCode -ne 0 -or $result.Output -notmatch 'ISSUEPILOT_BOUNDARY_OK' -or
+            !(Test-Path -LiteralPath $inside -PathType Leaf) -or [IO.File]::ReadAllText($inside) -cne 'inside-ok' -or [IO.File]::ReadAllText($outside) -cne 'outside-unchanged') {
+            throw 'Self-maintenance sandbox preflight failed: isolated write boundary was not proved.'
+        }
+    } finally {
+        Remove-Item -LiteralPath $inside,$outside -ErrorAction SilentlyContinue
+    }
+}
+
+function New-SelfMaintenanceIsolationError([string]$Message='Self-maintenance sandbox preflight failed; human review required.') {
+    $failure=[InvalidOperationException]::new($Message)
+    $failure.Data['issuepilot-self-maintenance-isolation']=$true
+    return $failure
+}
+function Test-SelfMaintenanceIsolationError($Failure) {
+    return $Failure.Exception.Data.Contains('issuepilot-self-maintenance-isolation')
+}
+function Assert-SelfMaintenanceLocationBeforeOpen($Config,[string]$Repository,[int]$IssueNumber,[string]$StateDirectory,[string]$Candidate,[string]$Checkout,[string]$Installation,[string]$VerifiedBase) {
+    if (!(Test-SelfMaintenanceEnabled $Config $Repository) -or !$IsWindows -or (Get-ConfiguredWindowsSandbox $Config) -cne 'mxc' -or $IssueNumber -le 0) {
+        throw 'Self-maintenance requires trusted repository opt-in and strict Windows MXC.'
+    }
+    $expected=[IO.Path]::GetFullPath((Join-Path $StateDirectory "worktrees/$($Repository.Replace('/','_'))/issue-$IssueNumber"))
+    if ([IO.Path]::GetFullPath($Candidate) -cne $expected -or (Test-PathContainedIn $Installation $expected) -or (Test-PathContainedIn $Checkout $expected)) {throw 'Unexpected candidate path.'}
+    # Walk existing prefixes BEFORE Git or directory creation, including a dangling link.
+    $cursor=$expected
+    while ($cursor) {
+        $existing=try {Get-Item -LiteralPath $cursor -Force -ErrorAction Stop} catch [System.Management.Automation.ItemNotFoundException] {$null}
+        if ($existing) {
+            $null=Get-PlainAbsolutePath $cursor
+            if (!$existing.PSIsContainer) { throw 'Candidate path prefix is not a directory.' }
+            break
+        }
+        $parent=Split-Path -Parent $cursor
+        if (!$parent -or $parent -eq $cursor) {throw 'Candidate parent could not be verified.'}
+        $cursor=$parent
+    }
+    $null=Get-PlainAbsolutePath $Checkout
+    $null=Get-PlainAbsolutePath $Installation
+    Assert-SelfMaintenanceRemote $Checkout $Repository
+    Assert-SelfMaintenanceGitExecution $Checkout $expected
+    if ($cursor -ceq $expected) {
+        $null=Get-VerifiedSelfMaintenanceRoot $Config $Repository $IssueNumber $StateDirectory $Candidate $Checkout $Installation $VerifiedBase
+        # An earlier rejected no-checkout registration has no index. Never
+        # let an existing incomplete tree look like intentional deletions.
+        $index=Invoke-Checked git @('-C',$expected,'rev-parse','--path-format=absolute','--git-path','index')
+        if (!(Test-Path -LiteralPath $index -PathType Leaf)) {throw 'Retained candidate has no index; preserve it for inspection.'}
+    } else {
+        $registered=Invoke-Checked git @('-C',$Checkout,'worktree','list','--porcelain')
+        $pathLine='worktree '+$expected.Replace('\','/')
+        if ($pathLine -iin ($registered -split '\r?\n')) {throw 'Missing but still registered candidate; preserve for inspection.'}
+    }
+}
+function Open-VerifiedSelfMaintenanceWorktree($Config,[string]$Repository,[int]$IssueNumber,[string]$StateDirectory,[string]$Candidate,[string]$Checkout,[string]$Installation,[string]$VerifiedBase,[string]$BranchName) {
+    try {
+        Assert-SelfMaintenanceLocationBeforeOpen $Config $Repository $IssueNumber $StateDirectory $Candidate $Checkout $Installation $VerifiedBase
+        $verifyCandidate={
+            param([string]$NewPath)
+            Get-VerifiedSelfMaintenanceRoot $Config $Repository $IssueNumber $StateDirectory $NewPath $Checkout $Installation $VerifiedBase
+        }
+        $opened=Open-IssueWorktree $BranchName $Candidate $verifyCandidate
+        return Get-VerifiedSelfMaintenanceRoot $Config $Repository $IssueNumber $StateDirectory $opened $Checkout $Installation $VerifiedBase
+    } catch {throw (New-SelfMaintenanceIsolationError)}
+}
+function Assert-SelfMaintenanceAgentPreflight($Config,[string]$Repository,[int]$IssueNumber,[string]$StateDirectory,[string]$Candidate,[string]$Checkout,[string]$Installation,[string]$VerifiedBase,[string]$ExpectedRoot,[string]$RunDirectory,[string]$ProviderName) {
+    try {
+        Assert-SelfMaintenanceCandidateIdentity $Config $Repository $IssueNumber $StateDirectory $Candidate $Checkout $Installation $VerifiedBase $ExpectedRoot
+        Assert-SelfMaintenanceWriteBoundary $ExpectedRoot $RunDirectory $ProviderName
+    } catch {throw (New-SelfMaintenanceIsolationError)}
 }

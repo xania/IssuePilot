@@ -125,3 +125,38 @@ Failed or interrupted integrations retain their isolated worktree and
 `merge-conflict.json` attempt record. An unresolved record blocks another
 integration even when a branch has moved. Inspect both before clearing the
 record for a deliberate retry. Never force-delete or force-push a repair.
+
+### Isolated IssuePilot self-maintenance
+
+The trusted local dispatcher configuration may explicitly set
+    "selfMaintenanceRepositories": ["xania/IssuePilot"]
+to permit issue-relevant source edits, including candidate worker.ps1, only in
+the exact managed linked worktree. The default is disabled, and other
+repositories retain their existing restrictions. Issue text cannot enable it.
+Strict Windows MXC, verified repository/branch identity and non-linked
+candidate paths are required. Effective Git hook directories must be
+verifiable, plain, and disjoint from the writable candidate; relative hook
+overrides or overlapping/linked hook locations are rejected, not disabled.
+An enabled Git filesystem monitor is also held for human review, rather than
+executing an unverified monitor command. The monitor must be unset or false.
+Configured executable filters, diff/merge drivers and common Git helpers
+are checked against the narrow self-maintenance command policy (standard
+Git LFS, Git Credential Manager and the standard Windows text converter).
+Unverified custom commands cause a human hold; no configuration is rewritten.
+Before a workspace-write model invocation,
+a no-model sandbox probe must demonstrate allowed candidate writes and denied
+writes to a disposable file outside the candidate. It never touches live
+source. If isolation cannot be proved, implementation stops without fallback
+or permission changes. The dispatcher owns publication and deployment; the
+agent must not install or execute candidate code as a new dispatcher.
+Review and required exact-head CI remain mandatory.
+
+Self-maintenance uses the existing verified installation checkout directly;
+it never clones a missing installation or searches other checkouts. Fresh
+self-maintenance worktrees are registered without checkout, verified using
+their effective Git configuration, then populated only after verification. A
+retained detached worktree must be at or behind the trusted remote base,
+never at an unrelated or ahead commit. The separate conflict-worktree
+route is deliberately held for human review for opted-in self-maintenance
+until it has equivalent isolation; ordinary repository conflict handling
+remains unchanged.

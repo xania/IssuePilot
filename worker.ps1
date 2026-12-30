@@ -24,12 +24,52 @@ $claimed = $false
 $implementationFinalized = $false
 $script:claimedHandoffs=@()
 $workflowSlot=$null
+$selfMaintenanceRoot=$null
 
 function Test-Cancellation {
     if (Test-Path -LiteralPath $cancel) { throw 'Cancellation requested.' }
 }
 function Invoke-Codex($Settings,$PromptText,$Sandbox,$OutputFile) {
     Test-Cancellation
+    if ($Sandbox -eq 'workspace-write' -and $selfMaintenanceRoot) {
+        Assert-SelfMaintenanceAgentPreflight $cfg $repo $n $state $worktree $local $PSScriptRoot $baseSha $selfMaintenanceRoot $runDir $selectedProvider
+    }
+    # All process outcomes (success, failure, interruption, cleanup failure)
+    # cross this single boundary before the dispatcher can interpret them.
+    $failureDiagnostic=''
+    $prelaunchQuotaPause=$false
+    try {
+        Invoke-CodexProcess $Settings $PromptText $Sandbox $OutputFile
+    } catch {
+        $failureDiagnostic=$_.Exception.Message
+        # Only the trusted reservation operation may certify that a quota
+        # pause occurred before any process start was attempted.
+        $prelaunchQuotaPause=([bool]$_.Exception.Data['IssuePilotPrelaunchQuotaPause'] -and (Test-UsagePauseError $_))
+        throw
+    } finally {
+        if (!$prelaunchQuotaPause) {
+            Assert-SelfMaintenanceAttemptResult $selfMaintenanceRoot $Sandbox $OutputFile $failureDiagnostic
+        }
+    }
+}
+function Confirm-SelfMaintenanceProcessStopped($Process) {
+    if (!$Process) {return $true}
+    try {
+        if (!$Process.HasExited) {
+            $Process.Kill($true)
+            if (!$Process.WaitForExit(5000)) {return $false}
+        }
+        return [bool]$Process.HasExited
+    } catch {return $false}
+}
+function Confirm-SelfMaintenanceCapture($OutputCopy,$ErrorCopy) {
+    foreach ($copy in @($OutputCopy,$ErrorCopy)) {
+        try {if (!$copy -or !$copy.Wait(5000) -or !$copy.IsCompletedSuccessfully) {return $false}}
+        catch {return $false}
+    }
+    return $true
+}
+function Invoke-CodexProcess($Settings,$PromptText,$Sandbox,$OutputFile) {
     Set-RunStage $stage
     $a = Get-AgentArguments $Settings $Sandbox $OutputFile $worktree
     $request = "$OutputFile.request.json"
@@ -45,6 +85,7 @@ function Invoke-Codex($Settings,$PromptText,$Sandbox,$OutputFile) {
     $agentMarker = Join-Path $locks "$key.agent"
     $proc = $probe = $localGate = $outCopy = $errCopy = $null
     $exitCode = 0
+    $protectedAttempt=($Sandbox -eq 'workspace-write' -and $selfMaintenanceRoot)
     $stdout = [IO.File]::Create("$OutputFile.jsonl")
     $stderr = [IO.File]::Create("$OutputFile.stderr")
     try {
@@ -61,7 +102,11 @@ function Invoke-Codex($Settings,$PromptText,$Sandbox,$OutputFile) {
             $gate = Enter-UsageLock
             try {
                 Test-Cancellation
-                $probe = Reserve-UsageProbe
+                try { $probe = Reserve-UsageProbe }
+                catch {
+                    if (Test-UsagePauseError $_) { $_.Exception.Data['IssuePilotPrelaunchQuotaPause']=$true }
+                    throw
+                }
                 $proc = [Diagnostics.Process]::Start($info)
             } finally { $gate.Dispose() }
         }
@@ -81,16 +126,26 @@ function Invoke-Codex($Settings,$PromptText,$Sandbox,$OutputFile) {
                 throw (New-UsagePauseError)
             }
         }
-        $outCopy.Wait()
-        $errCopy.Wait()
+        if (!$protectedAttempt) {
+            $outCopy.Wait()
+            $errCopy.Wait()
+        }
+        # Protected attempts drain only via bounded confirmation in finally.
         $exitCode = $proc.ExitCode
     } catch {
         Complete-UsageProbe $probe
         throw
     } finally {
+        $releaseAgentMarker=!$protectedAttempt
         try {
-            if ($proc -and !$proc.HasExited) { $proc.Kill($true); $proc.WaitForExit() }
-            if ($proc) {
+            if ($protectedAttempt) {
+                if (!(Confirm-SelfMaintenanceProcessStopped $proc) -or ($proc -and !(Confirm-SelfMaintenanceCapture $outCopy $errCopy))) {
+                    'Agent termination or output capture was not verified.' | Set-Content -LiteralPath "$OutputFile.jsonl.incomplete" -ErrorAction Stop
+                    throw (New-SelfMaintenanceIsolationError 'Agent termination or output capture was not verified.')
+                }
+                $releaseAgentMarker=$true
+            } elseif ($proc -and !$proc.HasExited) { $proc.Kill($true); $proc.WaitForExit() }
+            if ($proc -and !$protectedAttempt) {
                 # A quota interruption can enter cleanup before redirected
                 # output has drained. Wait a bounded interval before disposal.
                 $captureComplete = foreach ($copy in @($outCopy,$errCopy)) {
@@ -105,7 +160,7 @@ function Invoke-Codex($Settings,$PromptText,$Sandbox,$OutputFile) {
             $stderr.Dispose()
             if ($proc) { $proc.Dispose() }
             if ($localGate) { $localGate.Dispose() }
-            Remove-Item -LiteralPath $agentMarker -ErrorAction SilentlyContinue
+            if ($releaseAgentMarker) {Remove-Item -LiteralPath $agentMarker -ErrorAction SilentlyContinue}
         }
     }
     if ($exitCode) {
@@ -114,10 +169,9 @@ function Invoke-Codex($Settings,$PromptText,$Sandbox,$OutputFile) {
             Set-UsagePause $quota.resumeAt
             throw (New-UsagePauseError)
         }
-        Complete-UsageProbe $probe
-        throw "$selectedProvider agent exited with code $exitCode. See $OutputFile.stderr"
     }
     Complete-UsageProbe $probe
+    if ($exitCode) {throw "$selectedProvider agent exited with code $exitCode. See $OutputFile.stderr"}
 }
 
 function Request-Human($reason) {
@@ -267,7 +321,12 @@ try {
     $reason = Join-Path $locks "$key.closed-pr"
     $claimed = $true
     if ($kind -eq 'triage') { Invoke-ErrorTriage; return }
-    if ($kind -eq 'merge-conflict') { Invoke-MergeConflictRepair; return }
+    $selfMaintenance=($kind -notin 'review','cloud-review') -and (Test-SelfMaintenanceEnabled $cfg $repo)
+    if ($kind -eq 'merge-conflict') {
+        if ($selfMaintenance) {throw (New-SelfMaintenanceIsolationError 'Self-maintenance conflict integration requires verified candidate isolation; no conflict agent was started.')}
+        Invoke-MergeConflictRepair
+        return
+    }
     if ($kind -in 'implement','repair') { Remove-Item -LiteralPath $cloudFallbackMarker -ErrorAction SilentlyContinue }
     if ($kind -eq 'implement') { Remove-Item -LiteralPath (Get-HybridRecordPath 'error-repair') -ErrorAction SilentlyContinue }
     if ($kind -notin 'review','cloud-review') {
@@ -292,11 +351,25 @@ try {
     }
     if (!$base -or $base.StartsWith('-')) { throw 'Invalid base branch.' }
     $null = Invoke-Checked git @('check-ref-format','--branch',$base)
-    $local = Sync-Repository
-    $baseSha = Invoke-Checked git @('-C',$local,'rev-parse',"refs/remotes/origin/$base")
+    try {
+        if ($selfMaintenance) { $local=Sync-Repository -SelfMaintenance -Installation $PSScriptRoot }
+        else { $local=Sync-Repository }
+        $baseSha = Invoke-Checked git @('-C',$local,'rev-parse',"refs/remotes/origin/$base")
+        if ($kind -notin 'review','cloud-review') {
+            $commonDir = Invoke-Checked git @('-C',$local,'rev-parse','--path-format=absolute','--git-common-dir')
+        }
+    } catch {
+        if ($selfMaintenance) {throw (New-SelfMaintenanceIsolationError)}
+        throw
+    }
     if ($kind -notin 'review','cloud-review') {
-        $commonDir = Invoke-Checked git @('-C',$local,'rev-parse','--path-format=absolute','--git-common-dir')
-        $worktree = Open-IssueWorktree $branch $managedPath
+        if ($selfMaintenance) {
+            # Assign the cleanup target only after all pre-open and post-open verification succeeds.
+            $selfMaintenanceRoot=Open-VerifiedSelfMaintenanceWorktree $cfg $repo $n $state $managedPath $local $PSScriptRoot $baseSha $branch
+            $worktree=$selfMaintenanceRoot
+        } else {
+            $worktree = Open-IssueWorktree $branch $managedPath
+        }
         $errorRepairPrompt = ''
         if ($kind -in 'repair','repair-recover') {
             try { $errorRepairPrompt = Get-ErrorRepairPrompt } catch { Add-Content -LiteralPath $script:LogFile -Value "Error handoff could not be verified: $_"; Request-Human 'The error-repair handoff is missing or stale; verify the issue comment and current PR.'; return }
@@ -315,6 +388,7 @@ try {
             return
         }
         $stage = 'publishing'
+        if ($selfMaintenanceRoot) {Assert-SelfMaintenanceCandidateIdentity $cfg $repo $n $state $worktree $local $PSScriptRoot $baseSha $selfMaintenanceRoot}
         $diff = Invoke-Checked git @('-C',$worktree,'diff','--name-only',"$baseSha...HEAD")
         $pr = Get-OpenPR $repo $n
         if (!$diff.Trim() -and !$pr) {
@@ -325,7 +399,8 @@ try {
             return
         }
         if ($diff.Trim()) {
-            $null = Invoke-Checked git @('-C',$worktree,'push','origin',"HEAD:refs/heads/$branch")
+            if ($selfMaintenanceRoot) { Assert-SelfMaintenanceCandidateIdentity $cfg $repo $n $state $worktree $local $PSScriptRoot $baseSha $selfMaintenanceRoot }
+            Publish-IssueBranch $worktree $branch -BranchOnly:([bool]$selfMaintenanceRoot)
             if ([IO.Path]::GetFullPath($worktree) -eq [IO.Path]::GetFullPath($managedPath)) {
                 $published = Invoke-Checked git @('-C',$worktree,'rev-parse','HEAD')
             }
@@ -364,6 +439,20 @@ try {
     Invoke-Review
 } catch {
     $failure = $_
+    # Every failed writable attempt must pass the same candidate identity gate
+    # before quota handling or scheduling another agent.
+    if ($selfMaintenanceRoot -and $worktree -and !(Test-SelfMaintenanceIsolationError $failure)) {
+        try { Assert-SelfMaintenanceCandidateIdentity $cfg $repo $n $state $worktree $local $PSScriptRoot $baseSha $selfMaintenanceRoot }
+        catch { $failure = $_ }
+    }
+    if (Test-SelfMaintenanceIsolationError $failure) {
+        # Do not stage, commit or remove an unverified path, nor queue a paid retry.
+        $worktree=$null
+        Set-SelfMaintenanceTerminalHold $locks $repo $n $failure.Exception.Message
+        try { Complete-AgentHandoffs 'blocked' } catch { Write-LocalCleanupWarning 'Could not flag failed handoff.' }
+        Request-Human "$($failure.Exception.Message) Candidate retained without cleanup or automatic paid recovery."
+        return
+    }
     if (Test-UsagePauseError $failure) {
         $stage = 'paused'
         Set-RunStage $stage
@@ -389,7 +478,13 @@ try {
     throw "$repo#$n stopped during $stage. $failure See $script:LogFile"
 } finally {
     try {
-        $null = Remove-IssueWorktree -SavePending:(-not $implementationFinalized)
+        try { $null = Remove-IssueWorktree -SavePending:(-not $implementationFinalized) }
+        catch {
+            if (!(Test-SelfMaintenanceIsolationError $_)) {throw}
+            $worktree=$null
+            Set-SelfMaintenanceTerminalHold $locks $repo $n $_.Exception.Message
+            Request-Human 'Final cleanup could not verify candidate isolation; work retained without automatic recovery.'
+        }
         try {
             if ($claimed -and (Test-Path $marker)) {
                 $current = Get-Issue $n
