@@ -136,6 +136,17 @@ function Get-ImplementationFallbackReason([string] $Report, [string] $Failure) {
 function Test-SelfMaintenanceDenial([string]$Text) {
     return ($Text -match '(?i)\b(?:sandbox|mxc)\b[^\r\n]*\b(?:denied|blocked|read.only|permission failure|access failure)\b|\b(?:denied|blocked)\b[^\r\n]*\b(?:sandbox|mxc)\b|\b(?:unauthorizedaccessexception|access (?:is )?denied|permission denied|access to (?:the )?path [^\r\n]+? is denied)\b') -or (Test-ImplementationInfrastructureDiagnostic $Text)
 }
+function Test-SelfMaintenanceSuccessfulCommandDiagnostic([string]$Output) {
+    # Remove terminal color escapes before recognizing a native diagnostic.
+    # In ordinary source output the error is quoted/commented or part of a
+    # code expression; it is not a standalone PowerShell error record.
+    $clean=$Output -replace '\x1b\[[0-?]*[ -/]*[@-~]',''
+    foreach ($line in ($clean -split '\r?\n')) {
+        if ($line -match '(?i)^\s*(?:(?:Set-Content|Add-Content|Out-File|New-Item|Copy-Item|Move-Item|Remove-Item|Rename-Item|Clear-Content|Set-ItemProperty|Write-Error)\s*:\s*|(?:MethodInvocationException|UnauthorizedAccessException)\s*:\s*|(?:Error|fatal)\s*:\s*)(?:[^\r\n]*?\b(?:access to (?:the )?path [^\r\n]+? is denied|access (?:is )?denied|permission denied|unauthorizedaccessexception|sandbox[^\r\n]*denied|mxc[^\r\n]*denied)\b)' -or
+            $line -match '(?i)^\s*(?:MXC|Sandbox)\s+(?:denied|blocked)\b') {return $true}
+    }
+    return $false
+}
 function Test-SelfMaintenanceEvidence([string]$Report,[string]$Failure) {
     if (Test-SelfMaintenanceDenial $Failure) {return $true}
     foreach ($path in @($Report,"$Report.stderr")) {
@@ -155,10 +166,22 @@ function Test-SelfMaintenanceEvidence([string]$Report,[string]$Failure) {
             if ($event.PSObject.Properties['message'] -and (Test-SelfMaintenanceDenial ([string]$event.message))) {return $true}
             if ($event.PSObject.Properties['error'] -and $event.error -and $event.error.PSObject.Properties['message'] -and (Test-SelfMaintenanceDenial ([string]$event.error.message))) {return $true}
         }
-        if ($event.type -eq 'item.completed' -and $event.PSObject.Properties['item'] -and $event.item -and $event.item.PSObject.Properties['type'] -and $event.item.type -eq 'command_execution' -and $event.item.PSObject.Properties['aggregated_output']) {
-            # Inspect output, never the command source. Windows nonterminating
-            # write errors may appear even when the process exits zero.
-            if (Test-SelfMaintenanceDenial ([string]$event.item.aggregated_output)) {return $true}
+        if ($event.type -ne 'item.completed') {continue}
+        if (!$event.PSObject.Properties['item'] -or $event.item -isnot [pscustomobject] -or !$event.item.PSObject.Properties['type'] -or $event.item.type -isnot [string]) {throw 'Invalid completed agent evidence item'}
+        $item=$event.item
+        if ($item.type -ne 'command_execution') {continue}
+        if (!$item.PSObject.Properties['command'] -or $item.command -isnot [string] -or [string]::IsNullOrWhiteSpace($item.command) -or
+            !$item.PSObject.Properties['exit_code'] -or ($item.exit_code -isnot [int] -and $item.exit_code -isnot [long]) -or
+            !$item.PSObject.Properties['aggregated_output'] -or $item.aggregated_output -isnot [string]) {
+            throw 'Completed command evidence lacks a valid command, exit code or output'
+        }
+        if ($item.exit_code -ne 0) {
+            if (Test-SelfMaintenanceDenial $item.aggregated_output) {return $true}
+        } else {
+            # A successful command can print source that mentions errors.
+            # Only a diagnostic in native error-record format, not mere
+            # mention of an error/exception in source, counts on this route.
+            if (Test-SelfMaintenanceSuccessfulCommandDiagnostic $item.aggregated_output) {return $true}
         }
     }
     return $false

@@ -92,6 +92,7 @@ function Invoke-Codex($Settings,$PromptText,$Sandbox,$OutputFile) {
     $script:calls+= "$selectedProvider/$Sandbox"
     if ($key -eq 'self-maintenance-quota-denial' -or $key -like 'self-maintenance-evidence-*') {
         Invoke-VerifiedCodexFixture $Settings $PromptText $Sandbox $OutputFile
+        return
     }
     if ($selectedProvider -eq 'Codex' -and $script:quotaOnce) {
         $script:quotaOnce=$false
@@ -173,6 +174,21 @@ try {
                 if($key -like '*-native-*'){
                     @{type='item.completed';item=@{type='command_execution';command='Set-Content fixture';exit_code=1;aggregated_output="Set-Content: Access to the path 'C:\candidate\worker.ps1' is denied."}}|ConvertTo-Json -Compress|Set-Content "$OutputFile.jsonl"
                     @{type='item.completed';item=@{type='command_execution';command='Set-Content fixture';exit_code=0;aggregated_output='Retried command'}}|ConvertTo-Json -Compress|Add-Content "$OutputFile.jsonl"
+                } elseif($key -like '*-zeroexit-*'){
+                    @{type='item.completed';item=@{type='command_execution';command='Set-Content fixture';exit_code=0;aggregated_output=([char]27+'[31;1m'+"Set-Content: Access to the path 'C:\candidate\worker.ps1' is denied."+[char]27+'[0m')}}|ConvertTo-Json -Compress|Set-Content "$OutputFile.jsonl"
+                } elseif($key -like '*-missingoutput-*'){
+                    @{type='item.completed';item=@{type='command_execution';command='Set-Content fixture';exit_code=1}}|ConvertTo-Json -Compress|Set-Content "$OutputFile.jsonl"
+                } elseif($key -like '*-invalidoutput-*'){
+                    @{type='item.completed';item=@{type='command_execution';command='Set-Content fixture';exit_code=1;aggregated_output=@('not a scalar')}}|ConvertTo-Json -Compress|Set-Content "$OutputFile.jsonl"
+                } elseif($key -like '*-invalidexit-*'){
+                    @{type='item.completed';item=@{type='command_execution';command='Set-Content fixture';exit_code='0';aggregated_output=''}}|ConvertTo-Json -Compress|Set-Content "$OutputFile.jsonl"
+                } elseif($key -like '*-missingitem-*'){
+                    @{type='item.completed'}|ConvertTo-Json -Compress|Set-Content "$OutputFile.jsonl"
+                } elseif($key -like '*-source-*'){
+                    foreach($source in 'workspace.ps1','tests/self-maintenance.ps1'){
+                        $content=Get-Content -LiteralPath (Join-Path $PSScriptRoot "../$source") -Raw
+                        @{type='item.completed';item=@{type='command_execution';command="Get-Content $source";exit_code=0;aggregated_output=$content}}|ConvertTo-Json -Compress|Add-Content "$OutputFile.jsonl"
+                    }
                 } elseif($key -like '*-stderr-*'){
                     'MXC denied write.'|Set-Content "$OutputFile.stderr"
                     1..100|ForEach-Object {"Unrelated diagnostic $_"}|Add-Content "$OutputFile.stderr"
@@ -188,7 +204,7 @@ try {
             $e.Data['test-quota']=$true
             throw $e
         }
-        foreach($evidence in 'native','stderr','exception','malformed'){
+        foreach($evidence in 'native','zeroexit','stderr','exception','malformed','missingoutput','invalidoutput','invalidexit','missingitem'){
             foreach($verdict in 'CODE_FAILURE','REVIEW'){
                 Reset-Test "self-maintenance-evidence-$evidence-$verdict"
                 $held=$false
@@ -196,6 +212,12 @@ try {
                 if(!$held -or $calls.Count -ne 1 -or $saved -or (Test-Path $cloudFallbackMarker)){throw "Central verification lost $evidence evidence for $verdict"}
             }
         }
+        Reset-Test 'self-maintenance-evidence-source-COMPLETE'
+        . $implementation
+        if($calls.Count -ne 1 -or !$saved){throw 'Successful source inspection was incorrectly classified as denial'}
+        Reset-Test 'self-maintenance-evidence-source-REVIEW'
+        . $implementation
+        if($calls.Count -ne 1 -or $outcome -ne 'REVIEW'){throw 'Successful source inspection lost REVIEW disposition'}
         Reset-Test 'self-maintenance-quota-denial'
         $held=$false
         try {Invoke-PaidAgent $cfg.codex.fallback $codingStandards 'workspace-write' 'fixture' 'fixture quota'|Out-Null}
