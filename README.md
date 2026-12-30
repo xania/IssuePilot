@@ -141,3 +141,11 @@ source. If isolation cannot be proved, implementation stops without fallback
 or permission changes. The dispatcher owns publication and deployment; the
 agent must not install or execute candidate code as a new dispatcher.
 Review and required exact-head CI remain mandatory.
+
+Self-maintenance uses the existing verified installation checkout directly;
+it never clones a missing installation or searches other checkouts. A
+retained detached worktree must be at or behind the trusted remote base,
+never at an unrelated or ahead commit. The separate conflict-worktree
+route is deliberately held for human review for opted-in self-maintenance
+until it has equivalent isolation; ordinary repository conflict handling
+remains unchanged.

@@ -32,7 +32,7 @@ function Test-Cancellation {
 function Invoke-Codex($Settings,$PromptText,$Sandbox,$OutputFile) {
     Test-Cancellation
     if ($Sandbox -eq 'workspace-write' -and $selfMaintenanceRoot) {
-        Assert-SelfMaintenanceAgentPreflight $cfg $repo $n $state $worktree $local $PSScriptRoot $selfMaintenanceRoot $runDir $selectedProvider
+        Assert-SelfMaintenanceAgentPreflight $cfg $repo $n $state $worktree $local $PSScriptRoot $baseSha $selfMaintenanceRoot $runDir $selectedProvider
     }
     Set-RunStage $stage
     $a = Get-AgentArguments $Settings $Sandbox $OutputFile $worktree
@@ -271,7 +271,12 @@ try {
     $reason = Join-Path $locks "$key.closed-pr"
     $claimed = $true
     if ($kind -eq 'triage') { Invoke-ErrorTriage; return }
-    if ($kind -eq 'merge-conflict') { Invoke-MergeConflictRepair; return }
+    $selfMaintenance=($kind -notin 'review','cloud-review') -and (Test-SelfMaintenanceEnabled $cfg $repo)
+    if ($kind -eq 'merge-conflict') {
+        if ($selfMaintenance) {Request-Human 'Self-maintenance conflict integration requires verified candidate isolation; no conflict agent was started.';return}
+        Invoke-MergeConflictRepair
+        return
+    }
     if ($kind -in 'implement','repair') { Remove-Item -LiteralPath $cloudFallbackMarker -ErrorAction SilentlyContinue }
     if ($kind -eq 'implement') { Remove-Item -LiteralPath (Get-HybridRecordPath 'error-repair') -ErrorAction SilentlyContinue }
     if ($kind -notin 'review','cloud-review') {
@@ -296,9 +301,8 @@ try {
     }
     if (!$base -or $base.StartsWith('-')) { throw 'Invalid base branch.' }
     $null = Invoke-Checked git @('check-ref-format','--branch',$base)
-    $selfMaintenance=($kind -notin 'review','cloud-review') -and (Test-SelfMaintenanceEnabled $cfg $repo)
     try {
-        if ($selfMaintenance) { $local=Sync-Repository -SelfMaintenance }
+        if ($selfMaintenance) { $local=Sync-Repository -SelfMaintenance -Installation $PSScriptRoot }
         else { $local=Sync-Repository }
         $baseSha = Invoke-Checked git @('-C',$local,'rev-parse',"refs/remotes/origin/$base")
         if ($kind -notin 'review','cloud-review') {
@@ -311,7 +315,7 @@ try {
     if ($kind -notin 'review','cloud-review') {
         if ($selfMaintenance) {
             # Assign the cleanup target only after all pre-open and post-open verification succeeds.
-            $selfMaintenanceRoot=Open-VerifiedSelfMaintenanceWorktree $cfg $repo $n $state $managedPath $local $PSScriptRoot $branch
+            $selfMaintenanceRoot=Open-VerifiedSelfMaintenanceWorktree $cfg $repo $n $state $managedPath $local $PSScriptRoot $baseSha $branch
             $worktree=$selfMaintenanceRoot
         } else {
             $worktree = Open-IssueWorktree $branch $managedPath
@@ -344,7 +348,7 @@ try {
             return
         }
         if ($diff.Trim()) {
-            if ($selfMaintenanceRoot) { Assert-SelfMaintenanceCandidateIdentity $cfg $repo $n $state $worktree $local $PSScriptRoot $selfMaintenanceRoot }
+            if ($selfMaintenanceRoot) { Assert-SelfMaintenanceCandidateIdentity $cfg $repo $n $state $worktree $local $PSScriptRoot $baseSha $selfMaintenanceRoot }
             $null = Invoke-Checked git @('-C',$worktree,'push','origin',"HEAD:refs/heads/$branch")
             if ([IO.Path]::GetFullPath($worktree) -eq [IO.Path]::GetFullPath($managedPath)) {
                 $published = Invoke-Checked git @('-C',$worktree,'rev-parse','HEAD')

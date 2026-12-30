@@ -34,22 +34,24 @@ try {
     $null=Invoke-Checked git @('-C',$live,'add','worker.ps1')
     $null=Invoke-Checked git @('-C',$live,'-c','user.name=Fixture','-c','user.email=fixture@example.invalid','commit','-m','fixture')
     $null=Invoke-Checked git @('-C',$live,'remote','add','origin','https://github.com/xania/IssuePilot.git')
+    $baseSha=Invoke-Checked git @('-C',$live,'rev-parse','HEAD')
+    $null=Invoke-Checked git @('-C',$live,'update-ref','refs/remotes/origin/main',$baseSha)
     $null=Invoke-Checked git @('-C',$live,'worktree','add','--detach',$candidate,'HEAD')
     if ($IsWindows) {
-        $verified=Get-VerifiedSelfMaintenanceRoot $config 'xania/IssuePilot' 11 $state $candidate $live $live
+        $verified=Get-VerifiedSelfMaintenanceRoot $config 'xania/IssuePilot' 11 $state $candidate $live $live $baseSha
         if($verified -cne $candidate -or (Get-SelfMaintenanceSourcePolicy $verified) -notmatch 'candidate worker.ps1'){throw 'Isolated worktree not allowed'}
-        Assert-Rejected {Get-VerifiedSelfMaintenanceRoot $config 'xania/IssuePilot' 12 $state $candidate $live $live}
-        Assert-Rejected {Get-VerifiedSelfMaintenanceRoot $config 'xania/ObjectMapper' 11 $state $candidate $live $live}
-        Assert-Rejected {Get-VerifiedSelfMaintenanceRoot $config 'xania/IssuePilot' 11 $state $live $live $live}
+        Assert-Rejected {Get-VerifiedSelfMaintenanceRoot $config 'xania/IssuePilot' 12 $state $candidate $live $live $baseSha}
+        Assert-Rejected {Get-VerifiedSelfMaintenanceRoot $config 'xania/ObjectMapper' 11 $state $candidate $live $live $baseSha}
+        Assert-Rejected {Get-VerifiedSelfMaintenanceRoot $config 'xania/IssuePilot' 11 $state $live $live $live $baseSha}
         $next=Join-Path $state 'worktrees/xania_IssuePilot/issue-12'
-        Assert-SelfMaintenanceLocationBeforeOpen $config 'xania/IssuePilot' 12 $state $next $live $live
+        Assert-SelfMaintenanceLocationBeforeOpen $config 'xania/IssuePilot' 12 $state $next $live $live $baseSha
         if(Test-Path $next){throw 'Pre-open check mutated the filesystem'}
         $null=New-Item -ItemType Junction -Path $next -Target $live
-        try {Assert-Rejected {Assert-SelfMaintenanceLocationBeforeOpen $config 'xania/IssuePilot' 12 $state $next $live $live}}
+        try {Assert-Rejected {Assert-SelfMaintenanceLocationBeforeOpen $config 'xania/IssuePilot' 12 $state $next $live $live $baseSha}}
         finally {Remove-Item -LiteralPath $next -Force}
         $link=Join-Path $candidate 'escape'
         $null=New-Item -ItemType Junction -Path $link -Target $live
-        Assert-Rejected {Get-VerifiedSelfMaintenanceRoot $config 'xania/IssuePilot' 11 $state $candidate $live $live}
+        Assert-Rejected {Get-VerifiedSelfMaintenanceRoot $config 'xania/IssuePilot' 11 $state $candidate $live $live $baseSha}
         # Invoke the same opening gate used by the worker. A malicious retained
         # tree must be rejected before even the *mocked* Git open can mutate it.
         & {
@@ -57,73 +59,90 @@ try {
                 'unexpected-open' | Set-Content (Join-Path $run 'open-touched')
                 return $DefaultPath
             }
-            Assert-Rejected {Open-VerifiedSelfMaintenanceWorktree $config 'xania/IssuePilot' 11 $state $candidate $live $live 'readypilot/issue-11'}
+            Assert-Rejected {Open-VerifiedSelfMaintenanceWorktree $config 'xania/IssuePilot' 11 $state $candidate $live $live $baseSha 'readypilot/issue-11'}
             if(Test-Path (Join-Path $run 'open-touched')){throw 'Rejected worktree was opened before validation'}
         }
         Remove-Item -LiteralPath $link -Force
         $null=Invoke-Checked git @('-C',$live,'remote','set-url','origin','https://github.com/xania/Other.git')
-        Assert-Rejected {Get-VerifiedSelfMaintenanceRoot $config 'xania/IssuePilot' 11 $state $candidate $live $live}
+        Assert-Rejected {Get-VerifiedSelfMaintenanceRoot $config 'xania/IssuePilot' 11 $state $candidate $live $live $baseSha}
         $null=Invoke-Checked git @('-C',$live,'remote','set-url','origin','https://github.com/xania/IssuePilot.git')
+        # An ahead detached commit cannot be converted to the issue branch.
+        'unrelated candidate commit'|Set-Content (Join-Path $candidate 'unrelated.txt')
+        $null=Invoke-Checked git @('-C',$candidate,'add','unrelated.txt')
+        $null=Invoke-Checked git @('-C',$candidate,'-c','user.name=Fixture','-c','user.email=fixture@example.invalid','commit','-m','unrelated detached change')
+        Assert-Rejected {Get-VerifiedSelfMaintenanceRoot $config 'xania/IssuePilot' 11 $state $candidate $live $live $baseSha}
+        Assert-Rejected {Assert-SelfMaintenanceLocationBeforeOpen $config 'xania/IssuePilot' 11 $state $candidate $live $live $baseSha}
+        # Restore only the disposable fixture, never real work.
+        $null=Invoke-Checked git @('-C',$candidate,'checkout','--detach',$baseSha)
+        $null=Get-VerifiedSelfMaintenanceRoot $config 'xania/IssuePilot' 11 $state $candidate $live $live $baseSha
         # Real nested normal repository and linked worktree markers must both
         # be rejected by the root check and the pre-open path.
         $nestedRepo=Join-Path $candidate 'unrelated-repository'
         $null=New-Item -ItemType Directory -Path $nestedRepo
         $null=Invoke-Checked git @('-C',$nestedRepo,'init')
-        Assert-Rejected {Assert-SelfMaintenanceLocationBeforeOpen $config 'xania/IssuePilot' 11 $state $candidate $live $live}
-        Assert-Rejected {Get-VerifiedSelfMaintenanceRoot $config 'xania/IssuePilot' 11 $state $candidate $live $live}
-        Assert-Rejected {Assert-SelfMaintenanceAgentPreflight $config 'xania/IssuePilot' 11 $state $candidate $live $live $verified $run 'Codex'}
+        Assert-Rejected {Assert-SelfMaintenanceLocationBeforeOpen $config 'xania/IssuePilot' 11 $state $candidate $live $live $baseSha}
+        Assert-Rejected {Get-VerifiedSelfMaintenanceRoot $config 'xania/IssuePilot' 11 $state $candidate $live $live $baseSha}
+        Assert-Rejected {Assert-SelfMaintenanceAgentPreflight $config 'xania/IssuePilot' 11 $state $candidate $live $live $baseSha $verified $run 'Codex'}
         $nestedResolved=[IO.Path]::GetFullPath($nestedRepo)
         if(!$nestedResolved.StartsWith($candidate+[IO.Path]::DirectorySeparatorChar,[StringComparison]::OrdinalIgnoreCase)){throw 'Invalid fixture cleanup'}
         Remove-Item -LiteralPath $nestedResolved -Recurse -Force
         $nestedTree=Join-Path $candidate 'unrelated-linked-tree'
         $null=Invoke-Checked git @('-C',$live,'worktree','add','--detach',$nestedTree,'HEAD')
-        Assert-Rejected {Assert-SelfMaintenanceLocationBeforeOpen $config 'xania/IssuePilot' 11 $state $candidate $live $live}
-        Assert-Rejected {Get-VerifiedSelfMaintenanceRoot $config 'xania/IssuePilot' 11 $state $candidate $live $live}
-        Assert-Rejected {Assert-SelfMaintenanceAgentPreflight $config 'xania/IssuePilot' 11 $state $candidate $live $live $verified $run 'Ollama'}
+        Assert-Rejected {Assert-SelfMaintenanceLocationBeforeOpen $config 'xania/IssuePilot' 11 $state $candidate $live $live $baseSha}
+        Assert-Rejected {Get-VerifiedSelfMaintenanceRoot $config 'xania/IssuePilot' 11 $state $candidate $live $live $baseSha}
+        Assert-Rejected {Assert-SelfMaintenanceAgentPreflight $config 'xania/IssuePilot' 11 $state $candidate $live $live $baseSha $verified $run 'Ollama'}
         $null=Invoke-Checked git @('-C',$live,'worktree','remove',$nestedTree)
         # Use the real preparation function with a wrong effective origin,
         # recording any unexpected fetch without making network calls.
         & {
-            $repo='xania/IssuePilot';$n=11;$cfg=$config;$managedPath=$candidate;$base='main'
+            $repo='xania/IssuePilot';$n=11;$cfg=$config;$managedPath=$candidate;$base='main';$allowFixtureFetch=$false
             function Test-Cancellation {}
             function Get-Key($Name,$Number){'fixture-lock'}
             function Enter-Lock($Key){[IO.MemoryStream]::new()}
-            function Resolve-Checkout {return $live}
+            function Resolve-Checkout {throw 'Self-maintenance must never use checkout discovery or cloning'}
             function Invoke-Checked($Command,$Arguments) {
-                if ('fetch' -in $Arguments) {'network-forbidden'|Set-Content (Join-Path $run 'fetch-invoked');throw 'Unexpected network call'}
+                if ('fetch' -in $Arguments) {
+                    if($allowFixtureFetch){'fixture-fetch'|Set-Content (Join-Path $run 'safe-fetch');return ''}
+                    'network-forbidden'|Set-Content (Join-Path $run 'fetch-invoked');throw 'Unexpected network call'
+                }
                 $result=@(& git @Arguments); if($LASTEXITCODE){throw 'Fixture Git command failed'}; return ($result -join [Environment]::NewLine)
             }
+            $missing=Join-Path $run 'unprovisioned-installation'
+            Assert-Rejected {Sync-Repository -SelfMaintenance -Installation $missing}
+            if(Test-Path $missing){throw 'Self-maintenance cloned or created missing checkout'}
             $null=Invoke-Checked git @('-C',$live,'remote','set-url','origin','https://github.com/xania/Other.git')
             try {
                 $held=$false
-                try {Sync-Repository -SelfMaintenance|Out-Null} catch {if(!(Test-SelfMaintenanceIsolationError $_)){throw};$held=$true}
+                try {Sync-Repository -SelfMaintenance -Installation $live|Out-Null} catch {if(!(Test-SelfMaintenanceIsolationError $_)){throw};$held=$true}
                 if(!$held -or (Test-Path (Join-Path $run 'fetch-invoked'))){throw 'Unsafe checkout preparation triggered a fetch or an untagged error'}
             } finally {$null=Invoke-Checked git @('-C',$live,'remote','set-url','origin','https://github.com/xania/IssuePilot.git')}
             $null=Invoke-Checked git @('-C',$live,'remote','set-url','--push','origin','https://github.com/xania/Other.git')
             try {
                 $held=$false
-                try {Sync-Repository -SelfMaintenance|Out-Null} catch {if(!(Test-SelfMaintenanceIsolationError $_)){throw};$held=$true}
+                try {Sync-Repository -SelfMaintenance -Installation $live|Out-Null} catch {if(!(Test-SelfMaintenanceIsolationError $_)){throw};$held=$true}
                 if(!$held -or (Test-Path (Join-Path $run 'fetch-invoked'))){throw 'Unsafe push destination was not terminal before fetch'}
             } finally {$null=Invoke-Checked git @('-C',$live,'config','--unset','remote.origin.pushurl')}
+            $allowFixtureFetch=$true
+            if((Sync-Repository -SelfMaintenance -Installation $live) -cne $live -or !(Test-Path (Join-Path $run 'safe-fetch'))){throw 'Trusted installed checkout did not use the verified fetch path'}
         }
         # Worktree-local config can rewrite a push independently of the common
         # checkout. Never make a network call: test only effective URL resolution.
         $null=Invoke-Checked git @('-C',$live,'config','extensions.worktreeConfig','true')
         $null=Invoke-Checked git @('-C',$candidate,'config','--worktree','remote.origin.pushurl','https://github.com/xania/Other.git')
-        Assert-Rejected {Get-VerifiedSelfMaintenanceRoot $config 'xania/IssuePilot' 11 $state $candidate $live $live}
-        Assert-Rejected {Assert-SelfMaintenanceCandidateIdentity $config 'xania/IssuePilot' 11 $state $candidate $live $live $verified}
+        Assert-Rejected {Get-VerifiedSelfMaintenanceRoot $config 'xania/IssuePilot' 11 $state $candidate $live $live $baseSha}
+        Assert-Rejected {Assert-SelfMaintenanceCandidateIdentity $config 'xania/IssuePilot' 11 $state $candidate $live $live $baseSha $verified}
         $null=Invoke-Checked git @('-C',$candidate,'config','--worktree','--unset','remote.origin.pushurl')
         $null=Invoke-Checked git @('-C',$candidate,'config','--worktree','remote.origin.url','https://github.com/xania/Other.git')
-        Assert-Rejected {Get-VerifiedSelfMaintenanceRoot $config 'xania/IssuePilot' 11 $state $candidate $live $live}
+        Assert-Rejected {Get-VerifiedSelfMaintenanceRoot $config 'xania/IssuePilot' 11 $state $candidate $live $live $baseSha}
         $null=Invoke-Checked git @('-C',$candidate,'config','--worktree','--unset','remote.origin.url')
         $nested=Join-Path $candidate 'protected-installation'
         $null=New-Item -ItemType Directory -Path $nested
-        Assert-Rejected {Assert-SelfMaintenanceLocationBeforeOpen $config 'xania/IssuePilot' 11 $state $candidate $live $nested}
-        Assert-Rejected {Get-VerifiedSelfMaintenanceRoot $config 'xania/IssuePilot' 11 $state $candidate $live $nested}
-        Assert-Rejected {Assert-SelfMaintenanceLocationBeforeOpen $config 'xania/IssuePilot' 11 $state $candidate $nested $live}
-        Assert-Rejected {Get-VerifiedSelfMaintenanceRoot $config 'xania/IssuePilot' 11 $state $candidate $nested $live}
+        Assert-Rejected {Assert-SelfMaintenanceLocationBeforeOpen $config 'xania/IssuePilot' 11 $state $candidate $live $nested $baseSha}
+        Assert-Rejected {Get-VerifiedSelfMaintenanceRoot $config 'xania/IssuePilot' 11 $state $candidate $live $nested $baseSha}
+        Assert-Rejected {Assert-SelfMaintenanceLocationBeforeOpen $config 'xania/IssuePilot' 11 $state $candidate $nested $live $baseSha}
+        Assert-Rejected {Get-VerifiedSelfMaintenanceRoot $config 'xania/IssuePilot' 11 $state $candidate $nested $live $baseSha}
         Remove-Item -LiteralPath $nested
-        $null=Get-VerifiedSelfMaintenanceRoot $config 'xania/IssuePilot' 11 $state $candidate $live $live
+        $null=Get-VerifiedSelfMaintenanceRoot $config 'xania/IssuePilot' 11 $state $candidate $live $live $baseSha
         # Fixture-only sandbox process response; actual sandbox not invoked by CI.
         $cfg=$config;$windowsSandbox='mxc'
         function Get-LocalAgentShell {return 'fixture-shell'}
@@ -138,6 +157,15 @@ try {
         Assert-SelfMaintenanceWriteBoundary $verified $run 'Codex'
         Assert-SelfMaintenanceWriteBoundary $verified $run 'Ollama'
         Assert-Rejected {Assert-SelfMaintenanceWriteBoundary $verified $run 'fixture-escape'}
+        $workerAst=[System.Management.Automation.Language.Parser]::ParseFile((Join-Path $PSScriptRoot '../worker.ps1'),[ref]$tokens,[ref]$errors)
+        $conflict=$workerAst.Find({param($node) $node -is [System.Management.Automation.Language.IfStatementAst] -and $node.Extent.Text.StartsWith("if (`$kind -eq 'merge-conflict')")},$true)
+        & {
+            $kind='merge-conflict';$selfMaintenance=$true
+            function Request-Human($Message) {$Message|Set-Content (Join-Path $run 'conflict-hold')}
+            function Invoke-MergeConflictRepair {throw 'Unverified conflict route launched'}
+            . ([scriptblock]::Create($conflict.Extent.Text))
+        }
+        if((Get-Content (Join-Path $run 'conflict-hold') -Raw) -notmatch 'no conflict agent was started'){throw 'Self-maintenance conflict route did not defer'}
         # Execute the production worker's actual Invoke-Codex entry function;
         # the first operation after cancellation must reject a bad scope before
         # any agent launch or run-stage setup. Test normal, recovery, fallback.
