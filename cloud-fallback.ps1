@@ -6,36 +6,40 @@ function Test-UnresolvedLocalVerificationFailure([string[]] $Jsonl,[switch]$Exac
     $trackInterruptedCommands=$ExactCommand -and $Jsonl.Count -gt 1
     foreach ($path in $Jsonl) {
         if (!$path -or !(Test-Path -LiteralPath $path)) {
-            if ($trackInterruptedCommands) { return $true }
+            if ($ExactCommand) { return $true }
             continue
         }
         if ($ExactCommand -and (Test-Path -LiteralPath "$path.incomplete")) { return $true }
         $pending = [Collections.Generic.Dictionary[string,string]]::new([StringComparer]::Ordinal)
         foreach ($line in Get-Content -LiteralPath $path) {
             if ([string]::IsNullOrWhiteSpace($line)) { continue }
-            try { $event = $line | ConvertFrom-Json -ErrorAction Stop } catch {
-                if ($trackInterruptedCommands) { return $true }
+            try { $event = $line | ConvertFrom-Json -NoEnumerate -ErrorAction Stop } catch {
+                if ($ExactCommand) { return $true }
                 continue
             }
-            if (!$event -or !$event.PSObject.Properties['type']) {
-                if ($trackInterruptedCommands) { return $true }
+            if ($event -isnot [pscustomobject] -or !$event.PSObject.Properties['type'] -or $event.type -isnot [string]) {
+                if ($ExactCommand) { return $true }
                 continue
             }
             if ($event.type -notin 'item.started','item.completed') { continue }
-            if (!$event.PSObject.Properties['item'] -or !$event.item -or !$event.item.PSObject.Properties['type']) {
-                if ($trackInterruptedCommands) { return $true }
+            if (!$event.PSObject.Properties['item'] -or $event.item -isnot [pscustomobject] -or !$event.item.PSObject.Properties['type'] -or $event.item.type -isnot [string]) {
+                if ($ExactCommand) { return $true }
                 continue
             }
             $item=$event.item
             if ($item.type -ne 'command_execution') { continue }
-            if (!$item.PSObject.Properties['command'] -or [string]::IsNullOrWhiteSpace([string]$item.command)) {
-                if ($trackInterruptedCommands) { return $true }
+            if (!$item.PSObject.Properties['command'] -or $item.command -isnot [string] -or [string]::IsNullOrWhiteSpace($item.command)) {
+                if ($ExactCommand) { return $true }
                 continue
             }
-            $command=[string]$item.command
-            $id=if ($item.PSObject.Properties['id']) { [string]$item.id } else { '' }
+            $command=$item.command
+            $id=''
+            if ($item.PSObject.Properties['id']) {
+                if ($item.id -is [string]) { $id=$item.id }
+                elseif ($ExactCommand) { return $true }
+            }
             if ($event.type -eq 'item.started') {
-                if ($trackInterruptedCommands) {
+                if ($ExactCommand) {
                     if (!$id -or $pending.ContainsKey($id)) { return $true }
                     $pending[$id]=$command
                 }
@@ -43,9 +47,10 @@ function Test-UnresolvedLocalVerificationFailure([string[]] $Jsonl,[switch]$Exac
             }
             # JSON booleans, strings, null, fractional numbers and missing
             # exit codes cannot establish successful process completion.
-            $exitCode=if ($item.PSObject.Properties['exit_code']) { $item.exit_code }
-            $validExitCode=$exitCode -is [int] -or $exitCode -is [long]
-            if ($trackInterruptedCommands -and $id -and $pending.ContainsKey($id)) {
+            # Inspect the original property directly: an if-expression
+            # would enumerate singleton arrays and erase their JSON type.
+            $validExitCode=$item.PSObject.Properties['exit_code'] -and ($item.exit_code -is [int] -or $item.exit_code -is [long])
+            if ($ExactCommand -and $id -and $pending.ContainsKey($id)) {
                 if ($pending[$id] -cne $command) { return $true }
                 [void]$pending.Remove($id)
             }
@@ -58,7 +63,7 @@ function Test-UnresolvedLocalVerificationFailure([string[]] $Jsonl,[switch]$Exac
             $scriptVerification=$ExactCommand -and $command -match '(?i)\.ps1\b'
             if ($family -or $scriptVerification -or $trackInterruptedCommands) {
                 $key=if ($ExactCommand) { $command } else { $family }
-                $verifications[$key]=($validExitCode -and $exitCode -eq 0)
+                $verifications[$key]=($validExitCode -and $item.exit_code -eq 0)
             }
         }
         # A started command without completion may have been killed. Its

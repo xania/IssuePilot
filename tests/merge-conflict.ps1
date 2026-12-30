@@ -153,6 +153,9 @@ function Invoke-Codex($Settings,$PromptText,$Sandbox,$OutputFile) {
                 if ($script:scenario -eq 'cloud-quota-bool-unverified') {
                     Write-VerificationFixture $OutputFile 'dotnet test' $false
                 }
+                if ($script:scenario -eq 'cloud-quota-array-unverified') {
+                    Write-VerificationFixture $OutputFile 'dotnet test' @(0)
+                }
                 Write-VerificationFixture $OutputFile 'dotnet build' 0
                 Write-VerificationFixture $OutputFile 'dotnet test OtherProject.csproj' 0
                 Write-VerificationFixture $OutputFile 'pwsh -NoProfile -NonInteractive -File tests/other.ps1' 0
@@ -166,6 +169,9 @@ function Invoke-Codex($Settings,$PromptText,$Sandbox,$OutputFile) {
         }
         if ($script:scenario -eq 'cloud-bool-verification') {
             Write-VerificationFixture $OutputFile 'dotnet test' $false
+        }
+        if ($script:scenario -eq 'cloud-array-verification') {
+            Write-VerificationFixture $OutputFile 'dotnet test' @(0)
         }
     }
     Assert-True ($Sandbox -eq 'workspace-write') 'Incorrect sandbox'
@@ -204,6 +210,23 @@ function New-Scenario([string]$Scenario) {
     return $remote
 }
 try {
+    # Literal JSON fixtures prove that values cannot be converted into a
+    # valid integer or command record by PowerShell pipeline enumeration.
+    $typeLog=Join-Path $dir 'type-matrix.jsonl'
+    $priorLog=Join-Path $dir 'type-prior.jsonl'
+    '{"type":"item.completed","item":{"type":"command_execution","command":"dotnet test","exit_code":1}}' | Set-Content -LiteralPath $priorLog
+    foreach ($value in '[0]','[false]','[[0]]','[]','false','"0"','0.0','null','{"value":0}') {
+        ('{"type":"item.completed","item":{"type":"command_execution","command":"dotnet test","exit_code":'+$value+'}}') |
+            Set-Content -LiteralPath $typeLog
+        Assert-True (Test-UnresolvedLocalVerificationFailure @($typeLog) -ExactCommand) "Uninterrupted invalid exit type passed: $value"
+        Assert-True (Test-UnresolvedLocalVerificationFailure @($priorLog,$typeLog) -ExactCommand) "Resumed invalid exit type passed: $value"
+    }
+    '{"type":"item.completed","item":{"type":"command_execution","command":"dotnet test","exit_code":0}}' | Set-Content -LiteralPath $typeLog
+    Assert-True (!(Test-UnresolvedLocalVerificationFailure @($priorLog,$typeLog) -ExactCommand)) 'Valid integer zero incorrectly blocked'
+    '{"type":"item.completed","item":{"type":"command_execution","command":["dotnet test"],"exit_code":0}}' | Set-Content -LiteralPath $typeLog
+    Assert-True (Test-UnresolvedLocalVerificationFailure @($priorLog,$typeLog) -ExactCommand) 'Array command incorrectly accepted'
+    '[{"type":"item.completed","item":{"type":"command_execution","command":"dotnet test","exit_code":0}}]' | Set-Content -LiteralPath $typeLog
+    Assert-True (Test-UnresolvedLocalVerificationFailure @($priorLog,$typeLog) -ExactCommand) 'Array event incorrectly accepted'
     $selectedProvider='Ollama'
     $remote=New-Scenario 'conflict'
     Assert-True ((Get-JobKind $issue $repo) -eq 'merge-conflict') 'Queue did not detect conflict'
@@ -232,7 +255,7 @@ try {
     Assert-True ($script:agentCalls -eq 2 -and $script:status -eq $labels.review) "Quota resume did not publish: $script:humanReason"
     Assert-True ((Invoke-Checked git @('-C',$remote,'show','readypilot/issue-1:conflict.txt')) -eq 'base and topic') 'Quota-resumed content not pushed'
     Assert-True (!(Test-Path (Join-Path $locks "$key.merge-conflict.json"))) 'Successful publication did not clear attempt'
-    foreach ($scenario in 'cloud-quota-unverified','cloud-quota-pwsh-unverified','cloud-quota-pwsh-command-unverified','cloud-quota-pwsh-quoted-unverified','cloud-quota-custom-unverified','cloud-quota-truncated-unverified','cloud-quota-capture-unverified','cloud-quota-missing-unverified','cloud-quota-unfinished-unverified','cloud-quota-malformed-unverified','cloud-quota-bool-unverified') {
+    foreach ($scenario in 'cloud-quota-unverified','cloud-quota-pwsh-unverified','cloud-quota-pwsh-command-unverified','cloud-quota-pwsh-quoted-unverified','cloud-quota-custom-unverified','cloud-quota-truncated-unverified','cloud-quota-capture-unverified','cloud-quota-missing-unverified','cloud-quota-unfinished-unverified','cloud-quota-malformed-unverified','cloud-quota-bool-unverified','cloud-quota-array-unverified') {
         $remote=New-Scenario $scenario
         Invoke-MergeConflictRepair
         Assert-True ($script:agentCalls -eq 2 -and $script:status -eq $labels.human) "$scenario previous failed test was lost across quota retries"
@@ -249,7 +272,7 @@ try {
     $remote=New-Scenario 'cloud-clean'
     Invoke-MergeConflictRepair
     Assert-True ($script:agentCalls -eq 0 -and $script:status -eq $labels.review) 'Cloud clean merge invoked model or failed'
-    foreach ($scenario in 'cloud-failed-verification','cloud-null-verification','cloud-bool-verification','cloud-cancelled') {
+    foreach ($scenario in 'cloud-failed-verification','cloud-null-verification','cloud-bool-verification','cloud-array-verification','cloud-cancelled') {
         $remote=New-Scenario $scenario
         Invoke-MergeConflictRepair
         Assert-True ($script:agentCalls -eq 1 -and $script:status -eq $labels.human) "$scenario did not stop safely"
