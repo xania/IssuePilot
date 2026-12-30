@@ -43,7 +43,7 @@ function Invoke-Codex($Settings,$PromptText,$Sandbox,$OutputFile) {
     $info.RedirectStandardOutput = $info.RedirectStandardError = $true
     foreach ($arg in @('-NoProfile','-File',"$PSScriptRoot/agent.ps1",$request)) { $info.ArgumentList.Add($arg) }
     $agentMarker = Join-Path $locks "$key.agent"
-    $proc = $probe = $localGate = $null
+    $proc = $probe = $localGate = $outCopy = $errCopy = $null
     $exitCode = 0
     $stdout = [IO.File]::Create("$OutputFile.jsonl")
     $stderr = [IO.File]::Create("$OutputFile.stderr")
@@ -88,12 +88,25 @@ function Invoke-Codex($Settings,$PromptText,$Sandbox,$OutputFile) {
         Complete-UsageProbe $probe
         throw
     } finally {
-        if ($proc -and !$proc.HasExited) { $proc.Kill($true); $proc.WaitForExit() }
-        $stdout.Dispose()
-        $stderr.Dispose()
-        if ($proc) { $proc.Dispose() }
-        if ($localGate) { $localGate.Dispose() }
-        Remove-Item -LiteralPath $agentMarker -ErrorAction SilentlyContinue
+        try {
+            if ($proc -and !$proc.HasExited) { $proc.Kill($true); $proc.WaitForExit() }
+            if ($proc) {
+                # A quota interruption can enter cleanup before redirected
+                # output has drained. Wait a bounded interval before disposal.
+                $captureComplete = foreach ($copy in @($outCopy,$errCopy)) {
+                    try { [bool]($copy -and $copy.Wait(5000) -and $copy.IsCompletedSuccessfully) } catch { $false }
+                }
+                if ($false -in $captureComplete) {
+                    'Agent output capture did not finish.' | Set-Content -LiteralPath "$OutputFile.jsonl.incomplete"
+                }
+            }
+        } finally {
+            $stdout.Dispose()
+            $stderr.Dispose()
+            if ($proc) { $proc.Dispose() }
+            if ($localGate) { $localGate.Dispose() }
+            Remove-Item -LiteralPath $agentMarker -ErrorAction SilentlyContinue
+        }
     }
     if ($exitCode) {
         $quota = if ($selectedProvider -eq 'Codex') { Get-UsageLimit "$OutputFile.jsonl" "$OutputFile.stderr" }

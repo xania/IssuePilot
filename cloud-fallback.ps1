@@ -1,33 +1,69 @@
 # Cross-provider fallback is selected by the dispatcher from the owner's local configuration.
 function Test-UnresolvedLocalVerificationFailure([string[]] $Jsonl,[switch]$ExactCommand) {
     $verifications = [Collections.Generic.Dictionary[string,bool]]::new([StringComparer]::Ordinal)
-    # After an interrupted conflict session, command text alone cannot prove
-    # whether a failure was verification. Fail closed on any unresolved
-    # command failure across quota attempts; only an exact successful rerun
-    # clears it. Uninterrupted runs keep the existing verification categories.
+    # A resumed conflict cannot identify unknown failures from interrupted
+    # output. Require intact evidence and exact re-verification of failures.
     $trackInterruptedCommands=$ExactCommand -and $Jsonl.Count -gt 1
-    $lines = foreach ($path in $Jsonl) {
-        if ($path -and (Test-Path -LiteralPath $path)) { Get-Content -LiteralPath $path }
-    }
-    foreach ($line in $lines) {
-        try { $event = $line | ConvertFrom-Json -ErrorAction Stop } catch { continue }
-        if (!$event.PSObject.Properties['type'] -or $event.type -ne 'item.completed' -or !$event.PSObject.Properties['item']) { continue }
-        $item=$event.item
-        if (!$item.PSObject.Properties['type'] -or $item.type -ne 'command_execution' -or !$item.PSObject.Properties['command'] -or !$item.PSObject.Properties['exit_code']) { continue }
-        $command=[string]$item.command
-        # Track test/build/restore command families separately; a successful retry clears its family.
-        $family=if ($command -match '(?i)\bdotnet\s+test\b') {'dotnet-test'}
-            elseif ($command -match '(?i)\bdotnet\s+build\b') {'dotnet-build'}
-            elseif ($command -match '(?i)\bdotnet\s+restore\b') {'dotnet-restore'}
-            elseif ($command -match '(?i)\b(?:npm|pnpm|yarn|bun)\s+(?:run\s+)?test\b') {'js-test'}
-            elseif ($command -match '(?i)\b(?:pytest|go\s+test|cargo\s+test|mvn\s+test|gradle\s+test)\b') {$Matches[0].ToLowerInvariant()}
-        # Even without interruption, include PowerShell script references
-        # regardless of quoting, shell wrapper, or script path spelling.
-        $scriptVerification=$ExactCommand -and $command -match '(?i)\.ps1\b'
-        if ($family -or $scriptVerification -or $trackInterruptedCommands) {
-            $key=if ($ExactCommand) { $command } else { $family }
-            $verifications[$key]=($item.exit_code -eq 0)
+    foreach ($path in $Jsonl) {
+        if (!$path -or !(Test-Path -LiteralPath $path)) {
+            if ($trackInterruptedCommands) { return $true }
+            continue
         }
+        if ($ExactCommand -and (Test-Path -LiteralPath "$path.incomplete")) { return $true }
+        $pending = [Collections.Generic.Dictionary[string,string]]::new([StringComparer]::Ordinal)
+        foreach ($line in Get-Content -LiteralPath $path) {
+            if ([string]::IsNullOrWhiteSpace($line)) { continue }
+            try { $event = $line | ConvertFrom-Json -ErrorAction Stop } catch {
+                if ($trackInterruptedCommands) { return $true }
+                continue
+            }
+            if (!$event -or !$event.PSObject.Properties['type']) {
+                if ($trackInterruptedCommands) { return $true }
+                continue
+            }
+            if ($event.type -notin 'item.started','item.completed') { continue }
+            if (!$event.PSObject.Properties['item'] -or !$event.item -or !$event.item.PSObject.Properties['type']) {
+                if ($trackInterruptedCommands) { return $true }
+                continue
+            }
+            $item=$event.item
+            if ($item.type -ne 'command_execution') { continue }
+            if (!$item.PSObject.Properties['command'] -or [string]::IsNullOrWhiteSpace([string]$item.command)) {
+                if ($trackInterruptedCommands) { return $true }
+                continue
+            }
+            $command=[string]$item.command
+            $id=if ($item.PSObject.Properties['id']) { [string]$item.id } else { '' }
+            if ($event.type -eq 'item.started') {
+                if ($trackInterruptedCommands) {
+                    if (!$id -or $pending.ContainsKey($id)) { return $true }
+                    $pending[$id]=$command
+                }
+                continue
+            }
+            if (!$item.PSObject.Properties['exit_code'] -or $null -eq $item.exit_code) {
+                if ($trackInterruptedCommands) { return $true }
+                continue
+            }
+            if ($trackInterruptedCommands -and $id -and $pending.ContainsKey($id)) {
+                if ($pending[$id] -cne $command) { return $true }
+                [void]$pending.Remove($id)
+            }
+            # Track test/build/restore families separately in existing modes.
+            $family=if ($command -match '(?i)\bdotnet\s+test\b') {'dotnet-test'}
+                elseif ($command -match '(?i)\bdotnet\s+build\b') {'dotnet-build'}
+                elseif ($command -match '(?i)\bdotnet\s+restore\b') {'dotnet-restore'}
+                elseif ($command -match '(?i)\b(?:npm|pnpm|yarn|bun)\s+(?:run\s+)?test\b') {'js-test'}
+                elseif ($command -match '(?i)\b(?:pytest|go\s+test|cargo\s+test|mvn\s+test|gradle\s+test)\b') {$Matches[0].ToLowerInvariant()}
+            $scriptVerification=$ExactCommand -and $command -match '(?i)\.ps1\b'
+            if ($family -or $scriptVerification -or $trackInterruptedCommands) {
+                $key=if ($ExactCommand) { $command } else { $family }
+                $verifications[$key]=($item.exit_code -eq 0)
+            }
+        }
+        # A started command without completion may have been killed. Its
+        # exact command remains unresolved until a later successful rerun.
+        foreach ($command in $pending.Values) { $verifications[$command]=$false }
     }
     return ($verifications.Values -contains $false)
 }

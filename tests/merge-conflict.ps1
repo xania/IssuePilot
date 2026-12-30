@@ -100,6 +100,8 @@ function Invoke-Checked([string]$File,[string[]]$Arguments) {
 }
 function Invoke-Codex($Settings,$PromptText,$Sandbox,$OutputFile) {
     $script:agentCalls++
+    # Match the actual worker, which creates the log even before launch.
+    $null=New-Item -ItemType File -Path "$OutputFile.jsonl"
     $expectedProvider=if ($script:scenario -like 'cloud-*') { 'Codex' } else { 'Ollama' }
     Assert-True ($selectedProvider -eq $expectedProvider) 'Wrong conflict provider'
     if ($expectedProvider -eq 'Ollama') {
@@ -116,7 +118,16 @@ function Invoke-Codex($Settings,$PromptText,$Sandbox,$OutputFile) {
                 Set-UsagePause ([DateTimeOffset]::UtcNow.ToUnixTimeSeconds()+4)
             } else {
                 $failedCommand=Get-QuotaVerificationCommand $script:scenario
-                Write-VerificationFixture $OutputFile $failedCommand 1
+                switch -Wildcard ($script:scenario) {
+                    'cloud-quota-truncated-*' { '{"type":"item.completed","item":{"type":"command_execution","command":"dotnet test","exit_code":' | Set-Content -LiteralPath "$OutputFile.jsonl" -NoNewline }
+                    'cloud-quota-capture-*' { 'incomplete output' | Set-Content -LiteralPath "$OutputFile.jsonl.incomplete" }
+                    'cloud-quota-missing-*' { Remove-Item -LiteralPath "$OutputFile.jsonl" }
+                    'cloud-quota-unfinished-*' {
+                        @{type='item.started';item=@{id='verification-1';type='command_execution';command=$failedCommand}} |
+                            ConvertTo-Json -Depth 5 -Compress | Set-Content -LiteralPath "$OutputFile.jsonl"
+                    }
+                    default { Write-VerificationFixture $OutputFile $failedCommand 1 }
+                }
             }
             throw (New-UsagePauseError)
         }
@@ -206,14 +217,15 @@ try {
     Assert-True ($script:agentCalls -eq 2 -and $script:status -eq $labels.review) "Quota resume did not publish: $script:humanReason"
     Assert-True ((Invoke-Checked git @('-C',$remote,'show','readypilot/issue-1:conflict.txt')) -eq 'base and topic') 'Quota-resumed content not pushed'
     Assert-True (!(Test-Path (Join-Path $locks "$key.merge-conflict.json"))) 'Successful publication did not clear attempt'
-    foreach ($scenario in 'cloud-quota-unverified','cloud-quota-pwsh-unverified','cloud-quota-pwsh-command-unverified','cloud-quota-pwsh-quoted-unverified','cloud-quota-custom-unverified') {
+    foreach ($scenario in 'cloud-quota-unverified','cloud-quota-pwsh-unverified','cloud-quota-pwsh-command-unverified','cloud-quota-pwsh-quoted-unverified','cloud-quota-custom-unverified','cloud-quota-truncated-unverified','cloud-quota-capture-unverified','cloud-quota-missing-unverified','cloud-quota-unfinished-unverified') {
         $remote=New-Scenario $scenario
         Invoke-MergeConflictRepair
         Assert-True ($script:agentCalls -eq 2 -and $script:status -eq $labels.human) "$scenario previous failed test was lost across quota retries"
         Assert-True ((Invoke-Checked git @('-C',$remote,'rev-parse','refs/heads/readypilot/issue-1')) -eq $prFixture.headRefOid) "$scenario unverified quota retry published"
         Assert-True (Test-Path (Join-Path $locks "$key.merge-conflict.json")) "$scenario failed quota verification lost retained attempt"
+        Assert-True (Test-Path (Join-Path $runDir 'merge-conflict-tree/.git')) "$scenario lost retained worktree"
     }
-    foreach ($scenario in 'cloud-quota-reverified','cloud-quota-pwsh-reverified','cloud-quota-pwsh-command-reverified','cloud-quota-pwsh-quoted-reverified','cloud-quota-custom-reverified') {
+    foreach ($scenario in 'cloud-quota-reverified','cloud-quota-pwsh-reverified','cloud-quota-pwsh-command-reverified','cloud-quota-pwsh-quoted-reverified','cloud-quota-custom-reverified','cloud-quota-unfinished-reverified') {
         $remote=New-Scenario $scenario
         Invoke-MergeConflictRepair
         Assert-True ($script:agentCalls -eq 2 -and $script:status -eq $labels.review) "$scenario successful re-verification did not publish: $script:humanReason"
