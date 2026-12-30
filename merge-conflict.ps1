@@ -47,7 +47,7 @@ function Assert-ConflictScope([string]$Tree,[string[]]$Paths,[string[]]$Index) {
     $currentIndex = @(Get-IndexOutsideConflicts $Tree $Paths)
     if (($currentIndex -join "`n") -cne ($Index -join "`n")) { throw 'Agent staged changes outside the conflict set.' }
 }
-function Invoke-ConflictAgent([string[]]$Paths) {
+function Invoke-ConflictAgent([string[]]$Paths,[string]$Prefix='merge-conflict') {
     # Honor the dispatcher-selected implementation provider. Only an explicit
     # local run requires Ollama; cloud repair uses the usual Codex quota gate.
     if ($selectedProvider -eq 'Ollama') {
@@ -57,10 +57,10 @@ function Invoke-ConflictAgent([string[]]$Paths) {
     } elseif ($selectedProvider -ne 'Codex') { throw 'Invalid conflict repair provider.' }
     Assert-LocalSandboxReady
     $stage='merge conflict repair'
-    $report=Join-Path $runDir 'merge-conflict.txt'
+    $report=Join-Path $runDir "$Prefix.txt"
     $pathList=$Paths -join "`n"
     $prompt=@"
-Resolve ONLY the unresolved Git merge conflicts for PR #$($pr.number), issue #$n.
+Resolve ONLY the unresolved Git merge conflicts for issue #$n.
 The merge is already in progress. Use Git index stages and both sides' history to preserve intended changes. Do not simply choose ours or theirs.
 Conflict paths:
 $pathList
@@ -71,7 +71,7 @@ Restrict edits to these conflict files. Do not stage unrelated files, commit, ab
 First line must be COMPLETE, REVIEW, or BLOCKED. COMPLETE means every conflict has been resolved and required verification passed or does not apply. REVIEW means a human decision is needed: explain the specific decision in a concise public question, with no secrets or local details. BLOCKED means other failures. No unsupported completion claims.
 "@
     if ($selectedProvider -eq 'Codex') {
-        $report=Invoke-PaidAgent $cfg.codex.implementation $prompt 'workspace-write' 'merge-conflict' $stage -RequireVerifiedCompletion
+        $report=Invoke-PaidAgent $cfg.codex.implementation $prompt 'workspace-write' $Prefix $stage -RequireVerifiedCompletion
     } else {
         Invoke-Codex -Settings $cfg.codex.implementation -PromptText $prompt -Sandbox 'workspace-write' -OutputFile $report
     }
@@ -221,4 +221,155 @@ function Invoke-MergeConflictRepair {
         # An incomplete merge stays in its own run directory. Never auto-commit
         # or force-delete pending work in the general worker cleanup.
     }
+}
+
+# Integration is local to the locked candidate; only the dispatcher publishes.
+function New-ImplementationIntegrationError([string]$Message) {
+    $errorValue=[InvalidOperationException]::new($Message)
+    $errorValue.Data['issuepilot-implementation-integration']=$true
+    return $errorValue
+}
+function Test-ImplementationIntegrationError($Failure) {
+    return $Failure.Exception.Data.Contains('issuepilot-implementation-integration')
+}
+function Get-ImplementationRefs([string]$Checkout,[string]$Repository,[int]$Number,[string]$Base,[string]$Branch) {
+    Assert-PushDestination $Checkout $Repository
+    $baseRef="refs/heads/$Base"
+    $issueRef="refs/heads/$Branch"
+    if($Base -ceq $Branch -or $Branch -cne "readypilot/issue-$Number"){throw 'Unexpected implementation refs.'}
+    $baseHead=Get-LiveBranchCommit $Repository $Base
+    $advertised=Invoke-Checked git @('-C',$Checkout,'ls-remote','--refs','origin',$baseRef,$issueRef)
+    $lines=@($advertised -split '\r?\n'|Where-Object {$_})
+    if("$baseHead$([char]9)$baseRef" -cnotin $lines){throw 'Git and GitHub disagree about the base branch.'}
+    $headLines=@($lines|Where-Object {$_.EndsWith("$([char]9)$issueRef",[StringComparison]::Ordinal)})
+    if($headLines.Count -gt 1 -or $lines.Count -ne (1+$headLines.Count)){throw 'Unexpected advertised refs.'}
+    $head=if($headLines.Count){($headLines[0] -split '\t')[0]}else{''}
+    if($head -and $head -cne (Get-LiveBranchCommit $Repository $Branch)){throw 'Git and GitHub disagree about the issue branch.'}
+    $pull=Get-OpenPR $Repository $Number
+    if($pull -and (!(Test-IntegrationPR $pull $pull $Repository $Number) -or $pull.baseRefName -cne $Base -or $pull.headRefOid -cne $head)){
+        throw 'Open PR does not match the exact managed issue branch and base.'
+    }
+    return [pscustomobject]@{Base=$baseHead;Head=$head;Pull=$pull}
+}
+function Assert-ImplementationRefContinuity($Initial,$Current) {
+    if($Initial.Head -cne $Current.Head -or [bool]$Initial.Pull -ne [bool]$Current.Pull -or
+        ($Initial.Pull -and $Initial.Pull.number -ne $Current.Pull.number)){
+        throw 'The issue branch or PR changed during implementation.'
+    }
+}
+function Get-FetchedImplementationBase([string]$Checkout,[string]$Base,[string]$Expected,[string]$Previous) {
+    $null=Invoke-Checked git @('-C',$Checkout,'fetch','--no-tags','origin',"refs/heads/$($Base):refs/remotes/origin/$Base")
+    $fetched=Invoke-Checked git @('-C',$Checkout,'rev-parse','--verify',"refs/remotes/origin/$Base")
+    if($fetched -cne $Expected){throw 'The base moved while fetching; retain the candidate.'}
+    if($Previous -and (Invoke-NativeCaptured git @('-C',$Checkout,'merge-base','--is-ancestor',$Previous,$fetched)).exitCode -ne 0){
+        throw 'The base was rewritten; retain the candidate.'
+    }
+    return $fetched
+}
+function Assert-ImplementationCandidate([string]$Tree,[string]$Checkout,[string]$Branch,[string]$RemoteHead,[switch]$AllowMerge) {
+    $top=Invoke-Checked git @('-C',$Tree,'rev-parse','--show-toplevel')
+    $common=Invoke-Checked git @('-C',$Tree,'rev-parse','--path-format=absolute','--git-common-dir')
+    $expectedCommon=Invoke-Checked git @('-C',$Checkout,'rev-parse','--path-format=absolute','--git-common-dir')
+    if([IO.Path]::GetFullPath($top) -ne [IO.Path]::GetFullPath($Tree) -or $common -cne $expectedCommon){
+        throw 'Candidate is not the expected repository worktree.'
+    }
+    $name=Invoke-Checked git @('-C',$Tree,'rev-parse','--abbrev-ref','HEAD')
+    if($name -cnotin 'HEAD',$Branch -or ($RemoteHead -and $name -cne $Branch)){
+        throw 'Candidate branch identity changed.'
+    }
+    $head=Invoke-Checked git @('-C',$Tree,'rev-parse','HEAD')
+    if($RemoteHead -and (Invoke-NativeCaptured git @('-C',$Tree,'merge-base','--is-ancestor',$RemoteHead,$head)).exitCode -ne 0){
+        throw 'Candidate does not contain the exact remote issue head.'
+    }
+    if(!$AllowMerge){
+        $merge=Invoke-NativeCaptured git @('-C',$Tree,'rev-parse','--verify','--quiet','MERGE_HEAD')
+        $gitDir=Invoke-Checked git @('-C',$Tree,'rev-parse','--absolute-git-dir')
+        if($merge.exitCode -eq 0 -or @(Get-ConflictPaths $Tree).Count -or
+            @('CHERRY_PICK_HEAD','REVERT_HEAD','rebase-merge','rebase-apply','sequencer'|Where-Object {Test-Path -LiteralPath (Join-Path $gitDir $_)}).Count){
+            throw 'An unresolved prior Git operation remains; retain all work.'
+        }
+    }
+    return $head
+}
+function Merge-ImplementationBase([string]$Tree,[string]$Target,[scriptblock]$VerifyCandidate,[scriptblock]$ResolveConflicts) {
+    & $VerifyCandidate
+    $before=Invoke-Checked git @('-C',$Tree,'rev-parse','HEAD')
+    $ancestry=Invoke-NativeCaptured git @('-C',$Tree,'merge-base','--is-ancestor',$Target,$before)
+    if($ancestry.exitCode -eq 0){return $false}
+    if($ancestry.exitCode -ne 1){throw 'Could not verify candidate base ancestry.'}
+    if(Invoke-Checked git @('-C',$Tree,'status','--porcelain','--untracked-files=all')){
+        throw 'Retained unpublished edits prevent safe base integration; nothing was overwritten.'
+    }
+    Test-Cancellation
+    $ff=Invoke-NativeCaptured git @('-C',$Tree,'merge-base','--is-ancestor',$before,$Target)
+    if($ff.exitCode -eq 0){
+        $null=Invoke-Checked git @('-C',$Tree,'merge','--ff-only','--no-autostash',$Target)
+        & $VerifyCandidate
+        if((Invoke-Checked git @('-C',$Tree,'rev-parse','HEAD')) -cne $Target){throw 'Unexpected fast-forward result.'}
+        return $true
+    }
+    if($ff.exitCode -ne 1){throw 'Could not establish candidate ancestry.'}
+    $merge=Invoke-NativeCaptured git @('-C',$Tree,'merge','--no-commit','--no-ff','--no-autostash',$Target)
+    & $VerifyCandidate
+    $paths=@(Get-ConflictPaths $Tree)
+    if($merge.exitCode -ne 0){
+        if(!$paths.Count -or @($paths|Where-Object {$_ -match "[\r\n\t]"}).Count){throw 'Merge failed without safely resolvable conflict paths.'}
+        $index=@(Get-IndexOutsideConflicts $Tree $paths)
+        $result=& $ResolveConflicts $paths
+        if($result.Outcome -cne 'COMPLETE'){throw 'Conflict resolution was not completed; retain the merge for review.'}
+        & $VerifyCandidate
+        Assert-ConflictScope $Tree $paths $index
+        if((Invoke-Checked git @('-C',$Tree,'rev-parse','HEAD')) -cne $before){throw 'Conflict agent changed HEAD.'}
+        if((Invoke-Checked git @('-C',$Tree,'rev-parse','MERGE_HEAD')) -cne $Target){throw 'Conflict agent changed merge provenance.'}
+        $null=Invoke-Checked git (@('-C',$Tree,'--literal-pathspecs','add','-A','--')+$paths)
+    } elseif($paths.Count){throw 'Git reported a clean merge with unresolved conflicts.'}
+    if(@(Get-ConflictPaths $Tree).Count -or (Invoke-Checked git @('-C',$Tree,'rev-parse','MERGE_HEAD')) -cne $Target){throw 'Merge is not resolved against the expected base.'}
+    Test-Cancellation
+    $null=Invoke-Checked git @('-C',$Tree,'diff','--cached','--check')
+    $expectedTree=Invoke-Checked git @('-C',$Tree,'write-tree')
+    & $VerifyCandidate
+    $null=Invoke-Checked git @('-C',$Tree,'commit','-m','Integrate current base')
+    & $VerifyCandidate
+    $head=Invoke-Checked git @('-C',$Tree,'rev-parse','HEAD')
+    $parents=(Invoke-Checked git @('-C',$Tree,'show','-s','--format=%P',$head)) -split ' '
+    if($parents.Count -ne 2 -or $parents[0] -cne $before -or $parents[1] -cne $Target -or
+        (Invoke-Checked git @('-C',$Tree,'rev-parse',"$($head)^{tree}")) -cne $expectedTree -or
+        (Invoke-Checked git @('-C',$Tree,'status','--porcelain','--untracked-files=all'))){throw 'Committed integration differs from its verified tree.'}
+    return $true
+}
+function Invoke-IntegratedCandidateVerification([string]$Tree,[string]$Sha,[string]$BaseSha,[int]$Attempt) {
+    # Use the same provider for verification, not an extra conflict model.
+    $prompt=@"
+Verify the final integrated candidate $Sha against current base $BaseSha for issue #$n.
+Run the relevant required tests/build checks as in the implementation task, now on this exact integrated commit. Inspect repository guidance and changes. Do not modify source, stage, commit, change branches, push, call GitHub or alter permissions. Test artifacts may be written only inside the sandbox.
+$codingStandards
+First line COMPLETE only if required checks actually passed (or no checks apply with a concrete explanation). Otherwise BLOCKED. Report commands and results accurately.
+"@
+    $report=Join-Path $runDir "integrated-verification-$Attempt.txt"
+    Invoke-Codex -Settings $cfg.codex.implementation -PromptText $prompt -Sandbox 'workspace-write' -OutputFile $report
+    if(!(Test-Path -LiteralPath $report) -or (Get-Content -LiteralPath $report -TotalCount 1) -cne 'COMPLETE' -or
+        (Test-ImplementationVerificationBlocked $report -ExcludeDispatcherHints:([bool]$selfMaintenanceRoot)) -or
+        (Test-UnresolvedConflictVerificationFailure @("$report.jsonl") -AllCommands)){
+        throw 'Final integrated candidate verification failed.'
+    }
+    if((Invoke-Checked git @('-C',$Tree,'rev-parse','HEAD')) -cne $Sha -or
+        (Invoke-Checked git @('-C',$Tree,'status','--porcelain','--untracked-files=all'))){throw 'Verification altered the integrated candidate.'}
+}
+function Publish-VerifiedImplementation([string]$Tree,[string]$Branch,[string]$ExpectedHead,[string]$CandidateHead,[string]$Base,[string]$BaseSha) {
+    $ref="refs/heads/$Branch"
+    $baseRef="refs/heads/$Base"
+    $head=Invoke-Checked git @('-C',$Tree,'rev-parse','HEAD')
+    if($head -cne $CandidateHead){throw 'Verified candidate changed before push.'}
+    $advertised=@((Invoke-Checked git @('-C',$Tree,'ls-remote','--refs','origin',$baseRef,$ref)) -split '\r?\n'|Where-Object {$_})
+    if("$BaseSha$([char]9)$baseRef" -cnotin $advertised -or
+        ($ExpectedHead -and "$ExpectedHead$([char]9)$ref" -cnotin $advertised) -or
+        $advertised.Count -ne $(if($ExpectedHead){2}else{1})){throw 'Remote base or issue tip changed before push.'}
+    Test-Cancellation
+    if($ExpectedHead -and (Invoke-NativeCaptured git @('-C',$Tree,'merge-base','--is-ancestor',$ExpectedHead,$head)).exitCode -ne 0){
+        throw 'Publication would not be a fast-forward.'
+    }
+    # Exact lease plus ancestry proof allows only a fast-forward or creation.
+    $null=Invoke-Checked git @('-C',$Tree,'-c','remote.origin.mirror=false','push','--no-follow-tags','--recurse-submodules=no',"--force-with-lease=$($ref):$ExpectedHead",'origin',"$($head):$ref")
+    if((Invoke-Checked git @('-C',$Tree,'ls-remote','--refs','origin',$ref)) -cne "$head$([char]9)$ref"){throw 'Published issue branch was not confirmed.'}
+    return $head
 }

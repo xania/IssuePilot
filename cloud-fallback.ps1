@@ -21,9 +21,9 @@ function Test-UnresolvedLocalVerificationFailure([string] $Jsonl) {
 
 # Deliberately separate from the ordinary fallback classifier. Conflict
 # publication requires intact evidence and exact successful re-verification.
-function Test-UnresolvedConflictVerificationFailure([string[]] $Jsonl) {
+function Test-UnresolvedConflictVerificationFailure([string[]] $Jsonl,[switch]$AllCommands) {
     $verifications = [Collections.Generic.Dictionary[string,bool]]::new([StringComparer]::Ordinal)
-    $trackInterruptedCommands=$Jsonl.Count -gt 1
+    $trackInterruptedCommands=$AllCommands -or $Jsonl.Count -gt 1
     $completedFinalTurn=$false
     foreach ($path in $Jsonl) {
         if (!$path -or !(Test-Path -LiteralPath $path) -or (Test-Path -LiteralPath "$path.incomplete")) { return $true }

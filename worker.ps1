@@ -373,12 +373,27 @@ try {
         throw
     }
     if ($kind -notin 'review','cloud-review') {
-        if ($selfMaintenance) {
-            # Assign the cleanup target only after all pre-open and post-open verification succeeds.
-            $selfMaintenanceRoot=Open-VerifiedSelfMaintenanceWorktree $cfg $repo $n $state $managedPath $local $PSScriptRoot $baseSha $branch
-            $worktree=$selfMaintenanceRoot
-        } else {
-            $worktree = Open-IssueWorktree $branch $managedPath
+        try {
+            $initialRefs=Get-ImplementationRefs $local $repo $n $base $branch
+            $baseSha=Get-FetchedImplementationBase $local $base $initialRefs.Base $baseSha
+            $pr=$initialRefs.Pull
+            if ($selfMaintenance) {
+                $selfMaintenanceRoot=Open-VerifiedSelfMaintenanceWorktree $cfg $repo $n $state $managedPath $local $PSScriptRoot $baseSha $branch
+                $worktree=$selfMaintenanceRoot
+            } else {
+                $worktree=Open-IssueWorktree $branch $managedPath
+            }
+            $afterOpen=Get-ImplementationRefs $local $repo $n $base $branch
+            Assert-ImplementationRefContinuity $initialRefs $afterOpen
+            $baseSha=Get-FetchedImplementationBase $local $base $afterOpen.Base $baseSha
+            $candidateStart=Assert-ImplementationCandidate $worktree $local $branch $initialRefs.Head
+            if((Invoke-Checked git @('-C',$worktree,'rev-parse','--abbrev-ref','HEAD')) -ceq 'HEAD' -and
+                (Invoke-NativeCaptured git @('-C',$worktree,'merge-base','--is-ancestor',$candidateStart,$baseSha)).exitCode -ne 0){
+                throw 'Detached candidate is not derived from the verified base.'
+            }
+        } catch {
+            if(Test-SelfMaintenanceIsolationError $_){throw}
+            throw (New-ImplementationIntegrationError $_.Exception.Message)
         }
         $errorRepairPrompt = ''
         if ($kind -in 'repair','repair-recover') {
@@ -393,6 +408,24 @@ try {
                 return
             }
         }
+        # A no-PR recovery claims its exact original HEAD before integration.
+        $verifyMergeCandidate={
+            if($selfMaintenanceRoot){Assert-SelfMaintenanceCandidateIdentity $cfg $repo $n $state $worktree $local $PSScriptRoot $baseSha $selfMaintenanceRoot}
+            $null=Assert-ImplementationCandidate $worktree $local $branch $initialRefs.Head -AllowMerge
+        }
+        try {
+            $stage='base integration before implementation'
+            Set-RunStage $stage
+            $null=Merge-ImplementationBase $worktree $baseSha $verifyMergeCandidate {param($paths) Invoke-ConflictAgent $paths 'implementation-start-merge'}
+            $null=Assert-ImplementationCandidate $worktree $local $branch $initialRefs.Head
+            $beforeImplementation=Get-ImplementationRefs $local $repo $n $base $branch
+            Assert-ImplementationRefContinuity $initialRefs $beforeImplementation
+            if($beforeImplementation.Base -cne $baseSha){throw 'Base advanced before implementation; retain the candidate.'}
+        } catch {
+            if(Test-SelfMaintenanceIsolationError $_){throw}
+            throw (New-ImplementationIntegrationError $_.Exception.Message)
+        }
+        $implementationStartHead=Invoke-Checked git @('-C',$worktree,'rev-parse','HEAD')
         . "$PSScriptRoot/implementation.ps1"
         if ($kind -in 'repair','repair-recover') {
             $record=Read-HybridRecord 'error-repair'; $record.state='consumed'; Write-HybridRecord 'error-repair' $record
@@ -406,10 +439,45 @@ try {
             Request-Human $question
             return
         }
-        $stage = 'publishing'
-        if ($selfMaintenanceRoot) {Assert-SelfMaintenanceCandidateIdentity $cfg $repo $n $state $worktree $local $PSScriptRoot $baseSha $selfMaintenanceRoot}
-        $diff = Invoke-Checked git @('-C',$worktree,'diff','--name-only',"$baseSha...HEAD")
-        $pr = Get-OpenPR $repo $n
+        try {
+            $stage='final base integration and verification'
+            Set-RunStage $stage
+            $stable=$false
+            for($integrationAttempt=1;$integrationAttempt -le 3;$integrationAttempt++){
+                Test-Cancellation
+                & $verifyMergeCandidate
+                $null=Assert-ImplementationCandidate $worktree $local $branch $initialRefs.Head
+                $currentRefs=Get-ImplementationRefs $local $repo $n $base $branch
+                Assert-ImplementationRefContinuity $initialRefs $currentRefs
+                $baseSha=Get-FetchedImplementationBase $local $base $currentRefs.Base $baseSha
+                $integrated=Merge-ImplementationBase $worktree $baseSha $verifyMergeCandidate {param($paths) Invoke-ConflictAgent $paths "implementation-final-merge-$integrationAttempt"}
+                $verifiedHead=Assert-ImplementationCandidate $worktree $local $branch $initialRefs.Head
+                if(Invoke-Checked git @('-C',$worktree,'status','--porcelain','--untracked-files=all')){throw 'Uncommitted content after implementation.'}
+                if($integrated){
+                    Invoke-IntegratedCandidateVerification $worktree $verifiedHead $baseSha $integrationAttempt
+                    & $verifyMergeCandidate
+                }
+                $finalRefs=Get-ImplementationRefs $local $repo $n $base $branch
+                Assert-ImplementationRefContinuity $initialRefs $finalRefs
+                if($finalRefs.Base -ceq $baseSha){$stable=$true;break}
+            }
+            if(!$stable){throw 'Base advanced during each verification attempt.'}
+            $stage='publishing'
+            Test-Cancellation
+            & $verifyMergeCandidate
+            $headBeforePublish=Assert-ImplementationCandidate $worktree $local $branch $initialRefs.Head
+            if($headBeforePublish -cne $verifiedHead){throw 'Verified candidate head changed.'}
+            $diff=Invoke-Checked git @('-C',$worktree,'diff','--name-only',"$baseSha...HEAD")
+            $currentIssue=Get-Issue $n
+            if($currentIssue.state -ne 'open' -or $labels.inProgress -notin $currentIssue.labels.name -or (Test-Blocked $currentIssue $repo)){throw 'Issue authorization changed before publication.'}
+            $publicationRefs=Get-ImplementationRefs $local $repo $n $base $branch
+            Assert-ImplementationRefContinuity $initialRefs $publicationRefs
+            if($publicationRefs.Base -cne $baseSha){throw 'Base advanced immediately before publication.'}
+            $pr=$publicationRefs.Pull
+        } catch {
+            if(Test-SelfMaintenanceIsolationError $_){throw}
+            throw (New-ImplementationIntegrationError $_.Exception.Message)
+        }
         if (!$diff.Trim() -and !$pr) {
             Complete-AgentHandoffs 'done'
             Close-CompletedIssue $n
@@ -419,16 +487,29 @@ try {
         }
         if ($diff.Trim()) {
             if ($selfMaintenanceRoot) { Assert-SelfMaintenanceCandidateIdentity $cfg $repo $n $state $worktree $local $PSScriptRoot $baseSha $selfMaintenanceRoot }
-            Publish-IssueBranch $worktree $branch -BranchOnly:([bool]$selfMaintenanceRoot)
-            if ([IO.Path]::GetFullPath($worktree) -eq [IO.Path]::GetFullPath($managedPath)) {
-                $published = Invoke-Checked git @('-C',$worktree,'rev-parse','HEAD')
+            try {
+                Test-Cancellation
+                Assert-PushDestination $worktree $repo
+                $published=Publish-VerifiedImplementation $worktree $branch $initialRefs.Head $verifiedHead $base $baseSha
+            } catch {
+                if(Test-SelfMaintenanceIsolationError $_){throw}
+                throw (New-ImplementationIntegrationError $_.Exception.Message)
             }
             if (!$pr -or $pr.isCrossRepository -or $pr.headRefName -ne $branch) {
                 $url = Invoke-Checked gh @('pr','create','-R',$repo,'--base',$base,'--head',$branch,'--draft','--title',"Issue #$($n): $($issue.title)",'--body',"Closes #$n`n`nDraft for human review.")
-                $pr = Invoke-Checked gh @('pr','view',$url,'--json','number,url,headRefOid,baseRefName') | ConvertFrom-Json
-            } else {
-                $pr = Get-OpenPR $repo $n
+                $pr = Get-ConflictPR $url
             }
+            try {
+                $expectedPull=[pscustomobject]@{number=$pr.number;baseRefName=$base;headRefOid=$published}
+                $prConfirmed=$false
+                for($confirmation=0;$confirmation -lt 6;$confirmation++){
+                    Test-Cancellation
+                    $pr=Get-ConflictPR $pr.url
+                    if(Test-IntegrationPR $pr $expectedPull $repo $n){$prConfirmed=$true;break}
+                    if($confirmation -lt 5){Start-Sleep -Seconds 1}
+                }
+                if(!$prConfirmed){throw 'Published PR did not confirm the exact verified head.'}
+            } catch {throw (New-ImplementationIntegrationError $_.Exception.Message)}
         }
         Complete-AgentHandoffs 'done'
         Set-IssueStatus $labels.review '5319E7'
@@ -463,6 +544,14 @@ try {
     if ($selfMaintenanceRoot -and $worktree -and !(Test-SelfMaintenanceIsolationError $failure)) {
         try { Assert-SelfMaintenanceCandidateIdentity $cfg $repo $n $state $worktree $local $PSScriptRoot $baseSha $selfMaintenanceRoot }
         catch { $failure = $_ }
+    }
+    if (Test-ImplementationIntegrationError $failure) {
+        # Never save or remove an unresolved merge in generic cleanup.
+        $worktree=$null
+        $failure.Exception.Message | Set-Content -LiteralPath (Join-Path $locks "$key.integration-hold") -ErrorAction Stop
+        try {Complete-AgentHandoffs 'blocked'} catch {Write-LocalCleanupWarning 'Could not flag integration handoff.'}
+        Request-Human 'Base integration or final verification stopped. Candidate retained without publication or automatic retry.'
+        return
     }
     if (Test-HandoffVerificationError $failure) {
         $worktree=$null

@@ -3,11 +3,11 @@ $dir = $env:FIXTURE
 function Get-Sample([int]$id) {
     $status = Get-Content "$dir/$id"
     @{state='open';repository_url='https://api.github.com/repos/fixture/project';number=$id;title="Job $id";body='example'
-      created_at=("2026-01-{0:00}T00:00:00Z" -f $id);labels=@(@{name=$status});issue_dependencies_summary=@{blocked_by=[int]($id -eq 7)}}
+      created_at=([datetime]::new(2026,1,1).AddDays($id-1).ToString("yyyy-MM-ddTHH:mm:ss")+"Z");labels=@(@{name=$status});issue_dependencies_summary=@{blocked_by=[int]($id -eq 7)}}
 }
 function Read-FixturePR($Id) {
     $p=Get-Content "$dir/pr$Id" -Raw | ConvertFrom-Json
-    if ($Id -in '15','17') {
+    if ($Id -in '15','17','32') {
         $head = & $env:REAL_GIT -C "$dir/remote" rev-parse "refs/heads/$($p.headRefName)"
         $p.headRefOid=$head
         $p | Add-Member -NotePropertyName baseRefOid -NotePropertyValue (& $env:REAL_GIT -C "$dir/remote" merge-base refs/heads/main $head) -Force
@@ -102,14 +102,14 @@ elseif ($args[0] -eq 'issue') {
         $id = ($branch -split '-')[-1]
         $sha = & $env:REAL_GIT -C "$dir/remote" rev-parse "refs/heads/$branch"
         & $env:REAL_GIT -C "$dir/remote" update-ref "refs/pull/$id/head" $sha
-        $url=if ($id -in '15','17') { "https://github.com/fixture/project/pull/$id" } else { "pr$id" }
+        $url="https://github.com/fixture/project/pull/$id"
         @{number=[int]$id;body=$args[[array]::IndexOf($args,'--body')+1];state='OPEN';headRefOid=$sha;baseRefName='main';headRefName=$branch;url=$url;isCrossRepository=$false} | ConvertTo-Json -Compress | Set-Content "$dir/pr$id"
         $url
     } elseif ($args[1] -eq 'view') {
         if (Test-Path "$dir/archived$id") { Get-Content "$dir/archived$id" }
         else { Read-FixturePR $id | ConvertTo-Json -Compress }
     } elseif ($args[1] -eq 'edit') {
-        $file = "$dir/$($args[2])"
+        $file = "$dir/pr$id"
         $pr = Get-Content $file -Raw | ConvertFrom-Json
         $pr.body = Get-Content $args[[array]::IndexOf($args,'--body-file')+1] -Raw
         $pr | ConvertTo-Json -Compress | Set-Content $file

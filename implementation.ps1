@@ -80,5 +80,9 @@ Start your final response with one status on its own line. Use REVIEW if a human
     }
 
     $stage = 'commit'
+    $expectedStart=Get-Variable -Name implementationStartHead -ValueOnly -ErrorAction SilentlyContinue
+    if($expectedStart -and (Invoke-Checked git @('-C',$worktree,'rev-parse','HEAD')) -cne $expectedStart){
+        throw (New-ImplementationIntegrationError 'Implementation agent changed HEAD instead of leaving commits to the dispatcher.')
+    }
     Save-IssueChanges "Implement issue #$n"
     Remove-Item -LiteralPath $cloudFallbackMarker -ErrorAction SilentlyContinue
