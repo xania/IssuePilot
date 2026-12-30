@@ -52,6 +52,8 @@ function Open-IssueWorktree {
 }
 
 function Save-IssueChanges([string] $Message) {
+    $scope=Get-Variable -Name selfMaintenanceRoot -ValueOnly -ErrorAction SilentlyContinue
+    if ($scope) { Assert-SelfMaintenanceCandidateIdentity $cfg $repo $n $state $worktree $local $PSScriptRoot $scope }
     $head = Invoke-Checked git @('-C',$worktree,'rev-parse','--abbrev-ref','HEAD')
     if ($head -cnotin 'HEAD',$branch) { throw "Unexpected branch in $worktree." }
     $null = Invoke-Checked git @('-C',$worktree,'add','-A')
@@ -95,6 +97,8 @@ function Remove-IssueWorktree([switch] $SavePending) {
             Write-LocalCleanupWarning "Commit did not finish. Worktree retained at $worktree."
             return $false
         }
+        $scope=Get-Variable -Name selfMaintenanceRoot -ValueOnly -ErrorAction SilentlyContinue
+        if ($scope) { Assert-SelfMaintenanceCandidateIdentity $cfg $repo $n $state $worktree $local $PSScriptRoot $scope }
         # The success path has already committed/published the task. Don't create
         # extra commits during cleanup; normal Git removal protects dirty files.
         if ($SavePending) { Save-IssueChanges "Save pending work for issue #$n" }
@@ -231,6 +235,23 @@ function Assert-PlainCandidateTree([string]$Path) {
         if ($entry.PSIsContainer) { Assert-PlainCandidateTree $entry.FullName }
     }
 }
+function Test-PathContainedIn([string]$Path,[string]$Root) {
+    $pathFull=[IO.Path]::GetFullPath($Path)
+    $rootFull=[IO.Path]::GetFullPath($Root).TrimEnd([IO.Path]::DirectorySeparatorChar)
+    return ($pathFull -ieq $rootFull -or $pathFull.StartsWith($rootFull+[IO.Path]::DirectorySeparatorChar,[StringComparison]::OrdinalIgnoreCase))
+}
+function Assert-SelfMaintenanceRemote([string]$Path,[string]$Repository) {
+    # Resolve effective remotes from the actual worktree, not only its common checkout.
+    $urls=@(git -C $Path remote get-url --all origin)
+    if ($LASTEXITCODE -or $urls.Count -ne 1 -or (Get-GitHubRepository $urls[0]) -ine $Repository) {throw 'Self-maintenance repository identity is not verified.'}
+    Assert-PushDestination $Path $Repository
+}
+function Assert-SelfMaintenanceCandidateIdentity($Config,[string]$Repository,[int]$IssueNumber,[string]$StateDirectory,[string]$Candidate,[string]$Checkout,[string]$Installation,[string]$ExpectedRoot) {
+    try {
+        $verified=Get-VerifiedSelfMaintenanceRoot $Config $Repository $IssueNumber $StateDirectory $Candidate $Checkout $Installation
+        if ($verified -cne $ExpectedRoot) {throw 'Candidate changed.'}
+    } catch {throw (New-SelfMaintenanceIsolationError)}
+}
 function Get-VerifiedSelfMaintenanceRoot($Config,[string]$Repository,[int]$IssueNumber,[string]$StateDirectory,[string]$Candidate,[string]$Checkout,[string]$Installation) {
     if (!(Test-SelfMaintenanceEnabled $Config $Repository) -or !$IsWindows -or (Get-ConfiguredWindowsSandbox $Config) -cne 'mxc' -or $IssueNumber -le 0) {
         throw 'Self-maintenance requires trusted repository opt-in and strict Windows MXC.'
@@ -239,7 +260,7 @@ function Get-VerifiedSelfMaintenanceRoot($Config,[string]$Repository,[int]$Issue
     $rootPath=Get-PlainAbsolutePath $Candidate
     $livePath=Get-PlainAbsolutePath $Installation
     $checkoutPath=Get-PlainAbsolutePath $Checkout
-    if ($rootPath -cne $expected -or $rootPath -ieq $livePath -or $rootPath -ieq $checkoutPath) { throw 'Candidate is not the exact isolated managed worktree.' }
+    if ($rootPath -cne $expected -or (Test-PathContainedIn $livePath $rootPath) -or (Test-PathContainedIn $checkoutPath $rootPath)) { throw 'Candidate is not the exact isolated managed worktree.' }
     $gitFile=Get-Item -LiteralPath (Join-Path $rootPath '.git') -Force
     if ($gitFile.PSIsContainer -or $gitFile.LinkType -or ($gitFile.Attributes -band [IO.FileAttributes]::ReparsePoint)) { throw 'Candidate is not a linked Git worktree.' }
     $top=Get-PlainAbsolutePath (Invoke-Checked git @('-C',$rootPath,'rev-parse','--show-toplevel'))
@@ -251,9 +272,8 @@ function Get-VerifiedSelfMaintenanceRoot($Config,[string]$Repository,[int]$Issue
         (Split-Path -Parent $gitDir) -cne (Join-Path $checkoutCommon 'worktrees')) { throw 'Git worktree registration does not identify this candidate.' }
     $head=Invoke-Checked git @('-C',$rootPath,'rev-parse','--abbrev-ref','HEAD')
     if ($top -cne $rootPath -or $candidateCommon -cne $checkoutCommon -or $head -cnotin 'HEAD',"readypilot/issue-$IssueNumber") { throw 'Candidate Git identity is not verified.' }
-    $remote=@(git -C $checkoutPath remote get-url origin)
-    if ($LASTEXITCODE -or $remote.Count -ne 1 -or (Get-GitHubRepository $remote[0]) -ine $Repository) { throw 'Candidate repository identity is not verified.' }
-    Assert-PushDestination $checkoutPath $Repository
+    Assert-SelfMaintenanceRemote $checkoutPath $Repository
+    Assert-SelfMaintenanceRemote $rootPath $Repository
     Assert-PlainCandidateTree $rootPath
     return $rootPath
 }
@@ -300,7 +320,7 @@ function Assert-SelfMaintenanceLocationBeforeOpen($Config,[string]$Repository,[i
         throw 'Self-maintenance requires trusted repository opt-in and strict Windows MXC.'
     }
     $expected=[IO.Path]::GetFullPath((Join-Path $StateDirectory "worktrees/$($Repository.Replace('/','_'))/issue-$IssueNumber"))
-    if ([IO.Path]::GetFullPath($Candidate) -cne $expected -or $expected -ieq [IO.Path]::GetFullPath($Installation) -or $expected -ieq [IO.Path]::GetFullPath($Checkout)) {throw 'Unexpected candidate path.'}
+    if ([IO.Path]::GetFullPath($Candidate) -cne $expected -or (Test-PathContainedIn $Installation $expected) -or (Test-PathContainedIn $Checkout $expected)) {throw 'Unexpected candidate path.'}
     # Walk existing prefixes BEFORE Git or directory creation, including a dangling link.
     $cursor=$expected
     while ($cursor) {
@@ -316,9 +336,7 @@ function Assert-SelfMaintenanceLocationBeforeOpen($Config,[string]$Repository,[i
     }
     $null=Get-PlainAbsolutePath $Checkout
     $null=Get-PlainAbsolutePath $Installation
-    Assert-PushDestination $Checkout $Repository
-    $origin=@(git -C $Checkout remote get-url origin)
-    if ($LASTEXITCODE -or $origin.Count -ne 1 -or (Get-GitHubRepository $origin[0]) -ine $Repository){throw 'Candidate repository identity is not verified.'}
+    Assert-SelfMaintenanceRemote $Checkout $Repository
     if ($cursor -ceq $expected) {
         $null=Get-VerifiedSelfMaintenanceRoot $Config $Repository $IssueNumber $StateDirectory $Candidate $Checkout $Installation
     } else {
@@ -336,8 +354,7 @@ function Open-VerifiedSelfMaintenanceWorktree($Config,[string]$Repository,[int]$
 }
 function Assert-SelfMaintenanceAgentPreflight($Config,[string]$Repository,[int]$IssueNumber,[string]$StateDirectory,[string]$Candidate,[string]$Checkout,[string]$Installation,[string]$ExpectedRoot,[string]$RunDirectory,[string]$ProviderName) {
     try {
-        $verified=Get-VerifiedSelfMaintenanceRoot $Config $Repository $IssueNumber $StateDirectory $Candidate $Checkout $Installation
-        if ($verified -cne $ExpectedRoot) {throw 'Candidate changed.'}
-        Assert-SelfMaintenanceWriteBoundary $verified $RunDirectory $ProviderName
+        Assert-SelfMaintenanceCandidateIdentity $Config $Repository $IssueNumber $StateDirectory $Candidate $Checkout $Installation $ExpectedRoot
+        Assert-SelfMaintenanceWriteBoundary $ExpectedRoot $RunDirectory $ProviderName
     } catch {throw (New-SelfMaintenanceIsolationError)}
 }

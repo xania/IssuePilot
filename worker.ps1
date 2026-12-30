@@ -335,6 +335,7 @@ try {
             return
         }
         if ($diff.Trim()) {
+            if ($selfMaintenanceRoot) { Assert-SelfMaintenanceCandidateIdentity $cfg $repo $n $state $worktree $local $PSScriptRoot $selfMaintenanceRoot }
             $null = Invoke-Checked git @('-C',$worktree,'push','origin',"HEAD:refs/heads/$branch")
             if ([IO.Path]::GetFullPath($worktree) -eq [IO.Path]::GetFullPath($managedPath)) {
                 $published = Invoke-Checked git @('-C',$worktree,'rev-parse','HEAD')

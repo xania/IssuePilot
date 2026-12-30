@@ -64,6 +64,24 @@ try {
         $null=Invoke-Checked git @('-C',$live,'remote','set-url','origin','https://github.com/xania/Other.git')
         Assert-Rejected {Get-VerifiedSelfMaintenanceRoot $config 'xania/IssuePilot' 11 $state $candidate $live $live}
         $null=Invoke-Checked git @('-C',$live,'remote','set-url','origin','https://github.com/xania/IssuePilot.git')
+        # Worktree-local config can rewrite a push independently of the common
+        # checkout. Never make a network call: test only effective URL resolution.
+        $null=Invoke-Checked git @('-C',$live,'config','extensions.worktreeConfig','true')
+        $null=Invoke-Checked git @('-C',$candidate,'config','--worktree','remote.origin.pushurl','https://github.com/xania/Other.git')
+        Assert-Rejected {Get-VerifiedSelfMaintenanceRoot $config 'xania/IssuePilot' 11 $state $candidate $live $live}
+        Assert-Rejected {Assert-SelfMaintenanceCandidateIdentity $config 'xania/IssuePilot' 11 $state $candidate $live $live $verified}
+        $null=Invoke-Checked git @('-C',$candidate,'config','--worktree','--unset','remote.origin.pushurl')
+        $null=Invoke-Checked git @('-C',$candidate,'config','--worktree','remote.origin.url','https://github.com/xania/Other.git')
+        Assert-Rejected {Get-VerifiedSelfMaintenanceRoot $config 'xania/IssuePilot' 11 $state $candidate $live $live}
+        $null=Invoke-Checked git @('-C',$candidate,'config','--worktree','--unset','remote.origin.url')
+        $nested=Join-Path $candidate 'protected-installation'
+        $null=New-Item -ItemType Directory -Path $nested
+        Assert-Rejected {Assert-SelfMaintenanceLocationBeforeOpen $config 'xania/IssuePilot' 11 $state $candidate $live $nested}
+        Assert-Rejected {Get-VerifiedSelfMaintenanceRoot $config 'xania/IssuePilot' 11 $state $candidate $live $nested}
+        Assert-Rejected {Assert-SelfMaintenanceLocationBeforeOpen $config 'xania/IssuePilot' 11 $state $candidate $nested $live}
+        Assert-Rejected {Get-VerifiedSelfMaintenanceRoot $config 'xania/IssuePilot' 11 $state $candidate $nested $live}
+        Remove-Item -LiteralPath $nested
+        $null=Get-VerifiedSelfMaintenanceRoot $config 'xania/IssuePilot' 11 $state $candidate $live $live
         # Fixture-only sandbox process response; actual sandbox not invoked by CI.
         $cfg=$config;$windowsSandbox='mxc'
         function Get-LocalAgentShell {return 'fixture-shell'}
