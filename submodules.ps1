@@ -359,14 +359,7 @@ function Update-PinnedSubmodules(
                 # snapshot of the already authorized pins, never the live index.
                 Assert-AuthorizedCheckoutIdentity $Tree $identity
                 Assert-GuardedCheckoutPopulation $Tree
-                if ((Get-CheckoutSubmoduleFingerprint $Tree) -cne $fingerprint) {throw 'Submodule declarations or pins changed before materialization.',
-        'Retained dirty or partial submodule checkout.',
-        'Verified submodule update failed; retain candidate.',
-        'Submodule Git configuration could not be verified.',
-        'Submodule metadata overlaps another module.',
-        'Unsupported submodule Git metadata.',
-        'Submodule Git metadata is outside its worktree registration.',
-        'Retained partial submodule initialization.'}
+                if ((Get-CheckoutSubmoduleFingerprint $Tree) -cne $fingerprint) {throw 'Submodule declarations or pins changed before materialization.'}
                 $privateIndex=Join-Path $gitDir ('issuepilot-index-'+[guid]::NewGuid().ToString('N'))
                 if ($env:GIT_INDEX_FILE) {throw 'Unexpected alternate Git index.'}
                 try {
