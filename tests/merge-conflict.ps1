@@ -102,6 +102,11 @@ function Invoke-Codex($Settings,$PromptText,$Sandbox,$OutputFile) {
     $script:agentCalls++
     # Match the actual worker, which creates the log even before launch.
     $null=New-Item -ItemType File -Path "$OutputFile.jsonl"
+    $omitTurn=$script:scenario -in 'cloud-empty-log','cloud-whitespace-log' -or
+        ($script:agentCalls -gt 1 -and $script:scenario -in 'cloud-quota-empty-final','cloud-quota-whitespace-final')
+    if ($omitTurn) {
+        if ($script:scenario -like '*whitespace*') { '   ' | Set-Content -LiteralPath "$OutputFile.jsonl" }
+    } else { '{"type":"turn.started"}' | Add-Content -LiteralPath "$OutputFile.jsonl" }
     $expectedProvider=if ($script:scenario -like 'cloud-*') { 'Codex' } else { 'Ollama' }
     Assert-True ($selectedProvider -eq $expectedProvider) 'Wrong conflict provider'
     if ($expectedProvider -eq 'Ollama') {
@@ -116,7 +121,7 @@ function Invoke-Codex($Settings,$PromptText,$Sandbox,$OutputFile) {
                 # Use the real pause record and wait path in the isolated
                 # test locks directory, not mutable state across mocks.
                 Set-UsagePause ([DateTimeOffset]::UtcNow.ToUnixTimeSeconds()+4)
-            } else {
+            } elseif ($script:scenario -notin 'cloud-quota-empty-final','cloud-quota-whitespace-final','cloud-quota-incomplete-turn-final') {
                 $failedCommand=Get-QuotaVerificationCommand $script:scenario
                 switch -Wildcard ($script:scenario) {
                     'cloud-quota-truncated-*' { '{"type":"item.completed","item":{"type":"command_execution","command":"dotnet test","exit_code":' | Set-Content -LiteralPath "$OutputFile.jsonl" -NoNewline }
@@ -179,6 +184,9 @@ function Invoke-Codex($Settings,$PromptText,$Sandbox,$OutputFile) {
     if ($script:scenario -eq 'human') { 'REVIEW'|Set-Content $OutputFile; return }
     "base and topic"|Set-Content "$worktree/conflict.txt"
     if ($script:scenario -eq 'out-of-scope') { 'bad'|Set-Content "$worktree/unrelated.txt" }
+    if (!$omitTurn -and $script:scenario -notin 'cloud-incomplete-turn','cloud-quota-incomplete-turn-final') {
+        '{"type":"turn.completed"}' | Add-Content -LiteralPath "$OutputFile.jsonl"
+    }
     'COMPLETE'|Set-Content $OutputFile
 }
 function New-Scenario([string]$Scenario) {
@@ -216,17 +224,34 @@ try {
     $priorLog=Join-Path $dir 'type-prior.jsonl'
     '{"type":"item.completed","item":{"type":"command_execution","command":"dotnet test","exit_code":1}}' | Set-Content -LiteralPath $priorLog
     foreach ($value in '[0]','[false]','[[0]]','[]','false','"0"','0.0','null','{"value":0}') {
-        ('{"type":"item.completed","item":{"type":"command_execution","command":"dotnet test","exit_code":'+$value+'}}') |
+        @('{"type":"turn.started"}',('{"type":"item.completed","item":{"type":"command_execution","command":"dotnet test","exit_code":'+$value+'}}'),'{"type":"turn.completed"}') |
             Set-Content -LiteralPath $typeLog
         Assert-True (Test-UnresolvedLocalVerificationFailure @($typeLog) -ExactCommand) "Uninterrupted invalid exit type passed: $value"
         Assert-True (Test-UnresolvedLocalVerificationFailure @($priorLog,$typeLog) -ExactCommand) "Resumed invalid exit type passed: $value"
     }
-    '{"type":"item.completed","item":{"type":"command_execution","command":"dotnet test","exit_code":0}}' | Set-Content -LiteralPath $typeLog
+    @('{"type":"turn.started"}','{"type":"item.completed","item":{"type":"command_execution","command":"dotnet test","exit_code":0}}','{"type":"turn.completed"}') | Set-Content -LiteralPath $typeLog
     Assert-True (!(Test-UnresolvedLocalVerificationFailure @($priorLog,$typeLog) -ExactCommand)) 'Valid integer zero incorrectly blocked'
     '{"type":"item.completed","item":{"type":"command_execution","command":["dotnet test"],"exit_code":0}}' | Set-Content -LiteralPath $typeLog
     Assert-True (Test-UnresolvedLocalVerificationFailure @($priorLog,$typeLog) -ExactCommand) 'Array command incorrectly accepted'
     '[{"type":"item.completed","item":{"type":"command_execution","command":"dotnet test","exit_code":0}}]' | Set-Content -LiteralPath $typeLog
     Assert-True (Test-UnresolvedLocalVerificationFailure @($priorLog,$typeLog) -ExactCommand) 'Array event incorrectly accepted'
+    # COMPLETE is never sufficient without a successful final turn.
+    '{"type":"turn.started"}' | Set-Content -LiteralPath $priorLog
+    foreach ($case in @(
+        @{name='empty';lines=@('')},
+        @{name='whitespace';lines=@('   ')},
+        @{name='start only';lines=@('{"type":"turn.started"}')},
+        @{name='completion without start';lines=@('{"type":"turn.completed"}')},
+        @{name='completed then new turn';lines=@('{"type":"turn.started"}','{"type":"turn.completed"}','{"type":"turn.started"}')},
+        @{name='failed final';lines=@('{"type":"turn.started"}','{"type":"turn.failed"}')},
+        @{name='error after completion';lines=@('{"type":"turn.started"}','{"type":"turn.completed"}','{"type":"error"}')}
+    )) {
+        $case.lines | Set-Content -LiteralPath $typeLog
+        Assert-True (Test-UnresolvedLocalVerificationFailure @($typeLog) -ExactCommand) "Uninterrupted invalid final turn: $($case.name)"
+        Assert-True (Test-UnresolvedLocalVerificationFailure @($priorLog,$typeLog) -ExactCommand) "Resumed invalid final turn: $($case.name)"
+    }
+    @('{"type":"turn.started"}','{"type":"turn.completed"}') | Set-Content -LiteralPath $typeLog
+    Assert-True (!(Test-UnresolvedLocalVerificationFailure @($priorLog,$typeLog) -ExactCommand)) 'Valid completed no-test turn rejected'
     $selectedProvider='Ollama'
     $remote=New-Scenario 'conflict'
     Assert-True ((Get-JobKind $issue $repo) -eq 'merge-conflict') 'Queue did not detect conflict'
@@ -255,7 +280,7 @@ try {
     Assert-True ($script:agentCalls -eq 2 -and $script:status -eq $labels.review) "Quota resume did not publish: $script:humanReason"
     Assert-True ((Invoke-Checked git @('-C',$remote,'show','readypilot/issue-1:conflict.txt')) -eq 'base and topic') 'Quota-resumed content not pushed'
     Assert-True (!(Test-Path (Join-Path $locks "$key.merge-conflict.json"))) 'Successful publication did not clear attempt'
-    foreach ($scenario in 'cloud-quota-unverified','cloud-quota-pwsh-unverified','cloud-quota-pwsh-command-unverified','cloud-quota-pwsh-quoted-unverified','cloud-quota-custom-unverified','cloud-quota-truncated-unverified','cloud-quota-capture-unverified','cloud-quota-missing-unverified','cloud-quota-unfinished-unverified','cloud-quota-malformed-unverified','cloud-quota-bool-unverified','cloud-quota-array-unverified') {
+    foreach ($scenario in 'cloud-quota-unverified','cloud-quota-pwsh-unverified','cloud-quota-pwsh-command-unverified','cloud-quota-pwsh-quoted-unverified','cloud-quota-custom-unverified','cloud-quota-truncated-unverified','cloud-quota-capture-unverified','cloud-quota-missing-unverified','cloud-quota-unfinished-unverified','cloud-quota-malformed-unverified','cloud-quota-bool-unverified','cloud-quota-array-unverified','cloud-quota-empty-final','cloud-quota-whitespace-final','cloud-quota-incomplete-turn-final') {
         $remote=New-Scenario $scenario
         Invoke-MergeConflictRepair
         Assert-True ($script:agentCalls -eq 2 -and $script:status -eq $labels.human) "$scenario previous failed test was lost across quota retries"
@@ -272,7 +297,7 @@ try {
     $remote=New-Scenario 'cloud-clean'
     Invoke-MergeConflictRepair
     Assert-True ($script:agentCalls -eq 0 -and $script:status -eq $labels.review) 'Cloud clean merge invoked model or failed'
-    foreach ($scenario in 'cloud-failed-verification','cloud-null-verification','cloud-bool-verification','cloud-array-verification','cloud-cancelled') {
+    foreach ($scenario in 'cloud-failed-verification','cloud-null-verification','cloud-bool-verification','cloud-array-verification','cloud-empty-log','cloud-whitespace-log','cloud-incomplete-turn','cloud-cancelled') {
         $remote=New-Scenario $scenario
         Invoke-MergeConflictRepair
         Assert-True ($script:agentCalls -eq 1 -and $script:status -eq $labels.human) "$scenario did not stop safely"

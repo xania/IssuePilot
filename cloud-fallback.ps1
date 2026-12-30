@@ -4,6 +4,7 @@ function Test-UnresolvedLocalVerificationFailure([string[]] $Jsonl,[switch]$Exac
     # A resumed conflict cannot identify unknown failures from interrupted
     # output. Require intact evidence and exact re-verification of failures.
     $trackInterruptedCommands=$ExactCommand -and $Jsonl.Count -gt 1
+    $completedFinalTurn=$false
     foreach ($path in $Jsonl) {
         if (!$path -or !(Test-Path -LiteralPath $path)) {
             if ($ExactCommand) { return $true }
@@ -11,6 +12,7 @@ function Test-UnresolvedLocalVerificationFailure([string[]] $Jsonl,[switch]$Exac
         }
         if ($ExactCommand -and (Test-Path -LiteralPath "$path.incomplete")) { return $true }
         $pending = [Collections.Generic.Dictionary[string,string]]::new([StringComparer]::Ordinal)
+        $turnState='none'
         foreach ($line in Get-Content -LiteralPath $path) {
             if ([string]::IsNullOrWhiteSpace($line)) { continue }
             try { $event = $line | ConvertFrom-Json -NoEnumerate -ErrorAction Stop } catch {
@@ -20,6 +22,19 @@ function Test-UnresolvedLocalVerificationFailure([string[]] $Jsonl,[switch]$Exac
             if ($event -isnot [pscustomobject] -or !$event.PSObject.Properties['type'] -or $event.type -isnot [string]) {
                 if ($ExactCommand) { return $true }
                 continue
+            }
+            if ($ExactCommand) {
+                # File existence is not proof of a completed Codex turn.
+                # A subsequent started/failed turn invalidates completion.
+                switch -CaseSensitive ($event.type) {
+                    'turn.started' { $turnState='started' }
+                    'turn.completed' {
+                        if ($turnState -cne 'started') { return $true }
+                        $turnState='completed'
+                    }
+                    'turn.failed' { $turnState='failed' }
+                    'error' { if ($turnState -ceq 'completed') { $turnState='failed' } }
+                }
             }
             if ($event.type -notin 'item.started','item.completed') { continue }
             if (!$event.PSObject.Properties['item'] -or $event.item -isnot [pscustomobject] -or !$event.item.PSObject.Properties['type'] -or $event.item.type -isnot [string]) {
@@ -69,8 +84,9 @@ function Test-UnresolvedLocalVerificationFailure([string[]] $Jsonl,[switch]$Exac
         # A started command without completion may have been killed. Its
         # exact command remains unresolved until a later successful rerun.
         foreach ($command in $pending.Values) { $verifications[$command]=$false }
+        $completedFinalTurn=$turnState -ceq 'completed'
     }
-    return ($verifications.Values -contains $false)
+    return (($ExactCommand -and !$completedFinalTurn) -or ($verifications.Values -contains $false))
 }
 
 # Recognize tool/OS diagnostics, not ordinary authorization-test assertions.
