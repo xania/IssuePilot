@@ -610,7 +610,7 @@ try {
         $worktree=$null
         $failure.Exception.Message | Set-Content -LiteralPath (Join-Path $locks "$key.integration-hold") -ErrorAction Stop
         try { Complete-AgentHandoffs 'blocked' } catch { Write-LocalCleanupWarning 'Could not flag integration handoff.' }
-        Request-Human (Get-SubmodulePublicReason $failure)
+        Request-Human (Get-SubmodulePublicReason $failure $repo $branch)
         return
     }
     # Every failed writable attempt must pass the same candidate identity gate

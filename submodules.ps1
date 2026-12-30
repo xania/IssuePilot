@@ -107,6 +107,30 @@ function ConvertFrom-SubmoduleDeclarations([string]$Raw) {
     }
 }
 
+function New-SubmoduleProofFailure([string]$Pin,$Failure) {
+    if ($Failure.Exception.Data.Contains('issuepilot-submodule-public')) {return $Failure.Exception}
+    $reason='Submodule source or commit-range provenance could not be verified.'
+    if ($Failure.Exception.Message -cmatch '^Unverified or foreign submodule commit [a-f0-9]{40}\.$') {
+        $reason=$Failure.Exception.Message
+    } elseif ($Failure.Exception.Message -cin @(
+        'Foreign submodule source.',
+        'Submodule owner policy is absent or invalid.',
+        'Unsupported submodule source or pin. Use canonical GitHub HTTPS.',
+        'Submodule default branch changed during authorization.',
+        'Submodule ownership or default branch changed during authorization.',
+        'Submodule repository owner or default branch could not be verified.',
+        'Incomplete submodule commit range metadata.',
+        'Incomplete submodule commit range pagination.',
+        'Incomplete immutable submodule tree.',
+        'Remote submodule declaration evidence is invalid.',
+        'Submodule source requires repository-specific approval.'
+    )) { $reason=$Failure.Exception.Message }
+    $safePin=if($Pin -cmatch '^[a-f0-9]{40,64}$'){$Pin}else{'unknown'}
+    $exception=[InvalidOperationException]::new("Submodule pin ${safePin}: $reason",$Failure.Exception)
+    $exception.Data['issuepilot-submodule-infrastructure']=$true
+    $exception.Data['issuepilot-submodule-public']=$exception.Message
+    return $exception
+}
 function Get-SubmoduleSource($Pin,[object[]]$Declarations,[string[]]$ApprovedUrls,[switch]$LocalFixture) {
     Assert-SafeSubmodulePath $Pin.Path
     $paths=@($Declarations | Where-Object { $_.Key -ceq 'path' -and $_.Value -ieq $Pin.Path })
@@ -133,7 +157,7 @@ function Get-CommitSubmoduleSources([string]$Tree,[string]$Head,[string[]]$Appro
     $raw=Invoke-NativeCaptured git ($git+@('config','--no-includes','--blob',"${Head}:.gitmodules",'--null','--get-regexp','^submodule\..*\.(path|url)$'))
     if ($raw.exitCode){throw 'Committed submodule declarations could not be read.'}
     $declarations=@(ConvertFrom-SubmoduleDeclarations $raw.output)
-    foreach($pin in $pins){Get-SubmoduleSource $pin $declarations $ApprovedUrls -LocalFixture:$LocalFixture}
+    foreach($pin in $pins){try {Get-SubmoduleSource $pin $declarations $ApprovedUrls -LocalFixture:$LocalFixture} catch {throw (New-SubmoduleProofFailure $pin.Commit $_)}}
 }
 # Inspect verified remote trees through immutable GitHub object metadata;
 # no candidate-controlled files, hooks, filters or checkout are used.
@@ -163,19 +187,23 @@ function Assert-RemoteSubmoduleChildren($Snapshot,$Owner,[int]$Depth=0,[scriptbl
         $declarations=@(ConvertFrom-SubmoduleDeclarations $raw.output)
     } finally {[IO.File]::Delete($temp)}
     foreach($pin in $pins){
-        $source=Get-SubmoduleSource $pin $declarations @()
-        $child=& $ReadSnapshot $source.Url $source.Commit $Owner
-        Assert-RemoteSubmoduleChildren $child $Owner ($Depth+1) $ReadMetadata $ReadSnapshot
+        try {
+            $source=Get-SubmoduleSource $pin $declarations @()
+            $child=& $ReadSnapshot $source.Url $source.Commit $Owner
+            Assert-RemoteSubmoduleChildren $child $Owner ($Depth+1) $ReadMetadata $ReadSnapshot
+        } catch {throw (New-SubmoduleProofFailure $pin.Commit $_)}
     }
 }
 function Assert-SubmoduleCommitSources([string]$Tree,[string]$Head,$Config) {
     try {
         $owner=if ($Config -and $Config.PSObject.Properties['submoduleOwner']) {$Config.submoduleOwner}
         foreach($source in @(Get-CommitSubmoduleSources $Tree $Head)){
-            $snapshot=Get-VerifiedSubmoduleSnapshot $source.Url $source.Commit $owner
-            Assert-RemoteSubmoduleChildren $snapshot $owner
+            try {
+                $snapshot=Get-VerifiedSubmoduleSnapshot $source.Url $source.Commit $owner
+                Assert-RemoteSubmoduleChildren $snapshot $owner
+            } catch {throw (New-SubmoduleProofFailure $source.Commit $_)}
         }
-    } catch {throw (New-GuardedCheckoutFailure $_)}
+    } catch {throw (New-SubmoduleProofFailure $Head $_)}
 }
 function Assert-SubmoduleGitConfig([string[]]$Git) {
     # The worker supplies hooksPath, disables recursion and leaves LFS filters
@@ -267,11 +295,7 @@ function Update-PinnedSubmodules(
         $snapshot=$null
         if (!$LocalFixture -and !$LocalRecheck) {
             try { $snapshot=Get-VerifiedSubmoduleSnapshot $url $pin.Commit $Owner } catch {
-                $reason='Submodule source or commit-range provenance could not be verified.'
-                if ($_.Exception.Message -cmatch '^Unverified or foreign submodule commit [a-f0-9]{40}\.$') {$reason=$_.Exception.Message}
-                $failure=[InvalidOperationException]::new("Submodule pin $($pin.Commit): $reason",$_.Exception)
-                $failure.Data['issuepilot-submodule-public']=$failure.Message
-                throw $failure
+                throw (New-SubmoduleProofFailure $pin.Commit $_)
             }
         }
         $child=Join-Path $Tree $pin.Path
@@ -303,8 +327,8 @@ function Update-PinnedSubmodules(
             Assert-RetainedSubmodule $child $childGit $childIdentity $current $pin.Commit $url
         } else {Assert-FreshSubmoduleDestination $child $metadata}
 
-        if (!$LocalFixture -and !$LocalRecheck) { $before=Get-VerifiedSubmoduleSnapshot $url $pin.Commit $Owner; if ($before.Base -cne $snapshot.Base -or $before.Default -cne $snapshot.Default -or $before.Repository -cne $snapshot.Repository -or $before.RepositoryId -ne $snapshot.RepositoryId) {throw 'Submodule authorization changed before checkout.'} }
-        if (!$LocalFixture -and !$VerifyOnly -and $current -cne $pin.Commit) {Assert-RemoteSubmoduleChildren $before $Owner}
+        if (!$LocalFixture -and !$LocalRecheck) { try {$before=Get-VerifiedSubmoduleSnapshot $url $pin.Commit $Owner} catch {throw (New-SubmoduleProofFailure $pin.Commit $_)}; if ($before.Base -cne $snapshot.Base -or $before.Default -cne $snapshot.Default -or $before.Repository -cne $snapshot.Repository -or $before.RepositoryId -ne $snapshot.RepositoryId) {throw 'Submodule authorization changed before checkout.'} }
+        if (!$LocalFixture -and !$VerifyOnly -and $current -cne $pin.Commit) {try {Assert-RemoteSubmoduleChildren $before $Owner} catch {throw (New-SubmoduleProofFailure $pin.Commit $_)}}
         Assert-AuthorizedCheckoutIdentity $Tree $identity
         Assert-GuardedCheckoutPopulation $Tree
         if ((Get-CheckoutSubmoduleFingerprint $Tree) -cne $fingerprint) {throw 'Submodule declarations or pins changed before checkout.'}
@@ -346,7 +370,7 @@ function Update-PinnedSubmodules(
         }
         Update-PinnedSubmodules $child $ApprovedUrls $pin.Commit -VerifyOnly:$VerifyOnly -LocalFixture:$LocalFixture -Owner $Owner -LocalRecheck:$LocalRecheck -Nested -VerifiedIdentities $VerifiedIdentities
         if (!$LocalFixture -and !$LocalRecheck) {
-            $checked=Get-VerifiedSubmoduleSnapshot $url $pin.Commit $Owner
+            try {$checked=Get-VerifiedSubmoduleSnapshot $url $pin.Commit $Owner} catch {throw (New-SubmoduleProofFailure $pin.Commit $_)}
             if ($checked.Base -cne $snapshot.Base -or $checked.Default -cne $snapshot.Default -or $checked.Repository -cne $snapshot.Repository -or $checked.RepositoryId -ne $snapshot.RepositoryId) {
                 throw 'Submodule authorization changed before handover.'
             }
@@ -382,11 +406,14 @@ function Test-SubmoduleInfrastructureError($Failure) {
     return $Failure.Exception.Data.Contains('issuepilot-submodule-infrastructure')
 }
 
-function Get-SubmodulePublicReason($Failure) {
-    if ($Failure.Exception.Data.Contains('issuepilot-submodule-public')) {
-        return [string]$Failure.Exception.Data['issuepilot-submodule-public']
+function Get-SubmodulePublicReason($Failure,[string]$Repository,[string]$Branch) {
+    $reason=if ($Failure.Exception.Data.Contains('issuepilot-submodule-public')) {
+        [string]$Failure.Exception.Data['issuepilot-submodule-public']
+    } else {'Submodule preparation stopped; inspect the retained candidate.'}
+    if($Repository -cmatch '^[A-Za-z0-9_.-]{1,100}/[A-Za-z0-9_.-]{1,100}$' -and $Branch -cmatch '^readypilot/issue-[0-9]{1,12}$'){
+        return "Repository $Repository; branch $Branch. $reason"
     }
-    return 'Submodule preparation stopped; inspect the retained candidate.'
+    return $reason
 }
 # Enumerate only registrations already verified by Prepare-WorktreeSubmodules.
 function Get-VerifiedSubmoduleRoots([string]$Tree,[string]$Head) {

@@ -50,7 +50,11 @@ try {
     $foreignHead=G @('-C',$foreign,'rev-parse','HEAD')
     $bad=Join-Path $root 'foreign-candidate'
     $held=$false
-    try {New-GuardedWorktree $foreign $bad $foreignHead $cfg @('--detach',$bad,$foreignHead)}catch{$held=Test-SubmoduleInfrastructureError $_}
+    try {New-GuardedWorktree $foreign $bad $foreignHead $cfg @('--detach',$bad,$foreignHead)}catch{
+        $held=Test-SubmoduleInfrastructureError $_
+        $public=Get-SubmodulePublicReason $_ 'fixture/project' 'readypilot/issue-27'
+        if($public -notlike "*fixture/project*readypilot/issue-27*$second*" -or $public -match 'https://|foreign/dependency'){throw 'Public hold context missing or unsafe'}
+    }
     if(!$held -or (Test-Path -LiteralPath $bad)){throw 'Foreign source was not rejected before worktree registration'}
     # A pinned child may change during verification adapter resolution. The
     # saved checkout authorization must stop the actual process before launch.

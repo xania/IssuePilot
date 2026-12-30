@@ -248,7 +248,7 @@ function Invoke-HybridAutoMerge([string]$Sha,[string]$BaseSha,[switch]$Wait) {
             } catch {
                 if (Test-SubmoduleInfrastructureError $_) {
                     $_.Exception.Message | Set-Content -LiteralPath (Join-Path $locks "$key.integration-hold") -ErrorAction Stop
-                    Request-Human (Get-SubmodulePublicReason $_); return
+                    Request-Human (Get-SubmodulePublicReason $_ $repo $branch); return
                 }
                 Add-Content -LiteralPath $script:LogFile -Value "Automatic merge not confirmed: $_"
                 Request-Human "Automatic merge could not be confirmed for $($pr.url). Check GitHub and required branch rules."

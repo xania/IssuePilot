@@ -66,7 +66,7 @@ function Invoke-ErrorTriage {
     } catch {
         if (Test-SubmoduleInfrastructureError $_) {
             $_.Exception.Message | Set-Content -LiteralPath (Join-Path $locks "$key.integration-hold") -ErrorAction Stop
-            Request-Human (Get-SubmodulePublicReason $_)
+            Request-Human (Get-SubmodulePublicReason $_ $repo $branch)
             return
         }
         Add-Content -LiteralPath $script:LogFile -Value "Error triage inspection checkout unavailable: $_"
@@ -113,7 +113,7 @@ For HUMAN_REVIEW give a short public-safe explanation of the specific action the
         if(Test-SubmoduleInfrastructureError $_){
             $checkoutReady=$false
             $_.Exception.Message | Set-Content -LiteralPath (Join-Path $locks "$key.integration-hold") -ErrorAction Stop
-            Request-Human (Get-SubmodulePublicReason $_); return
+            Request-Human (Get-SubmodulePublicReason $_ $repo $branch); return
         }
         Add-Content -LiteralPath $script:LogFile -Value "Cloud error triage failed: $_"
         Request-Human 'Cloud error triage could not complete. Check the local triage report and logs before retrying.'
