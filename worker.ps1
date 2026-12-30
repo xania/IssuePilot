@@ -296,11 +296,20 @@ try {
     }
     if (!$base -or $base.StartsWith('-')) { throw 'Invalid base branch.' }
     $null = Invoke-Checked git @('check-ref-format','--branch',$base)
-    $local = Sync-Repository
-    $baseSha = Invoke-Checked git @('-C',$local,'rev-parse',"refs/remotes/origin/$base")
+    $selfMaintenance=($kind -notin 'review','cloud-review') -and (Test-SelfMaintenanceEnabled $cfg $repo)
+    try {
+        if ($selfMaintenance) { $local=Sync-Repository -SelfMaintenance }
+        else { $local=Sync-Repository }
+        $baseSha = Invoke-Checked git @('-C',$local,'rev-parse',"refs/remotes/origin/$base")
+        if ($kind -notin 'review','cloud-review') {
+            $commonDir = Invoke-Checked git @('-C',$local,'rev-parse','--path-format=absolute','--git-common-dir')
+        }
+    } catch {
+        if ($selfMaintenance) {throw (New-SelfMaintenanceIsolationError)}
+        throw
+    }
     if ($kind -notin 'review','cloud-review') {
-        $commonDir = Invoke-Checked git @('-C',$local,'rev-parse','--path-format=absolute','--git-common-dir')
-        if (Test-SelfMaintenanceEnabled $cfg $repo) {
+        if ($selfMaintenance) {
             # Assign the cleanup target only after all pre-open and post-open verification succeeds.
             $selfMaintenanceRoot=Open-VerifiedSelfMaintenanceWorktree $cfg $repo $n $state $managedPath $local $PSScriptRoot $branch
             $worktree=$selfMaintenanceRoot

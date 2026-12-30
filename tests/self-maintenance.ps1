@@ -64,6 +64,48 @@ try {
         $null=Invoke-Checked git @('-C',$live,'remote','set-url','origin','https://github.com/xania/Other.git')
         Assert-Rejected {Get-VerifiedSelfMaintenanceRoot $config 'xania/IssuePilot' 11 $state $candidate $live $live}
         $null=Invoke-Checked git @('-C',$live,'remote','set-url','origin','https://github.com/xania/IssuePilot.git')
+        # Real nested normal repository and linked worktree markers must both
+        # be rejected by the root check and the pre-open path.
+        $nestedRepo=Join-Path $candidate 'unrelated-repository'
+        $null=New-Item -ItemType Directory -Path $nestedRepo
+        $null=Invoke-Checked git @('-C',$nestedRepo,'init')
+        Assert-Rejected {Assert-SelfMaintenanceLocationBeforeOpen $config 'xania/IssuePilot' 11 $state $candidate $live $live}
+        Assert-Rejected {Get-VerifiedSelfMaintenanceRoot $config 'xania/IssuePilot' 11 $state $candidate $live $live}
+        Assert-Rejected {Assert-SelfMaintenanceAgentPreflight $config 'xania/IssuePilot' 11 $state $candidate $live $live $verified $run 'Codex'}
+        $nestedResolved=[IO.Path]::GetFullPath($nestedRepo)
+        if(!$nestedResolved.StartsWith($candidate+[IO.Path]::DirectorySeparatorChar,[StringComparison]::OrdinalIgnoreCase)){throw 'Invalid fixture cleanup'}
+        Remove-Item -LiteralPath $nestedResolved -Recurse -Force
+        $nestedTree=Join-Path $candidate 'unrelated-linked-tree'
+        $null=Invoke-Checked git @('-C',$live,'worktree','add','--detach',$nestedTree,'HEAD')
+        Assert-Rejected {Assert-SelfMaintenanceLocationBeforeOpen $config 'xania/IssuePilot' 11 $state $candidate $live $live}
+        Assert-Rejected {Get-VerifiedSelfMaintenanceRoot $config 'xania/IssuePilot' 11 $state $candidate $live $live}
+        Assert-Rejected {Assert-SelfMaintenanceAgentPreflight $config 'xania/IssuePilot' 11 $state $candidate $live $live $verified $run 'Ollama'}
+        $null=Invoke-Checked git @('-C',$live,'worktree','remove',$nestedTree)
+        # Use the real preparation function with a wrong effective origin,
+        # recording any unexpected fetch without making network calls.
+        & {
+            $repo='xania/IssuePilot';$n=11;$cfg=$config;$managedPath=$candidate;$base='main'
+            function Test-Cancellation {}
+            function Get-Key($Name,$Number){'fixture-lock'}
+            function Enter-Lock($Key){[IO.MemoryStream]::new()}
+            function Resolve-Checkout {return $live}
+            function Invoke-Checked($Command,$Arguments) {
+                if ('fetch' -in $Arguments) {'network-forbidden'|Set-Content (Join-Path $run 'fetch-invoked');throw 'Unexpected network call'}
+                $result=@(& git @Arguments); if($LASTEXITCODE){throw 'Fixture Git command failed'}; return ($result -join [Environment]::NewLine)
+            }
+            $null=Invoke-Checked git @('-C',$live,'remote','set-url','origin','https://github.com/xania/Other.git')
+            try {
+                $held=$false
+                try {Sync-Repository -SelfMaintenance|Out-Null} catch {if(!(Test-SelfMaintenanceIsolationError $_)){throw};$held=$true}
+                if(!$held -or (Test-Path (Join-Path $run 'fetch-invoked'))){throw 'Unsafe checkout preparation triggered a fetch or an untagged error'}
+            } finally {$null=Invoke-Checked git @('-C',$live,'remote','set-url','origin','https://github.com/xania/IssuePilot.git')}
+            $null=Invoke-Checked git @('-C',$live,'remote','set-url','--push','origin','https://github.com/xania/Other.git')
+            try {
+                $held=$false
+                try {Sync-Repository -SelfMaintenance|Out-Null} catch {if(!(Test-SelfMaintenanceIsolationError $_)){throw};$held=$true}
+                if(!$held -or (Test-Path (Join-Path $run 'fetch-invoked'))){throw 'Unsafe push destination was not terminal before fetch'}
+            } finally {$null=Invoke-Checked git @('-C',$live,'config','--unset','remote.origin.pushurl')}
+        }
         # Worktree-local config can rewrite a push independently of the common
         # checkout. Never make a network call: test only effective URL resolution.
         $null=Invoke-Checked git @('-C',$live,'config','extensions.worktreeConfig','true')

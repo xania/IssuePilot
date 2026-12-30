@@ -181,6 +181,7 @@ function Assert-PushDestination([string]$Path,[string]$Repository) {
 }
 
 function Sync-Repository {
+    param([switch]$SelfMaintenance)
     $lock = $null
     while (!$lock) {
         Test-Cancellation
@@ -189,9 +190,16 @@ function Sync-Repository {
     }
     try {
         $path = Resolve-Checkout
-        Assert-PushDestination $path $repo
+        if ($SelfMaintenance) {
+            # Validate retained worktree paths, nested repositories and effective
+            # remotes before even the repository fetch. No model has been started.
+            Assert-SelfMaintenanceLocationBeforeOpen $cfg $repo $n $state $managedPath $path $PSScriptRoot
+        } else { Assert-PushDestination $path $repo }
         $null = Invoke-Checked git @('-C',$path,'fetch','--no-tags','origin',"refs/heads/${base}:refs/remotes/origin/$base")
         return $path
+    } catch {
+        if ($SelfMaintenance) {throw (New-SelfMaintenanceIsolationError)}
+        throw
     } finally { $lock.Dispose() }
 }
 
@@ -229,9 +237,13 @@ function Get-PlainAbsolutePath([string]$Path) {
     }
     return $full
 }
-function Assert-PlainCandidateTree([string]$Path) {
+function Assert-PlainCandidateTree([string]$Path,[switch]$CandidateRoot) {
     foreach ($entry in (Get-ChildItem -LiteralPath $Path -Force -ErrorAction Stop)) {
         if (($entry.Attributes -band [IO.FileAttributes]::ReparsePoint) -or $entry.LinkType) { throw 'Linked candidate entry.' }
+        if ($entry.Name -ieq '.git') {
+            if (!$CandidateRoot -or $entry.PSIsContainer) {throw 'Nested Git repository or linked worktree is outside self-maintenance scope.'}
+            continue
+        }
         if ($entry.PSIsContainer) { Assert-PlainCandidateTree $entry.FullName }
     }
 }
@@ -274,7 +286,7 @@ function Get-VerifiedSelfMaintenanceRoot($Config,[string]$Repository,[int]$Issue
     if ($top -cne $rootPath -or $candidateCommon -cne $checkoutCommon -or $head -cnotin 'HEAD',"readypilot/issue-$IssueNumber") { throw 'Candidate Git identity is not verified.' }
     Assert-SelfMaintenanceRemote $checkoutPath $Repository
     Assert-SelfMaintenanceRemote $rootPath $Repository
-    Assert-PlainCandidateTree $rootPath
+    Assert-PlainCandidateTree $rootPath -CandidateRoot
     return $rootPath
 }
 function Get-SelfMaintenanceSourcePolicy([string]$Root) {
