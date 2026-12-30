@@ -226,15 +226,23 @@ try {
     foreach ($value in '[0]','[false]','[[0]]','[]','false','"0"','0.0','null','{"value":0}') {
         @('{"type":"turn.started"}',('{"type":"item.completed","item":{"type":"command_execution","command":"dotnet test","exit_code":'+$value+'}}'),'{"type":"turn.completed"}') |
             Set-Content -LiteralPath $typeLog
-        Assert-True (Test-UnresolvedLocalVerificationFailure @($typeLog) -ExactCommand) "Uninterrupted invalid exit type passed: $value"
-        Assert-True (Test-UnresolvedLocalVerificationFailure @($priorLog,$typeLog) -ExactCommand) "Resumed invalid exit type passed: $value"
+        Assert-True (Test-UnresolvedConflictVerificationFailure @($typeLog)) "Uninterrupted invalid exit type passed: $value"
+        Assert-True (Test-UnresolvedConflictVerificationFailure @($priorLog,$typeLog)) "Resumed invalid exit type passed: $value"
     }
     @('{"type":"turn.started"}','{"type":"item.completed","item":{"type":"command_execution","command":"dotnet test","exit_code":0}}','{"type":"turn.completed"}') | Set-Content -LiteralPath $typeLog
-    Assert-True (!(Test-UnresolvedLocalVerificationFailure @($priorLog,$typeLog) -ExactCommand)) 'Valid integer zero incorrectly blocked'
-    '{"type":"item.completed","item":{"type":"command_execution","command":["dotnet test"],"exit_code":0}}' | Set-Content -LiteralPath $typeLog
-    Assert-True (Test-UnresolvedLocalVerificationFailure @($priorLog,$typeLog) -ExactCommand) 'Array command incorrectly accepted'
-    '[{"type":"item.completed","item":{"type":"command_execution","command":"dotnet test","exit_code":0}}]' | Set-Content -LiteralPath $typeLog
-    Assert-True (Test-UnresolvedLocalVerificationFailure @($priorLog,$typeLog) -ExactCommand) 'Array event incorrectly accepted'
+    Assert-True (!(Test-UnresolvedConflictVerificationFailure @($priorLog,$typeLog))) 'Valid integer zero incorrectly blocked'
+    @('{"type":"turn.started"}','{"type":"item.completed","item":{"type":"command_execution","command":["dotnet test"],"exit_code":0}}','{"type":"turn.completed"}') | Set-Content -LiteralPath $typeLog
+    Assert-True (Test-UnresolvedConflictVerificationFailure @($priorLog,$typeLog)) 'Array command incorrectly accepted'
+    @('{"type":"turn.started"}','[{"type":"item.completed","item":{"type":"command_execution","command":"dotnet test","exit_code":0}}]','{"type":"turn.completed"}') | Set-Content -LiteralPath $typeLog
+    Assert-True (Test-UnresolvedConflictVerificationFailure @($priorLog,$typeLog)) 'Array event incorrectly accepted'
+    # Ordinary fallback must not interpret missing exit evidence as a
+    # substantive code error, unlike the strict conflict publication gate.
+    $ordinaryReport=Join-Path $dir 'ordinary-report.txt'
+    'COMPLETE' | Set-Content -LiteralPath $ordinaryReport
+    @('{"type":"turn.started"}','{"type":"item.completed","item":{"type":"command_execution","command":"dotnet test"}}','{"type":"turn.completed"}') |
+        Set-Content -LiteralPath "$ordinaryReport.jsonl"
+    Assert-True ((Get-ImplementationFallbackReason $ordinaryReport '') -ceq 'unknown-incomplete') 'Missing ordinary exit code caused paid fallback eligibility'
+    Assert-True (Test-UnresolvedConflictVerificationFailure @("$ordinaryReport.jsonl")) 'Missing conflict exit code incorrectly accepted'
     # COMPLETE is never sufficient without a successful final turn.
     '{"type":"turn.started"}' | Set-Content -LiteralPath $priorLog
     foreach ($case in @(
@@ -247,11 +255,11 @@ try {
         @{name='error after completion';lines=@('{"type":"turn.started"}','{"type":"turn.completed"}','{"type":"error"}')}
     )) {
         $case.lines | Set-Content -LiteralPath $typeLog
-        Assert-True (Test-UnresolvedLocalVerificationFailure @($typeLog) -ExactCommand) "Uninterrupted invalid final turn: $($case.name)"
-        Assert-True (Test-UnresolvedLocalVerificationFailure @($priorLog,$typeLog) -ExactCommand) "Resumed invalid final turn: $($case.name)"
+        Assert-True (Test-UnresolvedConflictVerificationFailure @($typeLog)) "Uninterrupted invalid final turn: $($case.name)"
+        Assert-True (Test-UnresolvedConflictVerificationFailure @($priorLog,$typeLog)) "Resumed invalid final turn: $($case.name)"
     }
     @('{"type":"turn.started"}','{"type":"turn.completed"}') | Set-Content -LiteralPath $typeLog
-    Assert-True (!(Test-UnresolvedLocalVerificationFailure @($priorLog,$typeLog) -ExactCommand)) 'Valid completed no-test turn rejected'
+    Assert-True (!(Test-UnresolvedConflictVerificationFailure @($priorLog,$typeLog))) 'Valid completed no-test turn rejected'
     $selectedProvider='Ollama'
     $remote=New-Scenario 'conflict'
     Assert-True ((Get-JobKind $issue $repo) -eq 'merge-conflict') 'Queue did not detect conflict'
