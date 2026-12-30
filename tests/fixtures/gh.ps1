@@ -7,7 +7,7 @@ function Get-Sample([int]$id) {
 }
 function Read-FixturePR($Id) {
     $p=Get-Content "$dir/pr$Id" -Raw | ConvertFrom-Json
-    if ($Id -in '15','17','32') {
+    if ($Id -in '15','17','32','33') {
         $head = & $env:REAL_GIT -C "$dir/remote" rev-parse "refs/heads/$($p.headRefName)"
         $p.headRefOid=$head
         $p | Add-Member -NotePropertyName baseRefOid -NotePropertyValue (& $env:REAL_GIT -C "$dir/remote" merge-base refs/heads/main $head) -Force
@@ -83,7 +83,15 @@ elseif ($args[0] -eq 'issue') {
 } elseif ($args[0] -eq 'pr') {
     $id = $args[2] -replace '^(?:pr|https://github.com/fixture/project/pull/)',''
     if ($args[1] -eq 'checks') {
-        if ($id -notin '15','17') {throw 'Unexpected checks fixture'}
+        if ($id -notin '15','17','33') {throw 'Unexpected checks fixture'}
+        if ($id -eq '33'){
+            $status=Get-Content "$dir/checks33"
+            if($status -eq 'pending'){
+                if((Get-Content "$dir/33") -eq 'agent-approved'){'pending after approval'|Add-Content "$dir/pending33"}
+                '[{"bucket":"pending","name":"tests","state":"IN_PROGRESS","workflow":"CI"}]'
+                exit 8
+            }
+        }
         if ($args -contains '--required') { (Read-FixturePR $id).headRefOid | Add-Content "$dir/required$id" }
         '[{"bucket":"pass","name":"tests","state":"SUCCESS","workflow":"CI"}]'
     } elseif ($args[1] -eq 'ready') {

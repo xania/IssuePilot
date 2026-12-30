@@ -75,6 +75,8 @@ directory listings, repeated reads and broad scans. Stop when you have enough ev
 Report ordinary actionable defects as CHANGES_REQUESTED. Report confirmed hard-rule violations,
 unapproved exceptions, missing runtime verification or an unavailable dependency as HUMAN_REVIEW,
 with the exact human decision or manual check needed.
+Pending GitHub CI alone is not missing implementation evidence or a review defect.
+The dispatcher separately verifies required and all CI on the exact head before merge.
 Never claim a test passed unless independently verified evidence was provided.
 Return the required verdict and concise review; do not keep exploring to resolve an
 infrastructure blocker.

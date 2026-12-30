@@ -14,6 +14,7 @@ if (Test-JobCapacity 'repair' @('implement','triage') 'Ollama' 1 3) {throw 'Conc
 if (!(Test-JobCapacity 'repair' @('triage','cloud-review','triage') 'Ollama' 1 3)) {throw 'Cloud work blocked local repair'}
 if (Test-JobCapacity 'implement' @('repair') 'Codex' 5 3) {throw 'Provider override allowed a second implementation'}
 if (!(Test-JobCapacity 'review' @('implement') 'Codex' 5 3)) {throw 'Independent cloud review blocked'}
+if(!(Test-JobCapacity 'ci-gate' @('implement') 'Codex' 1 3) -or !(Test-JobCapacity 'implement' @('ci-gate') 'Codex' 1 3) -or (Test-JobCapacity 'ci-gate' @('ci-gate') 'Codex' 1 3)){throw 'Status-only gate consumes a model slot or duplicates itself'}
 $locks=(New-Item -ItemType Directory -Path (Join-Path ([IO.Path]::GetTempPath()) ('issuepilot-capacity-'+[guid]::NewGuid().ToString('N')))).FullName
 $one=$null;$two=$null
 try {

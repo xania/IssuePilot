@@ -35,6 +35,19 @@ if ($prompt -notmatch 'Diagnose failed approved issue') {
     }
 }
 
+if ($id -eq '33') {
+    if ($args -contains 'read-only') {
+        if((Get-Content "$env:FIXTURE/checks33") -cne 'pending'){throw 'Review did not start while CI was pending'}
+        if($prompt -notmatch 'CI required checks: pending' -or $prompt -notmatch 'Pending or not-yet-reported GitHub CI alone'){throw 'Review lacks independent CI semantics'}
+        'review'|Add-Content "$env:FIXTURE/codex33"
+        'APPROVED','Independent code review; CI is running.'|Set-Content $file
+    } else {
+        'implementation'|Add-Content "$env:FIXTURE/codex33"
+        'fixture implementation'|Set-Content 'file33'
+        'COMPLETE'|Set-Content $file
+    }
+    exit 0
+}
 if ($id -eq '32') {
     if($prompt -match 'Resolve ONLY'){
         'combined fixture'|Set-Content 'conflict32.txt'
