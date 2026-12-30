@@ -68,6 +68,14 @@ function gh {
     return '[{"bucket":"pass","name":"tests","state":"SUCCESS"}]'
 }
 function Invoke-Checked($File,$Arguments) {
+    if($File -eq 'gh' -and $Arguments[0] -eq 'api' -and $Arguments[1] -match '/commits/([^/]+)/(check-runs|status)\?'){
+        $sha=$Matches[1];$endpoint=$Matches[2]
+        if($endpoint -eq 'check-runs'){
+            $evidenceSha=if($key -eq 'stale-ci-evidence'){'previous-head'}else{$sha}
+            return @{name='tests';head_sha=$evidenceSha;status='completed';conclusion='success'}|ConvertTo-Json -Compress
+        }
+        return @{sha=$sha;statuses=@()}|ConvertTo-Json -Compress
+    }
     if ($File -eq 'git' -and '--name-status' -in $Arguments) { return 'M src/File.cs' }
     if ($File -ne 'gh') { throw 'Unexpected mock command' }
     switch ($Arguments[1]) {
@@ -388,6 +396,12 @@ try {
     $checks='passed'
     Invoke-HybridAutoMerge 'head' 'base' -Wait
     if($merges -ne 1 -or ($calls -join ',') -ne 'Codex/read-only'){throw 'CI status required another paid review'}
+
+    Reset-Test 'stale-ci-evidence';$checks='passed'
+    Invoke-HybridReview ("Review fixture." + [Environment]::NewLine + (Get-CodingStandards)) 'head' 'base' -CloudOnly
+    if($merges -or $disposition -ne 'agent-approved'){throw 'Stale CI evidence permitted merge or discarded code review'}
+    Invoke-HybridAutoMerge 'head' 'base' -Wait
+    if($merges -or $disposition -ne 'human-review' -or ($calls -join ',') -ne 'Codex/read-only'){throw 'Stale check evidence permitted merge or another reviewer'}
     Reset-Test 'pending-ci-failure';$checks='pending'
     Invoke-HybridReview ("Review fixture." + [Environment]::NewLine + (Get-CodingStandards)) 'head' 'base' -CloudOnly
     $checks='failed';Invoke-HybridAutoMerge 'head' 'base' -Wait

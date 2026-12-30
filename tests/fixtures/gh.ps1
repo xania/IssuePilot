@@ -21,6 +21,13 @@ function Read-FixturePR($Id) {
     return $p
 }
 if ($args[0] -eq 'api') {
+    if($args[1] -cmatch '^repos/fixture/project/commits/([a-f0-9]{40})/(check-runs|status)\?'){
+        $sha=$Matches[1];$endpoint=$Matches[2]
+        if($endpoint -eq 'check-runs'){@{name='tests';head_sha=$sha;status='completed';conclusion='success'}|ConvertTo-Json -Compress}
+        else {@{sha=$sha;statuses=@()}|ConvertTo-Json -Compress}
+        exit 0
+    }
+
     if ($args[1] -cmatch '^repos/fixture/project/compare/([a-f0-9]{40})\.\.\.([a-f0-9]{40})\?') {
         $base=$Matches[1]; $head=$Matches[2]
         $behind=[int](& $env:REAL_GIT -C "$dir/remote" rev-list --count "$head..$base")
