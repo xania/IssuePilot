@@ -19,6 +19,66 @@ function Test-UnresolvedLocalVerificationFailure([string] $Jsonl) {
     return ($verifications.Values -contains $false)
 }
 
+# Deliberately separate from the ordinary fallback classifier. Conflict
+# publication requires intact evidence and exact successful re-verification.
+function Test-UnresolvedConflictVerificationFailure([string[]] $Jsonl) {
+    $verifications = [Collections.Generic.Dictionary[string,bool]]::new([StringComparer]::Ordinal)
+    $trackInterruptedCommands=$Jsonl.Count -gt 1
+    $completedFinalTurn=$false
+    foreach ($path in $Jsonl) {
+        if (!$path -or !(Test-Path -LiteralPath $path) -or (Test-Path -LiteralPath "$path.incomplete")) { return $true }
+        $pending = [Collections.Generic.Dictionary[string,string]]::new([StringComparer]::Ordinal)
+        $turnState='none'
+        foreach ($line in Get-Content -LiteralPath $path) {
+            if ([string]::IsNullOrWhiteSpace($line)) { continue }
+            try { $event = $line | ConvertFrom-Json -NoEnumerate -ErrorAction Stop } catch { return $true }
+            if ($event -isnot [pscustomobject] -or !$event.PSObject.Properties['type'] -or $event.type -isnot [string]) { return $true }
+            # An incomplete or subsequently failed final turn is not COMPLETE.
+            switch -CaseSensitive ($event.type) {
+                'turn.started' { $turnState='started' }
+                'turn.completed' {
+                    if ($turnState -cne 'started') { return $true }
+                    $turnState='completed'
+                }
+                'turn.failed' { $turnState='failed' }
+                'error' { if ($turnState -ceq 'completed') { $turnState='failed' } }
+            }
+            if ($event.type -notin 'item.started','item.completed') { continue }
+            if (!$event.PSObject.Properties['item'] -or $event.item -isnot [pscustomobject] -or !$event.item.PSObject.Properties['type'] -or $event.item.type -isnot [string]) { return $true }
+            $item=$event.item
+            if ($item.type -ne 'command_execution') { continue }
+            if (!$item.PSObject.Properties['command'] -or $item.command -isnot [string] -or [string]::IsNullOrWhiteSpace($item.command)) { return $true }
+            $command=$item.command
+            $id=''
+            if ($item.PSObject.Properties['id']) {
+                if ($item.id -isnot [string]) { return $true }
+                $id=$item.id
+            }
+            if ($event.type -eq 'item.started') {
+                if (!$id -or $pending.ContainsKey($id)) { return $true }
+                $pending[$id]=$command
+                continue
+            }
+            # Direct type check avoids PowerShell singleton-array enumeration.
+            $validExitCode=$item.PSObject.Properties['exit_code'] -and ($item.exit_code -is [int] -or $item.exit_code -is [long])
+            if ($id -and $pending.ContainsKey($id)) {
+                if ($pending[$id] -cne $command) { return $true }
+                [void]$pending.Remove($id)
+            }
+            # After quota interruption preserve all failed commands; on
+            # uninterrupted turns retain the existing verification categories.
+            $verificationCommand=$command -match '(?i)\bdotnet\s+(?:test|build|restore)\b|\b(?:npm|pnpm|yarn|bun)\s+(?:run\s+)?test\b|\b(?:pytest|go\s+test|cargo\s+test|mvn\s+test|gradle\s+test)\b|\.ps1\b'
+            if ($verificationCommand -or $trackInterruptedCommands) {
+                $verifications[$command]=($validExitCode -and $item.exit_code -eq 0)
+            }
+        }
+        # A started command without completion may have been killed.
+        foreach ($command in $pending.Values) { $verifications[$command]=$false }
+        $completedFinalTurn=$turnState -ceq 'completed'
+    }
+    return (!$completedFinalTurn -or ($verifications.Values -contains $false))
+}
+
 # Recognize tool/OS diagnostics, not ordinary authorization-test assertions.
 function Test-ImplementationInfrastructureDiagnostic([string] $Diagnostic) {
     foreach ($line in ($Diagnostic -split '\r?\n')) {
@@ -91,7 +151,7 @@ function Write-ImplementationAttemptMetric([string] $Report, [string] $Model, [s
     if ($turns) { $record.input_tokens=$inputTokens; $record.cached_input_tokens=$cachedTokens; $record.output_tokens=$outputTokens }
     Add-Content -LiteralPath $script:LogFile -Value ('Implementation attempt ' + ($record | ConvertTo-Json -Compress))
 }
-function Invoke-PaidAgent($Settings,$Prompt,$Sandbox,[string]$Prefix,[string]$StageName) {
+function Invoke-PaidAgent($Settings,$Prompt,$Sandbox,[string]$Prefix,[string]$StageName,[switch]$RequireVerifiedCompletion) {
     $selectedProvider='Codex'
     $stage=$StageName
     $quotaRetries=0
@@ -109,7 +169,18 @@ function Invoke-PaidAgent($Settings,$Prompt,$Sandbox,[string]$Prefix,[string]$St
         $report=Join-Path $runDir "$Prefix-$quotaRetries.txt"
         try {
             Write-Host "Running $StageName for issue #$n with explicitly enabled Codex."
-            Invoke-Codex -Settings $Settings -PromptText $Prompt -Sandbox $Sandbox -OutputFile $report
+            $attemptPrompt=if ($RequireVerifiedCompletion -and $quotaRetries) {
+                $Prompt + [Environment]::NewLine + 'Inspect retained work and previous command failures. Re-run unresolved failed commands only when safe and within scope; if they cannot be successfully re-verified, report BLOCKED. Do not claim COMPLETE with unresolved failures.'
+            } else { $Prompt }
+            Invoke-Codex -Settings $Settings -PromptText $attemptPrompt -Sandbox $Sandbox -OutputFile $report
+            if ($RequireVerifiedCompletion -and (Test-Path -LiteralPath $report) -and (Get-Content -LiteralPath $report -TotalCount 1) -ceq 'COMPLETE') {
+                $logs=@(for ($attempt=0;$attempt -le $quotaRetries;$attempt++) {
+                    Join-Path $runDir "$Prefix-$attempt.txt.jsonl"
+                })
+                if (Test-UnresolvedConflictVerificationFailure $logs) {
+                    throw 'Conflict agent claimed completion despite unresolved verification failure across quota attempts.'
+                }
+            }
             return $report
         } catch {
             if (!(Test-UsagePauseError $_)) { throw }

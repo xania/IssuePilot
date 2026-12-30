@@ -10,24 +10,39 @@ $testCfg.provider='Codex';$testCfg.owners=@('fixture');$testCfg.cloneRoot="$dir/
 $testCfg|ConvertTo-Json -Depth 9|Set-Content $ConfigPath
 . "$PSScriptRoot/../common.ps1"
 . "$PSScriptRoot/../workspace.ps1"
+. "$PSScriptRoot/../cloud-fallback.ps1"
 . "$PSScriptRoot/../merge-conflict.ps1"
 $locks=Join-Path $dir 'locks'
 $null=New-Item -ItemType Directory $locks
+$usagePauseFile=Join-Path $locks 'codex-usage-pause.json'
 $script:LogFile=Join-Path $dir 'test.log'
 $repo='fixture/project';$n=1;$key=Get-Key $repo $n
 $managedPath=Join-Path $dir 'managed'
 $codingStandards='Test standards';$AllowErrorTriage=$true
 function Assert-True($condition,[string]$message) { if (!$condition) { throw $message } }
 function Test-Cancellation {}
+
 function Test-RecordedProcess($Path) { return $false }
 function Test-PendingErrorRepair($Key) { return $false }
-function Test-UnresolvedLocalVerificationFailure($Path) { return $false }
+function Get-QuotaVerificationCommand([string]$Scenario) {
+    switch -Wildcard ($Scenario) {
+        'cloud-quota-pwsh-command-*' { return 'pwsh -NoProfile -Command "./tests/merge-conflict.ps1"' }
+        'cloud-quota-pwsh-quoted-*' { return '& "tests/my test script.ps1"' }
+        'cloud-quota-pwsh-*' { return 'pwsh -NoProfile -NonInteractive -File tests/merge-conflict.ps1' }
+        'cloud-quota-custom-*' { return './custom-check' }
+        default { return 'dotnet test' }
+    }
+}
+function Write-VerificationFixture([string]$Report,[string]$Command,$ExitCode) {
+    @{type='item.completed';item=@{type='command_execution';command=$Command;exit_code=$ExitCode}} |
+        ConvertTo-Json -Depth 5 -Compress | Add-Content -LiteralPath "$Report.jsonl"
+}
 function Invoke-RestMethod($Uri,$TimeoutSec) {
-    if ($script:scenario -eq 'clean') { throw 'Ollama is unavailable for clean integration' }
+    if ($script:scenario -eq 'clean' -or $script:scenario -like 'cloud-*') { throw 'Ollama must not be probed in clean or cloud integration' }
     $expectedModel=if ($cfg.PSObject.Properties['ollamaModel']) { $cfg.ollamaModel } else { 'gpt-oss:20b' }
     return @{models=@(@{name=$expectedModel})}
 }
-function Assert-LocalSandboxReady { Assert-True ($selectedProvider -eq 'Ollama') 'Local sandbox used wrong provider' }
+function Assert-LocalSandboxReady { $expected = if ($script:scenario -like 'cloud-*') { 'Codex' } else { 'Ollama' }; Assert-True ($selectedProvider -eq $expected) 'Sandbox used wrong provider' }
 function Get-OpenPR($Name,$Number) { return $script:prFixture }
 function Get-TrackedPR($Name,$Number) { return $script:prFixture }
 function Get-ConflictPR($Url) {
@@ -85,14 +100,93 @@ function Invoke-Checked([string]$File,[string[]]$Arguments) {
 }
 function Invoke-Codex($Settings,$PromptText,$Sandbox,$OutputFile) {
     $script:agentCalls++
-    Assert-True ($selectedProvider -eq 'Ollama') 'Paid implementation provider leaked into repair'
-    $expectedModel=if ($cfg.PSObject.Properties['ollamaModel']) { $cfg.ollamaModel } else { 'gpt-oss:20b' }
-    Assert-True ($localModel -ceq $expectedModel) 'Wrong local conflict model'
+    # Match the actual worker, which creates the log even before launch.
+    $null=New-Item -ItemType File -Path "$OutputFile.jsonl"
+    $omitTurn=$script:scenario -in 'cloud-empty-log','cloud-whitespace-log' -or
+        ($script:agentCalls -gt 1 -and $script:scenario -in 'cloud-quota-empty-final','cloud-quota-whitespace-final')
+    if ($omitTurn) {
+        if ($script:scenario -like '*whitespace*') { '   ' | Set-Content -LiteralPath "$OutputFile.jsonl" }
+    } else { '{"type":"turn.started"}' | Add-Content -LiteralPath "$OutputFile.jsonl" }
+    $expectedProvider=if ($script:scenario -like 'cloud-*') { 'Codex' } else { 'Ollama' }
+    Assert-True ($selectedProvider -eq $expectedProvider) 'Wrong conflict provider'
+    if ($expectedProvider -eq 'Ollama') {
+        $expectedModel=if ($cfg.PSObject.Properties['ollamaModel']) { $cfg.ollamaModel } else { 'gpt-oss:20b' }
+        Assert-True ($localModel -ceq $expectedModel) 'Wrong local conflict model'
+    } else {
+        Assert-True ($Settings.model -ceq $cfg.codex.implementation.model -and $Settings.reasoningEffort -ceq $cfg.codex.implementation.reasoningEffort) 'Wrong cloud conflict settings'
+        if ($script:scenario -eq 'cloud-cancelled') { throw [OperationCanceledException]::new('Synthetic cancellation') }
+        if ($script:scenario -like 'cloud-quota*' -and $script:agentCalls -eq 1) {
+            'retained partial resolution' | Set-Content "$worktree/conflict.txt"
+            if ($script:scenario -eq 'cloud-quota') {
+                # Use the real pause record and wait path in the isolated
+                # test locks directory, not mutable state across mocks.
+                Set-UsagePause ([DateTimeOffset]::UtcNow.ToUnixTimeSeconds()+4)
+            } elseif ($script:scenario -notin 'cloud-quota-empty-final','cloud-quota-whitespace-final','cloud-quota-incomplete-turn-final') {
+                $failedCommand=Get-QuotaVerificationCommand $script:scenario
+                switch -Wildcard ($script:scenario) {
+                    'cloud-quota-truncated-*' { '{"type":"item.completed","item":{"type":"command_execution","command":"dotnet test","exit_code":' | Set-Content -LiteralPath "$OutputFile.jsonl" -NoNewline }
+                    'cloud-quota-capture-*' { 'incomplete output' | Set-Content -LiteralPath "$OutputFile.jsonl.incomplete" }
+                    'cloud-quota-missing-*' { Remove-Item -LiteralPath "$OutputFile.jsonl" }
+                    'cloud-quota-unfinished-*' {
+                        @{type='item.started';item=@{id='verification-1';type='command_execution';command=$failedCommand}} |
+                            ConvertTo-Json -Depth 5 -Compress | Set-Content -LiteralPath "$OutputFile.jsonl"
+                    }
+                    default { Write-VerificationFixture $OutputFile $failedCommand 1 }
+                }
+            }
+            throw (New-UsagePauseError)
+        }
+        if ($script:scenario -like 'cloud-quota*') {
+            Assert-True ((Get-Content "$worktree/conflict.txt") -eq 'retained partial resolution') 'Retry lost prior conflict work'
+            Assert-True (Test-Path (Join-Path $locks "$key.merge-conflict.json")) 'Quota wait lost attempt record'
+            Assert-True ((Invoke-Checked git @('-C',$script:remote,'rev-parse','refs/heads/readypilot/issue-1')) -eq $prFixture.headRefOid) 'Published during quota wait'
+            if ($script:scenario -eq 'cloud-quota') {
+                Assert-True ((Get-Content (Join-Path $runDir 'stage')) -eq 'waiting for Codex quota') 'Did not wait on actual pause record'
+                Assert-True (!(Get-BlockingUsagePause)) 'Retried before quota reset'
+            }
+            if ($script:scenario -like 'cloud-quota*-reverified') {
+                $verifiedCommand=Get-QuotaVerificationCommand $script:scenario
+                Write-VerificationFixture $OutputFile $verifiedCommand 0
+            }
+            if ($script:scenario -like 'cloud-quota*-unverified') {
+                if ($script:scenario -eq 'cloud-quota-malformed-unverified') {
+                    Write-VerificationFixture $OutputFile 'dotnet test' $false
+                    Write-VerificationFixture $OutputFile 'dotnet test' '0'
+                    Write-VerificationFixture $OutputFile 'dotnet test' 0.0
+                    Write-VerificationFixture $OutputFile 'dotnet test' $null
+                }
+                if ($script:scenario -eq 'cloud-quota-bool-unverified') {
+                    Write-VerificationFixture $OutputFile 'dotnet test' $false
+                }
+                if ($script:scenario -eq 'cloud-quota-array-unverified') {
+                    Write-VerificationFixture $OutputFile 'dotnet test' @(0)
+                }
+                Write-VerificationFixture $OutputFile 'dotnet build' 0
+                Write-VerificationFixture $OutputFile 'dotnet test OtherProject.csproj' 0
+                Write-VerificationFixture $OutputFile 'pwsh -NoProfile -NonInteractive -File tests/other.ps1' 0
+            }
+        }
+        if ($script:scenario -eq 'cloud-failed-verification') {
+            Write-VerificationFixture $OutputFile 'dotnet test' 1
+        }
+        if ($script:scenario -eq 'cloud-null-verification') {
+            Write-VerificationFixture $OutputFile 'dotnet test' $null
+        }
+        if ($script:scenario -eq 'cloud-bool-verification') {
+            Write-VerificationFixture $OutputFile 'dotnet test' $false
+        }
+        if ($script:scenario -eq 'cloud-array-verification') {
+            Write-VerificationFixture $OutputFile 'dotnet test' @(0)
+        }
+    }
     Assert-True ($Sandbox -eq 'workspace-write') 'Incorrect sandbox'
     Assert-True ($PromptText -match 'conflict.txt') 'Missing conflict context'
     if ($script:scenario -eq 'human') { 'REVIEW'|Set-Content $OutputFile; return }
     "base and topic"|Set-Content "$worktree/conflict.txt"
     if ($script:scenario -eq 'out-of-scope') { 'bad'|Set-Content "$worktree/unrelated.txt" }
+    if (!$omitTurn -and $script:scenario -notin 'cloud-incomplete-turn','cloud-quota-incomplete-turn-final') {
+        '{"type":"turn.completed"}' | Add-Content -LiteralPath "$OutputFile.jsonl"
+    }
     'COMPLETE'|Set-Content $OutputFile
 }
 function New-Scenario([string]$Scenario) {
@@ -111,7 +205,7 @@ function New-Scenario([string]$Scenario) {
     $null=Invoke-Checked git @('-C',$source,'commit','-qam','topic')
     $head=Invoke-Checked git @('-C',$source,'rev-parse','HEAD')
     $null=Invoke-Checked git @('-C',$source,'switch','-q','main')
-    if ($Scenario -in 'clean','base-race','head-race','retarget','invalid-pr','invalid-base','divergent','push-delete','push-rewind','push-change') { 'base'|Set-Content "$source/base.txt" }
+    if ($Scenario -in 'clean','cloud-clean','base-race','head-race','retarget','invalid-pr','invalid-base','divergent','push-delete','push-rewind','push-change') { 'base'|Set-Content "$source/base.txt" }
     else { 'base'|Set-Content "$source/conflict.txt" }
     $null=Invoke-Checked git @('-C',$source,'add','.')
     $null=Invoke-Checked git @('-C',$source,'commit','-qm','base')
@@ -124,6 +218,49 @@ function New-Scenario([string]$Scenario) {
     return $remote
 }
 try {
+    # Literal JSON fixtures prove that values cannot be converted into a
+    # valid integer or command record by PowerShell pipeline enumeration.
+    $typeLog=Join-Path $dir 'type-matrix.jsonl'
+    $priorLog=Join-Path $dir 'type-prior.jsonl'
+    '{"type":"item.completed","item":{"type":"command_execution","command":"dotnet test","exit_code":1}}' | Set-Content -LiteralPath $priorLog
+    foreach ($value in '[0]','[false]','[[0]]','[]','false','"0"','0.0','null','{"value":0}') {
+        @('{"type":"turn.started"}',('{"type":"item.completed","item":{"type":"command_execution","command":"dotnet test","exit_code":'+$value+'}}'),'{"type":"turn.completed"}') |
+            Set-Content -LiteralPath $typeLog
+        Assert-True (Test-UnresolvedConflictVerificationFailure @($typeLog)) "Uninterrupted invalid exit type passed: $value"
+        Assert-True (Test-UnresolvedConflictVerificationFailure @($priorLog,$typeLog)) "Resumed invalid exit type passed: $value"
+    }
+    @('{"type":"turn.started"}','{"type":"item.completed","item":{"type":"command_execution","command":"dotnet test","exit_code":0}}','{"type":"turn.completed"}') | Set-Content -LiteralPath $typeLog
+    Assert-True (!(Test-UnresolvedConflictVerificationFailure @($priorLog,$typeLog))) 'Valid integer zero incorrectly blocked'
+    @('{"type":"turn.started"}','{"type":"item.completed","item":{"type":"command_execution","command":["dotnet test"],"exit_code":0}}','{"type":"turn.completed"}') | Set-Content -LiteralPath $typeLog
+    Assert-True (Test-UnresolvedConflictVerificationFailure @($priorLog,$typeLog)) 'Array command incorrectly accepted'
+    @('{"type":"turn.started"}','[{"type":"item.completed","item":{"type":"command_execution","command":"dotnet test","exit_code":0}}]','{"type":"turn.completed"}') | Set-Content -LiteralPath $typeLog
+    Assert-True (Test-UnresolvedConflictVerificationFailure @($priorLog,$typeLog)) 'Array event incorrectly accepted'
+    # Ordinary fallback must not interpret missing exit evidence as a
+    # substantive code error, unlike the strict conflict publication gate.
+    $ordinaryReport=Join-Path $dir 'ordinary-report.txt'
+    'COMPLETE' | Set-Content -LiteralPath $ordinaryReport
+    @('{"type":"turn.started"}','{"type":"item.completed","item":{"type":"command_execution","command":"dotnet test"}}','{"type":"turn.completed"}') |
+        Set-Content -LiteralPath "$ordinaryReport.jsonl"
+    Assert-True ((Get-ImplementationFallbackReason $ordinaryReport '') -ceq 'unknown-incomplete') 'Missing ordinary exit code caused paid fallback eligibility'
+    Assert-True (Test-UnresolvedConflictVerificationFailure @("$ordinaryReport.jsonl")) 'Missing conflict exit code incorrectly accepted'
+    # COMPLETE is never sufficient without a successful final turn.
+    '{"type":"turn.started"}' | Set-Content -LiteralPath $priorLog
+    foreach ($case in @(
+        @{name='empty';lines=@('')},
+        @{name='whitespace';lines=@('   ')},
+        @{name='start only';lines=@('{"type":"turn.started"}')},
+        @{name='completion without start';lines=@('{"type":"turn.completed"}')},
+        @{name='completed then new turn';lines=@('{"type":"turn.started"}','{"type":"turn.completed"}','{"type":"turn.started"}')},
+        @{name='failed final';lines=@('{"type":"turn.started"}','{"type":"turn.failed"}')},
+        @{name='error after completion';lines=@('{"type":"turn.started"}','{"type":"turn.completed"}','{"type":"error"}')}
+    )) {
+        $case.lines | Set-Content -LiteralPath $typeLog
+        Assert-True (Test-UnresolvedConflictVerificationFailure @($typeLog)) "Uninterrupted invalid final turn: $($case.name)"
+        Assert-True (Test-UnresolvedConflictVerificationFailure @($priorLog,$typeLog)) "Resumed invalid final turn: $($case.name)"
+    }
+    @('{"type":"turn.started"}','{"type":"turn.completed"}') | Set-Content -LiteralPath $typeLog
+    Assert-True (!(Test-UnresolvedConflictVerificationFailure @($priorLog,$typeLog))) 'Valid completed no-test turn rejected'
+    $selectedProvider='Ollama'
     $remote=New-Scenario 'conflict'
     Assert-True ((Get-JobKind $issue $repo) -eq 'merge-conflict') 'Queue did not detect conflict'
     Assert-True ((Get-JobPriority 'triage') -lt (Get-JobPriority 'repair')) 'Triage priority'
@@ -141,6 +278,41 @@ try {
     Assert-True ($script:agentCalls -eq 1 -and $script:status -eq $labels.review) "Expected one local repair, got $script:agentCalls / $script:status / $script:humanReason"
     Assert-True ((Invoke-Checked git @('-C',$remote,'show','readypilot/issue-1:conflict.txt')) -eq 'base and topic') 'Resolved content not pushed'
     Assert-True ((Invoke-Checked git @('-C',$remote,'show','-s','--format=%P','readypilot/issue-1')) -eq "$($prFixture.headRefOid) $baseTip") 'Bad parents'
+    $selectedProvider='Codex'
+    $remote=New-Scenario 'cloud-conflict'
+    Invoke-MergeConflictRepair
+    Assert-True ($script:agentCalls -eq 1 -and $script:status -eq $labels.review) "Cloud repair did not publish: $script:humanReason"
+    Assert-True ((Invoke-Checked git @('-C',$remote,'show','readypilot/issue-1:conflict.txt')) -eq 'base and topic') 'Cloud conflict content not pushed'
+    $remote=New-Scenario 'cloud-quota'
+    Invoke-MergeConflictRepair
+    Assert-True ($script:agentCalls -eq 2 -and $script:status -eq $labels.review) "Quota resume did not publish: $script:humanReason"
+    Assert-True ((Invoke-Checked git @('-C',$remote,'show','readypilot/issue-1:conflict.txt')) -eq 'base and topic') 'Quota-resumed content not pushed'
+    Assert-True (!(Test-Path (Join-Path $locks "$key.merge-conflict.json"))) 'Successful publication did not clear attempt'
+    foreach ($scenario in 'cloud-quota-unverified','cloud-quota-pwsh-unverified','cloud-quota-pwsh-command-unverified','cloud-quota-pwsh-quoted-unverified','cloud-quota-custom-unverified','cloud-quota-truncated-unverified','cloud-quota-capture-unverified','cloud-quota-missing-unverified','cloud-quota-unfinished-unverified','cloud-quota-malformed-unverified','cloud-quota-bool-unverified','cloud-quota-array-unverified','cloud-quota-empty-final','cloud-quota-whitespace-final','cloud-quota-incomplete-turn-final') {
+        $remote=New-Scenario $scenario
+        Invoke-MergeConflictRepair
+        Assert-True ($script:agentCalls -eq 2 -and $script:status -eq $labels.human) "$scenario previous failed test was lost across quota retries"
+        Assert-True ((Invoke-Checked git @('-C',$remote,'rev-parse','refs/heads/readypilot/issue-1')) -eq $prFixture.headRefOid) "$scenario unverified quota retry published"
+        Assert-True (Test-Path (Join-Path $locks "$key.merge-conflict.json")) "$scenario failed quota verification lost retained attempt"
+        Assert-True (Test-Path (Join-Path $runDir 'merge-conflict-tree/.git')) "$scenario lost retained worktree"
+    }
+    foreach ($scenario in 'cloud-quota-reverified','cloud-quota-pwsh-reverified','cloud-quota-pwsh-command-reverified','cloud-quota-pwsh-quoted-reverified','cloud-quota-custom-reverified','cloud-quota-unfinished-reverified') {
+        $remote=New-Scenario $scenario
+        Invoke-MergeConflictRepair
+        Assert-True ($script:agentCalls -eq 2 -and $script:status -eq $labels.review) "$scenario successful re-verification did not publish: $script:humanReason"
+        Assert-True ((Invoke-Checked git @('-C',$remote,'show','readypilot/issue-1:conflict.txt')) -eq 'base and topic') "$scenario reverified content not pushed"
+    }
+    $remote=New-Scenario 'cloud-clean'
+    Invoke-MergeConflictRepair
+    Assert-True ($script:agentCalls -eq 0 -and $script:status -eq $labels.review) 'Cloud clean merge invoked model or failed'
+    foreach ($scenario in 'cloud-failed-verification','cloud-null-verification','cloud-bool-verification','cloud-array-verification','cloud-empty-log','cloud-whitespace-log','cloud-incomplete-turn','cloud-cancelled') {
+        $remote=New-Scenario $scenario
+        Invoke-MergeConflictRepair
+        Assert-True ($script:agentCalls -eq 1 -and $script:status -eq $labels.human) "$scenario did not stop safely"
+        Assert-True ((Invoke-Checked git @('-C',$remote,'rev-parse','refs/heads/readypilot/issue-1')) -eq $prFixture.headRefOid) "$scenario incorrectly published"
+        Assert-True (Test-Path "$runDir/merge-conflict-tree/.git") "$scenario lost retained work"
+    }
+    $selectedProvider='Ollama'
     $remote=New-Scenario 'clean'
     $selectedProvider='Ollama'
     $prFixture.mergeable='MERGEABLE'
@@ -218,7 +390,7 @@ try {
         Assert-True ($script:status -eq $labels.human -and $script:agentCalls -eq 1) 'Unchanged failure retried'
         Assert-True ((Get-Content $record -Raw) -ceq $attempt) 'Unresolved attempt was overwritten'
     }
-    'PASS: confirmed conflict priority, real Git clean/conflicting merges, local-only provider, scope restrictions, retained work and bounded retry.'
+    'PASS: confirmed conflict priority, real Git clean/conflicting merges, selected local/cloud provider, scope restrictions, retained work and bounded retry.'
 } finally {
     # Test sandbox only. No user checkout or remote is touched.
     Write-Host "Test fixture: $dir"
