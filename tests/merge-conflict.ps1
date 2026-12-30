@@ -106,7 +106,8 @@ function Invoke-Codex($Settings,$PromptText,$Sandbox,$OutputFile) {
                 # test locks directory, not mutable state across mocks.
                 Set-UsagePause ([DateTimeOffset]::UtcNow.ToUnixTimeSeconds()+4)
             } else {
-                Write-VerificationFixture $OutputFile 'dotnet test' 1
+                $failedCommand=if ($script:scenario -like 'cloud-quota-pwsh-*') { 'pwsh -NoProfile -NonInteractive -File tests/merge-conflict.ps1' } else { 'dotnet test' }
+                Write-VerificationFixture $OutputFile $failedCommand 1
             }
             throw (New-UsagePauseError)
         }
@@ -118,12 +119,14 @@ function Invoke-Codex($Settings,$PromptText,$Sandbox,$OutputFile) {
                 Assert-True ((Get-Content (Join-Path $runDir 'stage')) -eq 'waiting for Codex quota') 'Did not wait on actual pause record'
                 Assert-True (!(Get-BlockingUsagePause)) 'Retried before quota reset'
             }
-            if ($script:scenario -eq 'cloud-quota-reverified') {
-                Write-VerificationFixture $OutputFile 'dotnet test' 0
+            if ($script:scenario -like 'cloud-quota*-reverified') {
+                $verifiedCommand=if ($script:scenario -like 'cloud-quota-pwsh-*') { 'pwsh -NoProfile -NonInteractive -File tests/merge-conflict.ps1' } else { 'dotnet test' }
+                Write-VerificationFixture $OutputFile $verifiedCommand 0
             }
-            if ($script:scenario -eq 'cloud-quota-unverified') {
+            if ($script:scenario -like 'cloud-quota*-unverified') {
                 Write-VerificationFixture $OutputFile 'dotnet build' 0
                 Write-VerificationFixture $OutputFile 'dotnet test OtherProject.csproj' 0
+                Write-VerificationFixture $OutputFile 'pwsh -NoProfile -NonInteractive -File tests/other.ps1' 0
             }
         }
         if ($script:scenario -eq 'cloud-failed-verification') {
@@ -194,15 +197,19 @@ try {
     Assert-True ($script:agentCalls -eq 2 -and $script:status -eq $labels.review) "Quota resume did not publish: $script:humanReason"
     Assert-True ((Invoke-Checked git @('-C',$remote,'show','readypilot/issue-1:conflict.txt')) -eq 'base and topic') 'Quota-resumed content not pushed'
     Assert-True (!(Test-Path (Join-Path $locks "$key.merge-conflict.json"))) 'Successful publication did not clear attempt'
-    $remote=New-Scenario 'cloud-quota-unverified'
-    Invoke-MergeConflictRepair
-    Assert-True ($script:agentCalls -eq 2 -and $script:status -eq $labels.human) 'Previous failed test was lost across quota retries'
-    Assert-True ((Invoke-Checked git @('-C',$remote,'rev-parse','refs/heads/readypilot/issue-1')) -eq $prFixture.headRefOid) 'Unverified quota retry published'
-    Assert-True (Test-Path (Join-Path $locks "$key.merge-conflict.json")) 'Failed quota verification lost retained attempt'
-    $remote=New-Scenario 'cloud-quota-reverified'
-    Invoke-MergeConflictRepair
-    Assert-True ($script:agentCalls -eq 2 -and $script:status -eq $labels.review) "Successful re-verification did not publish: $script:humanReason"
-    Assert-True ((Invoke-Checked git @('-C',$remote,'show','readypilot/issue-1:conflict.txt')) -eq 'base and topic') 'Reverified content not pushed'
+    foreach ($scenario in 'cloud-quota-unverified','cloud-quota-pwsh-unverified') {
+        $remote=New-Scenario $scenario
+        Invoke-MergeConflictRepair
+        Assert-True ($script:agentCalls -eq 2 -and $script:status -eq $labels.human) "$scenario previous failed test was lost across quota retries"
+        Assert-True ((Invoke-Checked git @('-C',$remote,'rev-parse','refs/heads/readypilot/issue-1')) -eq $prFixture.headRefOid) "$scenario unverified quota retry published"
+        Assert-True (Test-Path (Join-Path $locks "$key.merge-conflict.json")) "$scenario failed quota verification lost retained attempt"
+    }
+    foreach ($scenario in 'cloud-quota-reverified','cloud-quota-pwsh-reverified') {
+        $remote=New-Scenario $scenario
+        Invoke-MergeConflictRepair
+        Assert-True ($script:agentCalls -eq 2 -and $script:status -eq $labels.review) "$scenario successful re-verification did not publish: $script:humanReason"
+        Assert-True ((Invoke-Checked git @('-C',$remote,'show','readypilot/issue-1:conflict.txt')) -eq 'base and topic') "$scenario reverified content not pushed"
+    }
     $remote=New-Scenario 'cloud-clean'
     Invoke-MergeConflictRepair
     Assert-True ($script:agentCalls -eq 0 -and $script:status -eq $labels.review) 'Cloud clean merge invoked model or failed'

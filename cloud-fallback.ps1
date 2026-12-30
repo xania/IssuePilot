@@ -18,7 +18,13 @@ function Test-UnresolvedLocalVerificationFailure([string[]] $Jsonl,[switch]$Exac
             elseif ($command -match '(?i)\bdotnet\s+restore\b') {'dotnet-restore'}
             elseif ($command -match '(?i)\b(?:npm|pnpm|yarn|bun)\s+(?:run\s+)?test\b') {'js-test'}
             elseif ($command -match '(?i)\b(?:pytest|go\s+test|cargo\s+test|mvn\s+test|gradle\s+test)\b') {$Matches[0].ToLowerInvariant()}
-        if ($family) {
+        # Explicit PowerShell script execution may be the repository's entire
+        # verification suite (including CI). Preserve the exact invocation in
+        # conflict recovery without changing ordinary fallback classification.
+        $scriptVerification=$ExactCommand -and (
+            $command -match '(?is)\b(?:pwsh|powershell)(?:\.exe)?\b.*?\s-(?:file|f)(?=\s)' -or
+            $command -match '(?im)(?:^|[;&|])\s*&?\s*["'']?[\w./\\:-]+\.ps1(?=["'']|\s|$)')
+        if ($family -or $scriptVerification) {
             $key=if ($ExactCommand) { $command } else { $family }
             $verifications[$key]=($item.exit_code -eq 0)
         }
