@@ -490,12 +490,13 @@ try {
         & {
             $cfg=$config;$repo='xania/IssuePilot';$n=11;$local=$live;$worktree=$candidate;$runDir=$run;$selfMaintenanceRoot=$verified;$Sandbox='workspace-write'
             $AllowErrorTriage=$true;$Mode='Pipeline';$kind='implement';$claimed=$true;$stage='implementation'
+            $agentCheckoutAuthorization=New-AgentCheckoutAuthorization $worktree (Invoke-Checked git @('-C',$worktree,'rev-parse','HEAD'))
             $OutputFile=Join-Path $run 'interrupted-denied-report'
             . ([scriptblock]::Create($invoke.Extent.Text))
             function Test-Cancellation {}
             function Assert-SelfMaintenanceAgentPreflight {}
             $selectedProvider='Codex'
-            function Invoke-CodexProcess($Settings,$PromptText,$Sandbox,$OutputFile) {
+            function Invoke-CodexProcess($Settings,$PromptText,$Sandbox,$OutputFile,$Authorization) {
                 'MXC denied write before the external quota pause.'|Set-Content "$OutputFile.stderr"
                 $e=[InvalidOperationException]::new('Fixture quota pause')
                 $e.Data['test-quota']=$true
@@ -506,7 +507,7 @@ try {
             function Test-UsagePauseError {throw 'Boundary denial reached quota recovery'}
             function Set-IssueStatus {throw 'Boundary denial reached automatic error triage'}
             . ([scriptblock]::Create('try { Invoke-Codex @{} "fixture" $Sandbox $OutputFile } '+$catchClause.Extent.Text))
-            if($worktree -or !(Test-Path (Join-Path $run 'quota-denial-human')) -or (Test-Path (Join-Path $run 'pipeline-next'))){throw 'Captured denial escaped terminal hold'}
+            if($worktree -or !(Test-Path (Join-Path $run 'quota-denial-human')) -or !(Test-Path "$OutputFile.stderr") -or (Test-Path (Join-Path $run 'pipeline-next'))){throw 'Captured denial escaped terminal hold'}
             'Agent output capture did not finish.'|Set-Content "$OutputFile.jsonl.incomplete"
             Remove-Item -LiteralPath "$OutputFile.stderr"
             Assert-Rejected {Assert-SelfMaintenanceAttemptResult $selfMaintenanceRoot $Sandbox $OutputFile}
@@ -517,9 +518,11 @@ try {
             . ([scriptblock]::Create($invoke.Extent.Text))
             $selfMaintenanceRoot=$verified;$selectedProvider='Codex'
             $cfg=$config;$repo='xania/IssuePilot';$n=11;$worktree=$candidate;$local=$live;$runDir=$run
+            $agentCheckoutAuthorization=New-AgentCheckoutAuthorization $worktree (Invoke-Checked git @('-C',$worktree,'rev-parse','HEAD'))
             function Test-Cancellation {}
             function Assert-SelfMaintenanceAgentPreflight {}
-            function Invoke-CodexProcess($Settings,$PromptText,$Sandbox,$OutputFile) {
+            function Invoke-CodexProcess($Settings,$PromptText,$Sandbox,$OutputFile,$Authorization) {
+                'transport reached'|Set-Content "$OutputFile.transport"
                 if($PromptText -match 'denial') {'MXC denied write.'|Set-Content "$OutputFile.stderr"}
                 if($PromptText -match 'incomplete') {'Capture incomplete.'|Set-Content "$OutputFile.jsonl.incomplete"}
                 @{type='turn.started'}|ConvertTo-Json -Compress|Set-Content "$OutputFile.jsonl"
@@ -531,15 +534,15 @@ try {
                 $file=Join-Path $run "central-$case"
                 $held=$false
                 try {Invoke-Codex @{} $case 'workspace-write' $file}
-                catch {if(!(Test-SelfMaintenanceIsolationError $_) -and !(Test-SubmoduleInfrastructureError $_)){throw};$held=$true}
-                if(!$held){throw "Central boundary missed $case"}
+                catch {if(!(Test-SelfMaintenanceIsolationError $_)){throw};$held=$true}
+                if(!$held -or !(Test-Path "$file.transport")){throw "Central boundary missed $case or did not reach transport"}
             }
             foreach($case in 'success','failure','quota','cleanup'){
                 $file=Join-Path $run "central-valid-$case"
                 $failed=$false
                 try {Invoke-Codex @{} $case 'workspace-write' $file}
                 catch {if($_.Exception.Message -ne "fixture $case"){throw};$failed=$true}
-                if($failed -ne ($case -ne 'success')){throw "Central gate changed normal outcome $case"}
+                if($failed -ne ($case -ne 'success') -or !(Test-Path "$file.transport")){throw "Central gate changed normal outcome $case"}
             }
             $selfMaintenanceRoot=$null
             Invoke-Codex @{} 'success-denial' 'workspace-write' (Join-Path $run 'ordinary-no-extra-boundary')

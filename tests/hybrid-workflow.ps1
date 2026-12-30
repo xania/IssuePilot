@@ -199,7 +199,7 @@ try {
         $state=$root;$baseSha="fixture";$worktree=$root
         function Assert-SelfMaintenanceAgentPreflight {}
         function Assert-AgentWorktreeSubmodules {}
-        function Invoke-CodexProcess($Settings,$PromptText,$Sandbox,$OutputFile) {
+        function Invoke-CodexProcess($Settings,$PromptText,$Sandbox,$OutputFile,$Authorization) {
             if($key -like 'self-maintenance-evidence-*'){
                 $verdict=$key.Split('-')[-1]
                 $verdict|Set-Content $OutputFile

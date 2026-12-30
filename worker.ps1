@@ -33,17 +33,23 @@ function Test-Cancellation {
 }
 function Invoke-Codex($Settings,$PromptText,$Sandbox,$OutputFile) {
     Test-Cancellation
-    if ($Sandbox -eq 'workspace-write' -and $selfMaintenanceRoot) {
+    $authorization=Get-Variable -Name agentCheckoutAuthorization -ValueOnly -ErrorAction SilentlyContinue
+    $protected=($Sandbox -eq 'workspace-write' -and $selfMaintenanceRoot)
+    $mergeAuthorization=($authorization -and $authorization.MergeHead)
+    if ($protected -and !$mergeAuthorization) {
         Assert-SelfMaintenanceAgentPreflight $cfg $repo $n $state $worktree $local $PSScriptRoot $baseSha $selfMaintenanceRoot $runDir $selectedProvider
     }
-    $authorization=Get-Variable -Name agentCheckoutAuthorization -ValueOnly -ErrorAction SilentlyContinue
     if ($worktree) {Assert-AgentWorktreeSubmodules $worktree $cfg $authorization}
+    if ($protected -and $mergeAuthorization) {
+        $mergeRoots=@(Get-VerifiedSubmoduleRoots $worktree '')
+        Assert-SelfMaintenanceAgentPreflight $cfg $repo $n $state $worktree $local $PSScriptRoot $baseSha $selfMaintenanceRoot $runDir $selectedProvider -StructuralOnly -VerifiedSubmoduleRoots $mergeRoots
+    }
     # All process outcomes (success, failure, interruption, cleanup failure)
     # cross this single boundary before the dispatcher can interpret them.
     $failureDiagnostic=''
     $prelaunchQuotaPause=$false
     try {
-        Invoke-CodexProcess $Settings $PromptText $Sandbox $OutputFile
+        Invoke-CodexProcess $Settings $PromptText $Sandbox $OutputFile $authorization
     } catch {
         $failureDiagnostic=$_.Exception.Message
         # Only the trusted reservation operation may certify that a quota
@@ -74,7 +80,14 @@ function Confirm-SelfMaintenanceCapture($OutputCopy,$ErrorCopy) {
     }
     return $true
 }
-function Invoke-CodexProcess($Settings,$PromptText,$Sandbox,$OutputFile) {
+# This is the only model process creation call. The exact saved authorization
+# is verified after execution capacity is acquired, not before an unbounded wait.
+function Start-AuthorizedAgentProcess($Info,[string]$Tree,$Config,$Authorization) {
+    Test-Cancellation
+    Assert-AgentWorktreeSubmodules $Tree $Config $Authorization
+    return [Diagnostics.Process]::Start($Info)
+}
+function Invoke-CodexProcess($Settings,$PromptText,$Sandbox,$OutputFile,$Authorization) {
     Set-RunStage $stage
     $a = Get-AgentArguments $Settings $Sandbox $OutputFile $worktree
     $request = "$OutputFile.request.json"
@@ -102,7 +115,7 @@ function Invoke-CodexProcess($Settings,$PromptText,$Sandbox,$OutputFile) {
                 if (!$localGate) { Start-Sleep -Milliseconds 250 }
             }
             Test-Cancellation
-            $proc = [Diagnostics.Process]::Start($info)
+            $proc = Start-AuthorizedAgentProcess $info $worktree $cfg $authorization
         } else {
             $gate = Enter-UsageLock
             try {
@@ -112,7 +125,7 @@ function Invoke-CodexProcess($Settings,$PromptText,$Sandbox,$OutputFile) {
                     if (Test-UsagePauseError $_) { $_.Exception.Data['IssuePilotPrelaunchQuotaPause']=$true }
                     throw
                 }
-                $proc = [Diagnostics.Process]::Start($info)
+                $proc = Start-AuthorizedAgentProcess $info $worktree $cfg $authorization
             } finally { $gate.Dispose() }
         }
         $conflictClock = if ($selectedProvider -eq 'Ollama' -and $stage -eq 'merge conflict repair') { [Diagnostics.Stopwatch]::StartNew() }
@@ -430,7 +443,8 @@ try {
         }
         # A no-PR recovery claims its exact original HEAD before integration.
         $verifyMergeCandidate={
-            if($selfMaintenanceRoot){Assert-SelfMaintenanceCandidateIdentity $cfg $repo $n $state $worktree $local $PSScriptRoot $baseSha $selfMaintenanceRoot}
+            param([switch]$StructuralOnly,[string[]]$VerifiedSubmoduleRoots)
+            if($selfMaintenanceRoot){Assert-SelfMaintenanceCandidateIdentity $cfg $repo $n $state $worktree $local $PSScriptRoot $baseSha $selfMaintenanceRoot -StructuralOnly:$StructuralOnly -VerifiedSubmoduleRoots $VerifiedSubmoduleRoots}
             $null=Assert-ImplementationCandidate $worktree $local $branch $initialRefs.Head -AllowMerge
         }
         try {

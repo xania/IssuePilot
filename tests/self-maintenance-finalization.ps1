@@ -18,7 +18,7 @@ $root=(New-Item -ItemType Directory -Path (Join-Path $temp ('issuepilot-finaliza
 $script:LogFile=Join-Path $root 'run.log'
 try {
     $workerAst=[Management.Automation.Language.Parser]::ParseFile((Join-Path $PSScriptRoot '../worker.ps1'),[ref]$null,[ref]$null)
-    foreach($name in 'Confirm-SelfMaintenanceProcessStopped','Confirm-SelfMaintenanceCapture','Invoke-CodexProcess','Invoke-Codex'){
+    foreach($name in 'Confirm-SelfMaintenanceProcessStopped','Confirm-SelfMaintenanceCapture','Start-AuthorizedAgentProcess','Invoke-CodexProcess','Invoke-Codex'){
         $fn=$workerAst.Find({param($node) $node -is [Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -eq $name},$true)
         . ([scriptblock]::Create($fn.Extent.Text))
     }
@@ -70,7 +70,7 @@ try {
         function Assert-SelfMaintenanceAgentPreflight {}
         # This fixture isolates transport/quota behavior, not a Git checkout.
         # The real guarded boundary has its own disposable Git fixture.
-        $agentCheckoutAuthorization=New-AgentCheckoutAuthorization $worktree 'fixture'
+        $agentCheckoutAuthorization=[pscustomobject]@{Tree=$worktree;Head='fixture';MergeHead=''}
         function Assert-AgentWorktreeSubmodules([string]$Tree,$Config,$Authorization) {
             if ($Tree -cne $worktree -or $Authorization.Head -cne 'fixture' -or $Authorization.Tree -cne $worktree -or ![object]::ReferenceEquals($Config,$cfg)) {
                 throw 'Unexpected guarded worktree handoff in quota fixture'
@@ -87,6 +87,45 @@ try {
         try {Invoke-Codex @{} 'fixture' 'workspace-write' $output}
         catch {if(!(Test-UsagePauseError $_) -or !$_.Exception.Data['IssuePilotPrelaunchQuotaPause']){throw};$paused=$true}
         if(!$paused -or (Get-Item -LiteralPath "$output.jsonl").Length -ne 0 -or (Test-Path -LiteralPath "$output.jsonl.incomplete") -or (Test-Path -LiteralPath (Join-Path $locks "$key.agent"))){throw 'Before-launch quota was not preserved'}
+    }
+    # The model process waits for a provider lock. A changed HEAD after
+    # authorization but before that lock returns must prevent actual process creation.
+    & {
+        $candidate=Join-Path $root 'lock-race'
+        $null=Invoke-Checked git @('init','-q','-b','main',$candidate)
+        $null=Invoke-Checked git @('-C',$candidate,'config','user.name','Fixture')
+        $null=Invoke-Checked git @('-C',$candidate,'config','user.email','fixture@example.invalid')
+        $null=Invoke-Checked git @('-C',$candidate,'config','commit.gpgsign','false')
+        $null=Invoke-Checked git @('-C',$candidate,'commit','-qm','first','--allow-empty')
+        $first=Invoke-Checked git @('-C',$candidate,'rev-parse','HEAD')
+        $null=Invoke-Checked git @('-C',$candidate,'commit','-qm','second','--allow-empty')
+        $second=Invoke-Checked git @('-C',$candidate,'rev-parse','HEAD')
+        $null=Invoke-Checked git @('-C',$candidate,'update-ref','HEAD',$first)
+        $worktree=$candidate; $local=$candidate; $runDir=$root;$state=$root;$locks=$root
+        $selfMaintenanceRoot=$null;$stage='fixture';$selectedProvider='Codex';$repo='fixture/project';$n=99;$key='lock-race'
+        $cfg=[pscustomobject]@{codex=[pscustomobject]@{executable='pwsh'}}
+        $agentCheckoutAuthorization=New-AgentCheckoutAuthorization $worktree $first
+        $PSScriptRoot=$root
+        # Benign local process, never a model, only a disposable marker if the
+        # vulnerable path starts it. Do not depend on a mock of process creation.
+        '$args | Out-Null; "started" | Set-Content -LiteralPath (Join-Path $PSScriptRoot "unexpected-agent-start")'|Set-Content -LiteralPath (Join-Path $root 'agent.ps1')
+        function Test-Cancellation {}
+        function Set-RunStage {}
+        function Get-AgentArguments {return @('-NoProfile','-NonInteractive')}
+        function Set-LocalAgentEnvironment {}
+        function Enter-UsageLock {
+            $null=Invoke-Checked git @('-C',$candidate,'update-ref','HEAD',$second)
+            [IO.MemoryStream]::new()
+        }
+        function Reserve-UsageProbe {return $null}
+        function Complete-UsageProbe {}
+        $out=Join-Path $root 'lock-race-result'
+        $held=$false
+        try {Invoke-CodexProcess @{} 'fixture' 'read-only' $out $agentCheckoutAuthorization} catch {$held=Test-SubmoduleInfrastructureError $_}
+        if(!$held -or (Test-Path (Join-Path $root 'unexpected-agent-start')) -or
+            (Get-Item -LiteralPath "$out.jsonl").Length -or (Test-Path (Join-Path $locks "$key.agent"))){
+            throw 'Checkout changed while waiting for provider capacity but process was not prevented'
+        }
     }
     # A real disposable remote proves tags are not published even if config
     # ordinarily follows them or mirrors all references.

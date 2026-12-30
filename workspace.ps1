@@ -136,12 +136,12 @@ function Save-IssueChanges([string] $Message) {
         if ($scope) {
             # Attach the new branch without a checkout and immediately verify
             # the effective configuration before subsequent Git activity.
-            $null=Invoke-Checked git @('-C',$worktree,'branch',$branch,'HEAD')
-            $null=Invoke-Checked git @('-C',$worktree,'symbolic-ref','HEAD',"refs/heads/$branch")
+            $null=Invoke-GuardedCheckoutGit $worktree @('branch',$branch,'HEAD')
+            $null=Invoke-GuardedCheckoutGit $worktree @('symbolic-ref','HEAD',"refs/heads/$branch")
             Assert-SelfMaintenanceCandidateIdentity $cfg $repo $n $state $worktree $local $PSScriptRoot $baseSha $scope
         } else {
-            $null=Invoke-Checked git @('-C',$worktree,'branch',$branch,'HEAD')
-            $null=Invoke-Checked git @('-C',$worktree,'symbolic-ref','HEAD',"refs/heads/$branch")
+            $null=Invoke-GuardedCheckoutGit $worktree @('branch',$branch,'HEAD')
+            $null=Invoke-GuardedCheckoutGit $worktree @('symbolic-ref','HEAD',"refs/heads/$branch")
         }
     }
 }
@@ -298,7 +298,7 @@ function Remove-PublishedBranch {
         $remoteTip = Invoke-GuardedCheckoutGit $local @('ls-remote','--heads','origin',"refs/heads/$branch")
         $checkedOut = Invoke-Checked git @('-C',$local,'for-each-ref','--format=%(worktreepath)',"refs/heads/$branch")
         if (!$checkedOut -and $remoteTip -and ($remoteTip -split '\s+')[0] -eq $published) {
-            $null = Invoke-Checked git @('-C',$local,'update-ref','-d',"refs/heads/$branch",$published)
+            $null = Invoke-GuardedCheckoutGit $local @('update-ref','-d',"refs/heads/$branch",$published)
         }
     } catch {
         Write-LocalCleanupWarning "Published branch $branch retained: $_"
@@ -420,13 +420,27 @@ function Assert-SelfMaintenanceRemote([string]$Path,[string]$Repository) {
     if ($LASTEXITCODE -or $urls.Count -ne 1 -or (Get-GitHubRepository $urls[0]) -ine $Repository) {throw 'Self-maintenance repository identity is not verified.'}
     Assert-PushDestination $Path $Repository
 }
-function Assert-SelfMaintenanceCandidateIdentity($Config,[string]$Repository,[int]$IssueNumber,[string]$StateDirectory,[string]$Candidate,[string]$Checkout,[string]$Installation,[string]$VerifiedBase,[string]$ExpectedRoot) {
+function Assert-SelfMaintenanceCandidateIdentity($Config,[string]$Repository,[int]$IssueNumber,[string]$StateDirectory,[string]$Candidate,[string]$Checkout,[string]$Installation,[string]$VerifiedBase,[string]$ExpectedRoot,[switch]$StructuralOnly,[string[]]$VerifiedSubmoduleRoots) {
     try {
-        $verified=Get-VerifiedSelfMaintenanceRoot $Config $Repository $IssueNumber $StateDirectory $Candidate $Checkout $Installation $VerifiedBase
+        $verified=Get-VerifiedSelfMaintenanceRoot $Config $Repository $IssueNumber $StateDirectory $Candidate $Checkout $Installation $VerifiedBase -StructuralOnly:$StructuralOnly -VerifiedSubmoduleRoots $VerifiedSubmoduleRoots
         if ($verified -cne $ExpectedRoot) {throw 'Candidate changed.'}
     } catch {throw (New-SelfMaintenanceIsolationError)}
 }
-function Get-VerifiedSelfMaintenanceRoot($Config,[string]$Repository,[int]$IssueNumber,[string]$StateDirectory,[string]$Candidate,[string]$Checkout,[string]$Installation,[string]$VerifiedBase) {
+# Only the dispatcher can request the temporary structural phase, with roots
+# obtained from an already verified snapshot. No agent preflight uses it.
+function Assert-SelfMaintenanceTree([string]$Root,$Config,[switch]$StructuralOnly,[string[]]$VerifiedSubmoduleRoots) {
+    if ($StructuralOnly) {
+        Assert-PlainCandidateTree $Root -CandidateRoot -VerifiedSubmoduleRoots $VerifiedSubmoduleRoots
+        return
+    }
+    try { Assert-PlainCandidateTree $Root -CandidateRoot } catch {
+        $candidateHead=Invoke-Checked git @('-C',$Root,'rev-parse','HEAD')
+        Prepare-WorktreeSubmodules $Root $Config $candidateHead -VerifyOnly
+        $verified=@(Get-VerifiedSubmoduleRoots $Root $candidateHead)
+        Assert-PlainCandidateTree $Root -CandidateRoot -VerifiedSubmoduleRoots $verified
+    }
+}
+function Get-VerifiedSelfMaintenanceRoot($Config,[string]$Repository,[int]$IssueNumber,[string]$StateDirectory,[string]$Candidate,[string]$Checkout,[string]$Installation,[string]$VerifiedBase,[switch]$StructuralOnly,[string[]]$VerifiedSubmoduleRoots) {
     if (!(Test-SelfMaintenanceEnabled $Config $Repository) -or !$IsWindows -or (Get-ConfiguredWindowsSandbox $Config) -cne 'mxc' -or $IssueNumber -le 0) {
         throw 'Self-maintenance requires trusted repository opt-in and strict Windows MXC.'
     }
@@ -456,12 +470,7 @@ function Get-VerifiedSelfMaintenanceRoot($Config,[string]$Repository,[int]$Issue
     Assert-SelfMaintenanceRemote $rootPath $Repository
     Assert-SelfMaintenanceGitExecution $checkoutPath $rootPath
     Assert-SelfMaintenanceGitExecution $rootPath $rootPath
-    try { Assert-PlainCandidateTree $rootPath -CandidateRoot } catch {
-        $candidateHead=Invoke-Checked git @('-C',$rootPath,'rev-parse','HEAD')
-        Prepare-WorktreeSubmodules $rootPath $Config $candidateHead -VerifyOnly
-        $verified=@(Get-VerifiedSubmoduleRoots $rootPath $candidateHead)
-        Assert-PlainCandidateTree $rootPath -CandidateRoot -VerifiedSubmoduleRoots $verified
-    }
+    Assert-SelfMaintenanceTree $rootPath $Config -StructuralOnly:$StructuralOnly -VerifiedSubmoduleRoots $VerifiedSubmoduleRoots
     return $rootPath
 }
 function Get-SelfMaintenanceSourcePolicy([string]$Root) {
@@ -548,9 +557,9 @@ function Open-VerifiedSelfMaintenanceWorktree($Config,[string]$Repository,[int]$
         return Get-VerifiedSelfMaintenanceRoot $Config $Repository $IssueNumber $StateDirectory $opened $Checkout $Installation $VerifiedBase
     } catch {if(Test-SubmoduleInfrastructureError $_){throw};throw (New-SelfMaintenanceIsolationError)}
 }
-function Assert-SelfMaintenanceAgentPreflight($Config,[string]$Repository,[int]$IssueNumber,[string]$StateDirectory,[string]$Candidate,[string]$Checkout,[string]$Installation,[string]$VerifiedBase,[string]$ExpectedRoot,[string]$RunDirectory,[string]$ProviderName) {
+function Assert-SelfMaintenanceAgentPreflight($Config,[string]$Repository,[int]$IssueNumber,[string]$StateDirectory,[string]$Candidate,[string]$Checkout,[string]$Installation,[string]$VerifiedBase,[string]$ExpectedRoot,[string]$RunDirectory,[string]$ProviderName,[switch]$StructuralOnly,[string[]]$VerifiedSubmoduleRoots) {
     try {
-        Assert-SelfMaintenanceCandidateIdentity $Config $Repository $IssueNumber $StateDirectory $Candidate $Checkout $Installation $VerifiedBase $ExpectedRoot
+        Assert-SelfMaintenanceCandidateIdentity $Config $Repository $IssueNumber $StateDirectory $Candidate $Checkout $Installation $VerifiedBase $ExpectedRoot -StructuralOnly:$StructuralOnly -VerifiedSubmoduleRoots $VerifiedSubmoduleRoots
         Assert-SelfMaintenanceWriteBoundary $ExpectedRoot $RunDirectory $ProviderName
     } catch {throw (New-SelfMaintenanceIsolationError)}
 }

@@ -16,7 +16,12 @@ function Invoke-Checked([string]$File,[string[]]$Arguments) {
     return $result.output
 }
 
-function G([string[]]$Arguments) { Invoke-Checked git $Arguments }
+# Raw fixture Git is intentionally unrestricted for positive-control hooks.
+function G([string[]]$Arguments) {
+    $result=@(& git @Arguments 2>> $script:LogFile)
+    if ($LASTEXITCODE) {throw "Fixture Git command failed ($($Arguments -join ' '))"}
+    return ($result -join [Environment]::NewLine)
+}
 function Test-Cancellation {}
 function Prepare-WorktreeSubmodules($Tree,$Config,$ExpectedHead,[switch]$VerifyOnly) {
     Update-PinnedSubmodules $Tree @($Config.fixtureUrls) $ExpectedHead -LocalFixture -VerifyOnly:$VerifyOnly
@@ -112,6 +117,13 @@ try {
             if (!$rejected){throw 'Unexpected merge allowed on ordinary retry'}
             $mergeAuthorization=New-AgentCheckoutAuthorization $guarded $old $empty
             Assert-AgentWorktreeSubmodules $guarded $configPolicy $mergeAuthorization
+            foreach($bad in @("$empty`n$old", "$empty`ninvalid")) {
+                $bad|Set-Content -LiteralPath $mergePath
+                $rejected=$false
+                try {Assert-AgentWorktreeSubmodules $guarded $configPolicy $mergeAuthorization} catch {$rejected=Test-SubmoduleInfrastructureError $_}
+                if (!$rejected){throw 'Additional or malformed MERGE_HEAD parent escaped authorization'}
+            }
+            $empty|Set-Content -LiteralPath $mergePath
             $null=G @('-C',$guarded,'update-index','--force-remove','modules/vendor')
             $rejected=$false
             try {Assert-AgentWorktreeSubmodules $guarded $configPolicy $mergeAuthorization} catch {$rejected=Test-SubmoduleInfrastructureError $_}
@@ -138,6 +150,39 @@ try {
         $null=Invoke-GuardedCheckoutGit $guarded @('add','guarded.txt')
         $null=Invoke-GuardedCheckoutGit $guarded @('commit','-qm','guarded commit')
         if (Test-Path -LiteralPath $commitMarker){throw 'Candidate hook ran during guarded commit'}
+        # The complete detached Save-IssueChanges branch attachment must also
+        # prevent reference-transaction hooks, not just checkout or commit.
+        $refMarker=Join-Path $root 'unsafe-ref-transaction'
+        [IO.File]::WriteAllText((Join-Path $hooks 'reference-transaction'),"#!/bin/sh`nprintf unsafe > '$($refMarker.Replace('\','/'))'`n")
+        if(!$IsWindows){& chmod +x (Join-Path $hooks 'reference-transaction'); if($LASTEXITCODE){throw 'Fixture chmod failed'}}
+        $null=G @('-C',$guarded,'branch','positive-control-ref','HEAD')
+        if(!(Test-Path -LiteralPath $refMarker)){throw 'Positive-control reference-transaction hook did not run'}
+        [IO.File]::Delete($refMarker)
+        & {
+            $worktree=$guarded;$local=$source;$baseSha=$old;$branch='fixture-safe-attachment';$selfMaintenanceRoot=$null
+            'detached operation'|Set-Content -LiteralPath "$worktree/guarded.txt"
+            Save-IssueChanges 'protected detached commit and branch'
+            if((G @('-C',$worktree,'branch','--show-current')) -cne $branch){throw 'Guarded branch attachment failed'}
+        }
+        if(Test-Path -LiteralPath $refMarker){throw 'Candidate reference-transaction hook ran during protected attachment'}
+        if(Test-Path -LiteralPath $commitMarker){throw 'Candidate pre-commit hook ran during protected attachment'}
+        $filterMarker=Join-Path $root 'unsafe-clean-filter'
+        'guarded.txt filter=fixture' | Set-Content -LiteralPath "$guarded/.gitattributes"
+        $filter="sh -c 'printf unsafe > $($filterMarker.Replace('\','/')); cat'"
+        $null=G @('-C',$guarded,'config','filter.fixture.clean',$filter)
+        try {
+            'filter positive control'|Set-Content -LiteralPath "$guarded/guarded.txt"
+            $null=G @('-C',$guarded,'add','guarded.txt')
+            if(!(Test-Path -LiteralPath $filterMarker)){throw 'Positive-control clean filter did not run'}
+            [IO.File]::Delete($filterMarker)
+            'protected staging'|Set-Content -LiteralPath "$guarded/guarded.txt"
+            $held=$false
+            try {Invoke-GuardedCheckoutGit $guarded @('add','guarded.txt')} catch {$held=Test-SubmoduleInfrastructureError $_}
+            if(!$held -or (Test-Path -LiteralPath $filterMarker)){throw 'Unsafe filter was not blocked during staging'}
+        } finally {$null=G @('-C',$guarded,'config','--remove-section','filter.fixture')}
+        # Positive controls exercised two marker hooks; remove their own
+        # scratch markers so later assertions cannot confuse them with guarded runs.
+        foreach($m in $refMarker,$commitMarker){if(Test-Path -LiteralPath $m){[IO.File]::Delete($m)}}
         # Even on a case-insensitive filesystem a differently spelled retained
         # directory must never be exempted by an authorized lower-case gitlink.
         $caseRoot=(New-Item -ItemType Directory (Join-Path $root 'case-topology')).FullName
@@ -162,7 +207,17 @@ try {
     $null=G @('-C',$source,'update-index','--cacheinfo',"160000,$newPin,modules/vendor")
     $null=G @('-C',$source,'commit','-qm','change pin on base')
     $base=G @('-C',$source,'rev-parse','HEAD')
-    if (!(Merge-ImplementationBase $tree $base {} $resolve $configPolicy)) { throw 'Base was not integrated.' }
+    $integrationTree=$tree
+    $verifyTransition={
+        param([switch]$StructuralOnly,[string[]]$VerifiedSubmoduleRoots)
+        Assert-SelfMaintenanceTree $integrationTree $configPolicy -StructuralOnly:$StructuralOnly -VerifiedSubmoduleRoots $VerifiedSubmoduleRoots
+    }
+    if (!(Merge-ImplementationBase $tree $base $verifyTransition $resolve $configPolicy)) { throw 'Base was not integrated.' }
+    $fastForward=Join-Path $root 'fast-forward'
+    Open-GuardedDetachedWorktree $source $fastForward $old $configPolicy
+    $integrationTree=$fastForward
+    if (!(Merge-ImplementationBase $fastForward $base $verifyTransition $resolve $configPolicy)) {throw 'Self-maintenance fast-forward failed'}
+    Assert-Pin $fastForward $base $newPin $sources
     $integrated=G @('-C',$tree,'rev-parse','HEAD')
     Assert-Pin $tree $integrated $newPin $sources
     & pwsh -NoProfile -NonInteractive -File $PSCommandPath -ResumeTree $tree -ResumeBase $base -ResumeModule $module -ResumeLeaf $leaf

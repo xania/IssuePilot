@@ -151,13 +151,13 @@ function Invoke-MergeConflictRepair {
             Assert-AgentWorktreeSubmodules $worktree $cfg $agentCheckoutAuthorization
             Assert-ConflictScope $worktree $paths $index
             if ((Invoke-Checked git @('-C',$worktree,'rev-parse','HEAD')) -cne $head -or
-                (Invoke-Checked git @('-C',$worktree,'rev-parse','MERGE_HEAD')) -cne $baseSha) { throw 'Agent changed the merge state.' }
+                (Get-ExactMergeHead $worktree) -cne $baseSha) { throw 'Agent changed the merge state.' }
             $null=Invoke-GuardedCheckoutGit $worktree (@('--literal-pathspecs','add','-A','--') + $paths)
             Assert-AgentWorktreeSubmodules $worktree $cfg $agentCheckoutAuthorization
             if (@(Get-ConflictPaths $worktree).Count) { throw 'Unresolved conflicts remain.' }
         } elseif ($paths.Count) { throw 'Git reported success with unresolved paths.' }
-        $mergeHead=Invoke-NativeCaptured git @('-C',$worktree,'rev-parse','--verify','MERGE_HEAD')
-        if ($mergeHead.exitCode -ne 0 -or $mergeHead.output -cne $baseSha) { throw 'Expected merge state missing; check stale GitHub mergeability.' }
+        $mergeHead=Get-ExactMergeHead $worktree
+        if ($mergeHead -cne $baseSha) { throw 'Expected merge state missing; check stale GitHub mergeability.' }
         Prepare-WorktreeSubmodules $worktree $cfg
         $null=Invoke-GuardedCheckoutGit $worktree @('diff','--cached','--check')
         $expectedTree=Invoke-GuardedCheckoutGit $worktree @('write-tree')
@@ -303,9 +303,9 @@ function Assert-ImplementationCandidate([string]$Tree,[string]$Checkout,[string]
         throw 'Candidate does not contain the exact remote issue head.'
     }
     if(!$AllowMerge){
-        $merge=Invoke-NativeCaptured git @('-C',$Tree,'rev-parse','--verify','--quiet','MERGE_HEAD')
+        $merge=Get-ExactMergeHead $Tree
         $gitDir=Invoke-Checked git @('-C',$Tree,'rev-parse','--absolute-git-dir')
-        if($merge.exitCode -eq 0 -or @(Get-ConflictPaths $Tree).Count -or
+        if($merge -or @(Get-ConflictPaths $Tree).Count -or
             @('CHERRY_PICK_HEAD','REVERT_HEAD','rebase-merge','rebase-apply','sequencer'|Where-Object {Test-Path -LiteralPath (Join-Path $gitDir $_)}).Count){
             throw 'An unresolved prior Git operation remains; retain all work.'
         }
@@ -316,6 +316,7 @@ function Merge-ImplementationBase([string]$Tree,[string]$Target,[scriptblock]$Ve
     & $VerifyCandidate
     $before=Invoke-Checked git @('-C',$Tree,'rev-parse','HEAD')
     Prepare-WorktreeSubmodules $Tree $Config $before
+    $oldRoots=@(Get-VerifiedSubmoduleRoots $Tree $before)
     $ancestry=Invoke-NativeCaptured git @('-C',$Tree,'merge-base','--is-ancestor',$Target,$before)
     if($ancestry.exitCode -eq 0){return $false}
     if($ancestry.exitCode -ne 1){throw 'Could not verify candidate base ancestry.'}
@@ -326,37 +327,41 @@ function Merge-ImplementationBase([string]$Tree,[string]$Target,[scriptblock]$Ve
     $ff=Invoke-NativeCaptured git @('-C',$Tree,'merge-base','--is-ancestor',$before,$Target)
     if($ff.exitCode -eq 0){
         $null=Invoke-GuardedCheckoutGit $Tree @('merge','--ff-only','--no-autostash',$Target)
-        & $VerifyCandidate
+        & $VerifyCandidate -StructuralOnly -VerifiedSubmoduleRoots $oldRoots
         if((Invoke-Checked git @('-C',$Tree,'rev-parse','HEAD')) -cne $Target){throw 'Unexpected fast-forward result.'}
         Prepare-WorktreeSubmodules $Tree $Config $Target
+        & $VerifyCandidate
         return $true
     }
     if($ff.exitCode -ne 1){throw 'Could not establish candidate ancestry.'}
     $merge=Invoke-GuardedCheckoutGit $Tree @('merge','--no-commit','--no-ff','--no-autostash',$Target) -Capture
-    & $VerifyCandidate
+    & $VerifyCandidate -StructuralOnly -VerifiedSubmoduleRoots $oldRoots
     $paths=@(Get-ConflictPaths $Tree)
     if($merge.exitCode -ne 0){
         if(!$paths.Count -or @($paths|Where-Object {$_ -match "[\r\n\t]"}).Count){throw 'Merge failed without safely resolvable conflict paths.'}
         $index=@(Get-IndexOutsideConflicts $Tree $paths)
         Prepare-WorktreeSubmodules $Tree $Config
+        $mergeRoots=@(Get-VerifiedSubmoduleRoots $Tree '')
+        & $VerifyCandidate -StructuralOnly -VerifiedSubmoduleRoots $mergeRoots
         $agentCheckoutAuthorization=New-AgentCheckoutAuthorization $Tree $before $Target
         Assert-AgentWorktreeSubmodules $Tree $Config $agentCheckoutAuthorization
         $result=& $ResolveConflicts $paths
         if($result.Outcome -cne 'COMPLETE'){throw 'Conflict resolution was not completed; retain the merge for review.'}
-        & $VerifyCandidate
+        & $VerifyCandidate -StructuralOnly -VerifiedSubmoduleRoots $mergeRoots
         Assert-AgentWorktreeSubmodules $Tree $Config $agentCheckoutAuthorization
         Assert-ConflictScope $Tree $paths $index
         if((Invoke-Checked git @('-C',$Tree,'rev-parse','HEAD')) -cne $before){throw 'Conflict agent changed HEAD.'}
-        if((Invoke-Checked git @('-C',$Tree,'rev-parse','MERGE_HEAD')) -cne $Target){throw 'Conflict agent changed merge provenance.'}
+        if((Get-ExactMergeHead $Tree) -cne $Target){throw 'Conflict agent changed merge provenance.'}
         $null=Invoke-GuardedCheckoutGit $Tree (@('--literal-pathspecs','add','-A','--')+$paths)
         Assert-AgentWorktreeSubmodules $Tree $Config $agentCheckoutAuthorization
     } elseif($paths.Count){throw 'Git reported a clean merge with unresolved conflicts.'}
-    if(@(Get-ConflictPaths $Tree).Count -or (Invoke-Checked git @('-C',$Tree,'rev-parse','MERGE_HEAD')) -cne $Target){throw 'Merge is not resolved against the expected base.'}
+    if(@(Get-ConflictPaths $Tree).Count -or (Get-ExactMergeHead $Tree) -cne $Target){throw 'Merge is not resolved against the expected base.'}
     Prepare-WorktreeSubmodules $Tree $Config
+    $mergeRoots=@(Get-VerifiedSubmoduleRoots $Tree '')
     Test-Cancellation
     $null=Invoke-GuardedCheckoutGit $Tree @('diff','--cached','--check')
     $expectedTree=Invoke-GuardedCheckoutGit $Tree @('write-tree')
-    & $VerifyCandidate
+    & $VerifyCandidate -StructuralOnly -VerifiedSubmoduleRoots $mergeRoots
     $null=Invoke-GuardedCheckoutGit $Tree @('commit','-m','Integrate current base')
     & $VerifyCandidate
     $head=Invoke-Checked git @('-C',$Tree,'rev-parse','HEAD')

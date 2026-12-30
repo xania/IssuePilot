@@ -54,7 +54,7 @@ function Invoke-ErrorTriage {
         $pr=Get-OpenPR $repo $n
         if($pr){
             $pull=[int]$pr.number
-            $null=Invoke-Checked git @('-C',$local,'fetch','--no-tags','--no-recurse-submodules','--no-write-fetch-head','origin',"refs/pull/$pull/head")
+            $null=Invoke-GuardedCheckoutGit $local @('fetch','--no-tags','--no-recurse-submodules','--no-write-fetch-head','origin',"refs/pull/$pull/head")
             $sha=[string]$pr.headRefOid
         } else {
             $sha=Invoke-Checked git @('-C',$local,'for-each-ref','--format=%(objectname)',"refs/heads/$branch")

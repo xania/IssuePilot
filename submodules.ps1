@@ -263,33 +263,64 @@ function Get-CheckoutSubmoduleFingerprint([string]$Tree) {
     } else {''}
     return ((@($pins)+@($declaration,$workingHash)) -join "`n")
 }
+function Get-AuthorizedCheckoutIdentity([string]$Tree) {
+    $path=Get-PlainAbsolutePath $Tree
+    $git=Get-GuardedCheckoutArguments $path
+    Assert-SubmoduleGitConfig $git
+    $top=Get-PlainAbsolutePath (Invoke-Checked git ($git+@('rev-parse','--show-toplevel')))
+    if($top -cne $path){throw 'Checkout top-level identity changed.'}
+    return [pscustomobject]@{
+        Tree=$path
+        GitDir=(Get-PlainAbsolutePath (Invoke-Checked git ($git+@('rev-parse','--absolute-git-dir'))))
+        CommonDir=(Get-PlainAbsolutePath (Invoke-Checked git ($git+@('rev-parse','--path-format=absolute','--git-common-dir'))))
+    }
+}
+function Assert-AuthorizedCheckoutIdentity([string]$Tree,$Authorization) {
+    if(!$Authorization){throw 'Missing checkout authorization.'}
+    $current=Get-AuthorizedCheckoutIdentity $Tree
+    if($current.Tree -cne $Authorization.Tree -or $current.GitDir -cne $Authorization.GitDir -or
+        $current.CommonDir -cne $Authorization.CommonDir){throw 'Checkout registration changed after authorization.'}
+}
 function New-AgentCheckoutAuthorization([string]$Tree,[string]$Head,[string]$MergeHead) {
     try {
         if (!$Head) {throw 'Missing trusted checkout HEAD.'}
+        $identity=Get-AuthorizedCheckoutIdentity $Tree
         $fingerprint=if($MergeHead){Get-CheckoutSubmoduleFingerprint $Tree}else{''}
-        return [pscustomobject]@{Tree=[IO.Path]::GetFullPath($Tree);Head=$Head;MergeHead=$MergeHead;Fingerprint=$fingerprint}
+        return [pscustomobject]@{Tree=$identity.Tree;GitDir=$identity.GitDir;CommonDir=$identity.CommonDir;Head=$Head;MergeHead=$MergeHead;Fingerprint=$fingerprint}
     } catch {throw (New-GuardedCheckoutFailure $_)}
+}
+# MERGE_HEAD is a file, not a porcelain single-ref lookup. Git permits
+# octopus merges; authorization permits exactly one independently verified parent.
+function Get-ExactMergeHead([string]$Tree) {
+    $dir=Get-PlainAbsolutePath (Invoke-Checked git ((Get-GuardedCheckoutArguments $Tree)+@('rev-parse','--absolute-git-dir')))
+    $path=Join-Path $dir 'MERGE_HEAD'
+    if (!(Test-Path -LiteralPath $path)) {return ''}
+    $null=Get-PlainAbsolutePath $path
+    $record=[IO.File]::ReadAllText($path)
+    if ($record -cnotmatch '\A([a-f0-9]{40}|[a-f0-9]{64})\r?\n\z') {throw 'Malformed or multiple merge parents.'}
+    return $Matches[1]
 }
 function Assert-AgentWorktreeSubmodules([string]$Tree,$Config,$Authorization) {
     try {
-        if (!$Authorization -or [IO.Path]::GetFullPath($Tree) -cne $Authorization.Tree) {throw 'Missing or changed checkout authorization.'}
+        Assert-AuthorizedCheckoutIdentity $Tree $Authorization
         $git=Get-GuardedCheckoutArguments $Tree
         Assert-SubmoduleGitConfig $git
         $actual=Invoke-Checked git ($git+@('rev-parse','HEAD'))
-        $merge=Invoke-NativeCaptured git ($git+@('rev-parse','--verify','--quiet','MERGE_HEAD'))
-        if ($actual -cne $Authorization.Head -or $merge.exitCode -notin 0,1) {throw 'Agent checkout HEAD changed after authorization.'}
+        $merge=Get-ExactMergeHead $Tree
+        if ($actual -cne $Authorization.Head) {throw 'Agent checkout HEAD changed after authorization.'}
         if ($Authorization.MergeHead) {
-            if ($merge.exitCode -ne 0 -or $merge.output -cne $Authorization.MergeHead -or
+            if ($merge -cne $Authorization.MergeHead -or
                 (Get-CheckoutSubmoduleFingerprint $Tree) -cne $Authorization.Fingerprint) {throw 'Authorized merge parents or submodule snapshot changed.'}
             Prepare-WorktreeSubmodules $Tree $Config -VerifyOnly
             if ((Get-CheckoutSubmoduleFingerprint $Tree) -cne $Authorization.Fingerprint) {throw 'Authorized merge snapshot changed during verification.'}
         } else {
-            if ($merge.exitCode -eq 0) {throw 'Unexpected merge state in authorized checkout.'}
+            if ($merge) {throw 'Unexpected merge state in authorized checkout.'}
             Prepare-WorktreeSubmodules $Tree $Config $Authorization.Head -VerifyOnly
         }
-        $lastMerge=Invoke-NativeCaptured git ($git+@('rev-parse','--verify','--quiet','MERGE_HEAD'))
+        Assert-AuthorizedCheckoutIdentity $Tree $Authorization
+        $lastMerge=Get-ExactMergeHead $Tree
         if ((Invoke-Checked git ($git+@('rev-parse','HEAD'))) -cne $Authorization.Head -or
-            $lastMerge.exitCode -ne $merge.exitCode -or $lastMerge.output -cne $merge.output) {throw 'Checkout authorization changed during verification.'}
+            $lastMerge -cne $merge) {throw 'Checkout authorization changed during verification.'}
     } catch {throw (New-GuardedCheckoutFailure $_)}
 }
 function New-GuardedCheckoutFailure($Failure) {
