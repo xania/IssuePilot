@@ -439,26 +439,62 @@ try {
             . ([scriptblock]::Create('try { Assert-SelfMaintenanceAttemptResult $selfMaintenanceRoot $Sandbox $OutputFile } '+$catchClause.Extent.Text))
             if($worktree -or !(Test-Path (Join-Path $run 'denial-human')) -or (Test-Path (Join-Path $run 'pipeline-next'))){throw 'Agent sandbox denial did not stop automatic recovery'}
         }
-        # Execute the worker's actual captured-failure branch, then its
-        # outer catch, with quota interruption and captured stderr denial.
-        $interrupted=$workerAst.Find({param($node) $node -is [System.Management.Automation.Language.IfStatementAst] -and $node.Extent.Text.StartsWith('if ($agentFailure)')},$true)
-        if(!$interrupted){throw 'Missing worker captured-failure branch'}
+        # Exercise the real agent boundary, then the real outer catch.
+        # The process transport is substituted; no model is launched.
         & {
             $cfg=$config;$repo='xania/IssuePilot';$n=11;$local=$live;$worktree=$candidate;$runDir=$run;$selfMaintenanceRoot=$verified;$Sandbox='workspace-write'
             $AllowErrorTriage=$true;$Mode='Pipeline';$kind='implement';$claimed=$true;$stage='implementation'
             $OutputFile=Join-Path $run 'interrupted-denied-report'
-            'MXC denied write before the external quota pause.'|Set-Content "$OutputFile.stderr"
-            $agentFailure=[InvalidOperationException]::new('Fixture quota pause')
-            $agentFailure.Data['test-quota']=$true
+            . ([scriptblock]::Create($invoke.Extent.Text))
+            function Test-Cancellation {}
+            function Assert-SelfMaintenanceAgentPreflight {}
+            $selectedProvider='Codex'
+            function Invoke-CodexProcess($Settings,$PromptText,$Sandbox,$OutputFile) {
+                'MXC denied write before the external quota pause.'|Set-Content "$OutputFile.stderr"
+                $e=[InvalidOperationException]::new('Fixture quota pause')
+                $e.Data['test-quota']=$true
+                throw $e
+            }
             function Complete-AgentHandoffs($State) {if($State -ne 'blocked'){throw 'Wrong handoff'}}
             function Request-Human($Message) {if($worktree){throw 'Rejected worktree still eligible for cleanup'};$Message|Set-Content (Join-Path $run 'quota-denial-human')}
             function Test-UsagePauseError {throw 'Boundary denial reached quota recovery'}
             function Set-IssueStatus {throw 'Boundary denial reached automatic error triage'}
-            . ([scriptblock]::Create('try { '+$interrupted.Extent.Text+' } '+$catchClause.Extent.Text))
+            . ([scriptblock]::Create('try { Invoke-Codex @{} "fixture" $Sandbox $OutputFile } '+$catchClause.Extent.Text))
             if($worktree -or !(Test-Path (Join-Path $run 'quota-denial-human')) -or (Test-Path (Join-Path $run 'pipeline-next'))){throw 'Captured denial escaped terminal hold'}
             'Agent output capture did not finish.'|Set-Content "$OutputFile.jsonl.incomplete"
             Remove-Item -LiteralPath "$OutputFile.stderr"
             Assert-Rejected {Assert-SelfMaintenanceAttemptResult $selfMaintenanceRoot $Sandbox $OutputFile}
+        }
+        # Every transport disposition must cross exactly the same verified
+        # boundary, including a success followed by a cleanup failure.
+        & {
+            . ([scriptblock]::Create($invoke.Extent.Text))
+            $selfMaintenanceRoot=$verified;$selectedProvider='Codex'
+            $cfg=$config;$repo='xania/IssuePilot';$n=11;$worktree=$candidate;$local=$live;$runDir=$run
+            function Test-Cancellation {}
+            function Assert-SelfMaintenanceAgentPreflight {}
+            function Invoke-CodexProcess($Settings,$PromptText,$Sandbox,$OutputFile) {
+                if($PromptText -match 'denial') {'MXC denied write.'|Set-Content "$OutputFile.stderr"}
+                if($PromptText -match 'incomplete') {'Capture incomplete.'|Set-Content "$OutputFile.jsonl.incomplete"}
+                if($PromptText -match 'failure|quota|cleanup'){throw "fixture $PromptText"}
+                'COMPLETE'|Set-Content $OutputFile
+            }
+            foreach($case in 'success-denial','failure-denial','quota-denial','cleanup-denial','success-incomplete'){
+                $file=Join-Path $run "central-$case"
+                $held=$false
+                try {Invoke-Codex @{} $case 'workspace-write' $file}
+                catch {if(!(Test-SelfMaintenanceIsolationError $_)){throw};$held=$true}
+                if(!$held){throw "Central boundary missed $case"}
+            }
+            foreach($case in 'success','failure','quota','cleanup'){
+                $file=Join-Path $run "central-valid-$case"
+                $failed=$false
+                try {Invoke-Codex @{} $case 'workspace-write' $file}
+                catch {if($_.Exception.Message -ne "fixture $case"){throw};$failed=$true}
+                if($failed -ne ($case -ne 'success')){throw "Central gate changed normal outcome $case"}
+            }
+            $selfMaintenanceRoot=$null
+            Invoke-Codex @{} 'success-denial' 'workspace-write' (Join-Path $run 'ordinary-no-extra-boundary')
         }
         # A valid candidate must still reach the existing quota-pause path.
         & {

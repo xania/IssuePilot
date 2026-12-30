@@ -91,10 +91,7 @@ function Invoke-Codex($Settings,$PromptText,$Sandbox,$OutputFile) {
     if ($key -eq 'ordinary-restriction' -and $PromptText -notmatch 'Do not change the worker') { throw 'Ordinary restriction lost' }
     $script:calls+= "$selectedProvider/$Sandbox"
     if ($key -eq 'self-maintenance-quota-denial') {
-        'MXC denied the requested write before an external quota pause.'|Set-Content "$OutputFile.stderr"
-        $agentFailure=[InvalidOperationException]::new('Mock external quota pause')
-        $agentFailure.Data['test-quota']=$true
-        . ([scriptblock]::Create($capturedFailure.Extent.Text))
+        Invoke-VerifiedCodexFixture $Settings $PromptText $Sandbox $OutputFile
     }
     if ($selectedProvider -eq 'Codex' -and $script:quotaOnce) {
         $script:quotaOnce=$false
@@ -164,8 +161,17 @@ try {
             if(!$held -or ($calls -join ',') -ne 'Ollama/workspace-write,Codex/workspace-write' -or $saved){throw 'Mixed cloud-fallback denial escaped into commit or another model'}
         }
         $workerAst=[System.Management.Automation.Language.Parser]::ParseFile((Join-Path $PSScriptRoot '../worker.ps1'),[ref]$null,[ref]$null)
-        $capturedFailure=$workerAst.Find({param($node) $node -is [System.Management.Automation.Language.IfStatementAst] -and $node.Extent.Text.StartsWith('if ($agentFailure)')},$true)
-        if(!$capturedFailure){throw 'Missing captured failure branch'}
+        $entry=$workerAst.Find({param($node) $node -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -eq 'Invoke-Codex'},$true)
+        if(!$entry){throw 'Missing verified agent entry'}
+        . ([scriptblock]::Create($entry.Extent.Text.Replace('function Invoke-Codex(','function Invoke-VerifiedCodexFixture(')))
+        $state=$root;$baseSha="fixture";$worktree=$root
+        function Assert-SelfMaintenanceAgentPreflight {}
+        function Invoke-CodexProcess($Settings,$PromptText,$Sandbox,$OutputFile) {
+            'MXC denied the requested write before an external quota pause.'|Set-Content "$OutputFile.stderr"
+            $e=[InvalidOperationException]::new('Mock external quota pause')
+            $e.Data['test-quota']=$true
+            throw $e
+        }
         Reset-Test 'self-maintenance-quota-denial'
         $held=$false
         try {Invoke-PaidAgent $cfg.codex.fallback $codingStandards 'workspace-write' 'fixture' 'fixture quota'|Out-Null}
