@@ -428,7 +428,7 @@ try {
     Invoke-HybridReview ("Review fixture." + [Environment]::NewLine + (Get-CodingStandards)) 'head' 'base' -CloudOnly
     $checks='passed'
     Invoke-HybridAutoMerge 'head' 'base' -Wait
-    if($merges -or $disposition -ne 'human-review' -or $reason -ne 'Fixture foreign pin' -or !(Test-Path (Join-Path $locks "$key.integration-hold")) -or ($calls -join ',') -ne 'Codex/read-only'){throw 'Resumed CI gate bypassed submodule trust hold'}
+    if($merges -or $disposition -ne 'human-review' -or $reason -cne 'Repository fixture/project; branch readypilot/issue-36. Fixture foreign pin' -or !(Test-Path (Join-Path $locks "$key.integration-hold")) -or ($calls -join ',') -ne 'Codex/read-only'){throw 'Resumed CI gate bypassed submodule trust hold'}
     Reset-Test 'stale-ci-evidence';$checks='passed'
     Invoke-HybridReview ("Review fixture." + [Environment]::NewLine + (Get-CodingStandards)) 'head' 'base' -CloudOnly
     if($merges -or $disposition -ne 'agent-approved'){throw 'Stale CI evidence permitted merge or discarded code review'}
