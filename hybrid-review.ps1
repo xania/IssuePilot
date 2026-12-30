@@ -184,7 +184,9 @@ function Confirm-MergeSubmoduleSnapshot([string]$Sha,[string]$BaseSha) {
     if ((Get-LiveBranchCommit $repo $base) -cne $BaseSha) {throw 'Merge base changed before submodule verification.'}
     $checkout=Sync-Repository
     $null=Invoke-GuardedCheckoutGit $checkout @('fetch','--no-tags','--no-recurse-submodules','--no-write-fetch-head','origin',"refs/pull/$($pr.number)/head")
-    $tree=Join-Path $runDir 'merge-verification-tree'
+    # Keep this basename no longer than review-tree: Git for Windows can reject
+    # a long GIT_DIR when normal worktree removal launches git status.
+    $tree=Join-Path $runDir 'merge-tree'
     Open-GuardedDetachedWorktree $checkout $tree $Sha $cfg
     Prepare-WorktreeSubmodules $tree $cfg $Sha -VerifyOnly
     $null=Remove-WorktreeSafely $checkout $tree
