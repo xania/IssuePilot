@@ -61,8 +61,7 @@ function Invoke-ErrorTriage {
             if(!$sha){$sha=Invoke-Checked git @('-C',$local,'rev-parse',"refs/remotes/origin/$base")}
         }
         if($sha -notmatch '^[a-f0-9]{40,64}$'){throw 'Invalid inspection commit'}
-        $null=Invoke-Checked git @('-C',$local,'worktree','add','--detach',$triageTree,$sha)
-        Prepare-WorktreeSubmodules $triageTree $cfg $repo $sha
+        Open-GuardedDetachedWorktree $local $triageTree $sha $cfg $repo
         $checkoutReady=$true
     } catch {
         if (Test-SubmoduleInfrastructureError $_) {
@@ -71,8 +70,9 @@ function Invoke-ErrorTriage {
             return
         }
         Add-Content -LiteralPath $script:LogFile -Value "Error triage inspection checkout unavailable: $_"
-        $null=New-Item -ItemType Directory -Path $triageTree -Force
-        $diagnosis+=' Inspection checkout unavailable; human decision required rather than guessing.'
+        'Inspection checkout could not be verified; no model launched.' | Set-Content -LiteralPath (Join-Path $locks "$key.integration-hold") -ErrorAction Stop
+        Request-Human 'Error triage checkout could not be verified. Existing files retained; no model was launched.'
+        return
     }
     $worktree=$triageTree
     try {

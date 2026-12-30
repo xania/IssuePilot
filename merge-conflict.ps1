@@ -125,12 +125,12 @@ function Invoke-MergeConflictRepair {
             return
         }
         Assert-IntegrationWorkspace $local $pr.headRefName $head $managedPath
-        $null=Invoke-Checked git @('-C',$local,'worktree','add','--detach',$worktree,$head)
+        $null=Open-GuardedDetachedWorktree $local $worktree $head $cfg $repo
         $prepared=$true
         @{pr=$pr.number;head=$head;base=$baseSha;run=$runDir} | ConvertTo-Json -Compress | Set-Content -LiteralPath $attemptPath
         $stage='merge conflict Git integration'
         Set-RunStage $stage
-        $merge=Invoke-NativeCaptured git @('-C',$worktree,'-c','submodule.recurse=false','merge','--no-commit','--no-ff','--no-autostash',$baseSha)
+        $merge=Invoke-GuardedCheckoutGit $worktree @('merge','--no-commit','--no-ff','--no-autostash',$baseSha) -Capture
         $paths=@(Get-ConflictPaths $worktree)
         if ($merge.exitCode -ne 0) {
             if (!$paths.Count) { throw 'Git merge failed without resolvable conflict paths.' }
@@ -310,7 +310,7 @@ function Assert-ImplementationCandidate([string]$Tree,[string]$Checkout,[string]
 function Merge-ImplementationBase([string]$Tree,[string]$Target,[scriptblock]$VerifyCandidate,[scriptblock]$ResolveConflicts,$Config,[string]$Repository) {
     & $VerifyCandidate
     $before=Invoke-Checked git @('-C',$Tree,'rev-parse','HEAD')
-    Prepare-WorktreeSubmodules $Tree $Config $Repository
+    Prepare-WorktreeSubmodules $Tree $Config $Repository $before
     $ancestry=Invoke-NativeCaptured git @('-C',$Tree,'merge-base','--is-ancestor',$Target,$before)
     if($ancestry.exitCode -eq 0){return $false}
     if($ancestry.exitCode -ne 1){throw 'Could not verify candidate base ancestry.'}
@@ -320,14 +320,14 @@ function Merge-ImplementationBase([string]$Tree,[string]$Target,[scriptblock]$Ve
     Test-Cancellation
     $ff=Invoke-NativeCaptured git @('-C',$Tree,'merge-base','--is-ancestor',$before,$Target)
     if($ff.exitCode -eq 0){
-        $null=Invoke-Checked git @('-C',$Tree,'-c','submodule.recurse=false','merge','--ff-only','--no-autostash',$Target)
+        $null=Invoke-GuardedCheckoutGit $Tree @('merge','--ff-only','--no-autostash',$Target)
         & $VerifyCandidate
         if((Invoke-Checked git @('-C',$Tree,'rev-parse','HEAD')) -cne $Target){throw 'Unexpected fast-forward result.'}
         Prepare-WorktreeSubmodules $Tree $Config $Repository $Target
         return $true
     }
     if($ff.exitCode -ne 1){throw 'Could not establish candidate ancestry.'}
-    $merge=Invoke-NativeCaptured git @('-C',$Tree,'-c','submodule.recurse=false','merge','--no-commit','--no-ff','--no-autostash',$Target)
+    $merge=Invoke-GuardedCheckoutGit $Tree @('merge','--no-commit','--no-ff','--no-autostash',$Target) -Capture
     & $VerifyCandidate
     $paths=@(Get-ConflictPaths $Tree)
     if($merge.exitCode -ne 0){

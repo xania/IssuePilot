@@ -1,3 +1,4 @@
+. (Join-Path $PSScriptRoot '../submodules.ps1')
 $ErrorActionPreference='Stop'
 Set-StrictMode -Version Latest
 . (Join-Path $PSScriptRoot '../review-policy.ps1')
@@ -39,6 +40,15 @@ $AllowHybridReview=$true
 $AllowAutoMerge=$true
 $AllowCloudFallback=$true
 function Test-Cancellation {}
+function Confirm-MergeSubmoduleSnapshot($Sha,$BaseSha) {
+    if ($Sha -cne 'head' -or $BaseSha -cne 'base') {throw 'Wrong merge snapshot'}
+    if ($key -eq 'submodule-trust-blocked') {
+        $failure=[InvalidOperationException]::new('Fixture untrusted module')
+        $failure.Data['issuepilot-submodule-infrastructure']=$true
+        $failure.Data['issuepilot-submodule-public']='Fixture foreign pin'
+        throw $failure
+    }
+}
 function Set-RunStage($Stage) {}
 function Get-Issue($Number){return @{state='open';labels=@(@{name='agent-approved'})}}
 function Test-Blocked($Item,$Name){return $false}
@@ -187,6 +197,7 @@ try {
         . ([scriptblock]::Create($entry.Extent.Text.Replace('function Invoke-Codex(','function Invoke-VerifiedCodexFixture(')))
         $state=$root;$baseSha="fixture";$worktree=$root
         function Assert-SelfMaintenanceAgentPreflight {}
+        function Assert-AgentWorktreeSubmodules {}
         function Invoke-CodexProcess($Settings,$PromptText,$Sandbox,$OutputFile) {
             if($key -like 'self-maintenance-evidence-*'){
                 $verdict=$key.Split('-')[-1]
@@ -397,6 +408,11 @@ try {
     Invoke-HybridAutoMerge 'head' 'base' -Wait
     if($merges -ne 1 -or ($calls -join ',') -ne 'Codex/read-only'){throw 'CI status required another paid review'}
 
+    Reset-Test 'submodule-trust-blocked';$checks='pending'
+    Invoke-HybridReview ("Review fixture." + [Environment]::NewLine + (Get-CodingStandards)) 'head' 'base' -CloudOnly
+    $checks='passed'
+    Invoke-HybridAutoMerge 'head' 'base' -Wait
+    if($merges -or $disposition -ne 'human-review' -or $reason -ne 'Fixture foreign pin' -or !(Test-Path (Join-Path $locks "$key.integration-hold")) -or ($calls -join ',') -ne 'Codex/read-only'){throw 'Resumed CI gate bypassed submodule trust hold'}
     Reset-Test 'stale-ci-evidence';$checks='passed'
     Invoke-HybridReview ("Review fixture." + [Environment]::NewLine + (Get-CodingStandards)) 'head' 'base' -CloudOnly
     if($merges -or $disposition -ne 'agent-approved'){throw 'Stale CI evidence permitted merge or discarded code review'}

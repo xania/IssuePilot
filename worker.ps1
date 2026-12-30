@@ -36,6 +36,7 @@ function Invoke-Codex($Settings,$PromptText,$Sandbox,$OutputFile) {
     if ($Sandbox -eq 'workspace-write' -and $selfMaintenanceRoot) {
         Assert-SelfMaintenanceAgentPreflight $cfg $repo $n $state $worktree $local $PSScriptRoot $baseSha $selfMaintenanceRoot $runDir $selectedProvider
     }
+    if ($worktree) {Assert-AgentWorktreeSubmodules $worktree $cfg $repo}
     # All process outcomes (success, failure, interruption, cleanup failure)
     # cross this single boundary before the dispatcher can interpret them.
     $failureDiagnostic=''
@@ -228,9 +229,8 @@ function Invoke-Review {
     $reviewTree = Join-Path $runDir 'review-tree'
     $null = Invoke-Checked git @('-C',$local,'fetch','--no-tags','--no-recurse-submodules','--no-write-fetch-head','origin',"refs/pull/$($pr.number)/head","refs/heads/${baseRef}:refs/remotes/origin/$baseRef")
     $mergeBase = Invoke-Checked git @('-C',$local,'merge-base',$sha,"refs/remotes/origin/$baseRef")
-    $null = Invoke-Checked git @('-C',$local,'worktree','add','--detach',$reviewTree,$sha)
+    Open-GuardedDetachedWorktree $local $reviewTree $sha $cfg $repo
     $worktree = $reviewTree
-    Prepare-WorktreeSubmodules $worktree $cfg $repo $sha
     try {
         $file = Join-Path $runDir 'review.md'
         $text = @"
@@ -394,7 +394,7 @@ try {
                 $selfMaintenanceRoot=Open-VerifiedSelfMaintenanceWorktree $cfg $repo $n $state $managedPath $local $PSScriptRoot $baseSha $branch
                 $worktree=$selfMaintenanceRoot
             } else {
-                $worktree=Open-IssueWorktree $branch $managedPath
+                $worktree=Open-IssueWorktree $branch $managedPath $null $cfg $repo
             }
             $afterOpen=Get-ImplementationRefs $local $repo $n $base $branch
             Assert-ImplementationRefContinuity $initialRefs $afterOpen
@@ -405,7 +405,7 @@ try {
                 throw 'Detached candidate is not derived from the verified base.'
             }
         } catch {
-            if(Test-SelfMaintenanceIsolationError $_){throw}
+            if((Test-SelfMaintenanceIsolationError $_) -or (Test-SubmoduleInfrastructureError $_)){throw}
             throw (New-ImplementationIntegrationError $_.Exception.Message)
         }
         $errorRepairPrompt = ''
@@ -520,7 +520,7 @@ try {
                 Assert-PushDestination $worktree $repo
                 $published=Publish-VerifiedImplementation $worktree $branch $initialRefs.Head $verifiedHead $base $baseSha
             } catch {
-                if(Test-SelfMaintenanceIsolationError $_){throw}
+                if((Test-SelfMaintenanceIsolationError $_) -or (Test-SubmoduleInfrastructureError $_)){throw}
                 throw (New-ImplementationIntegrationError $_.Exception.Message)
             }
             if (!$pr -or $pr.isCrossRepository -or $pr.headRefName -ne $branch) {
@@ -601,7 +601,7 @@ try {
         $record=Read-HybridRecord 'correction'
         if($record){$record|Add-Member NoteProperty state 'blocked' -Force;$record|Add-Member NoteProperty reconciledState 'claim-failed' -Force;Write-HybridRecord 'correction' $record}
         try {Complete-AgentHandoffs 'blocked'} catch {Write-LocalCleanupWarning 'Could not flag failed correction handoff.'}
-        Request-Human (Get-SubmodulePublicReason $failure)
+        Request-Human 'Correction handoff could not be verified. Inspect the retained candidate and current PR.'
         return
     }
     if (Test-SelfMaintenanceIsolationError $failure) {

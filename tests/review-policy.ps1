@@ -30,6 +30,10 @@ function Test-Cancellation {}
 function Prepare-WorktreeSubmodules($Tree,$Config,$Repository,$Head) {
     if ($Head -cne 'head-sha') { throw 'Review prepared a different commit' }
 }
+function Open-GuardedDetachedWorktree($Checkout,$Path,$Head,$Config,$Repository) {
+    if ($Head -cne 'head-sha') {throw 'Review requested a different commit'}
+    Prepare-WorktreeSubmodules $Path $Config $Repository $Head
+}
 function Test-UsagePauseError($ErrorRecord) { return $false }
 function Set-ClosedPRStatus($Pull) { throw 'Unexpected closed PR' }
 function Request-Human($Message) { $script:status = 'human-review'; $script:reason = $Message }

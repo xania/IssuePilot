@@ -1,22 +1,43 @@
 . "$PSScriptRoot/provenance.ps1"
-function Get-ApprovedSubmoduleUrls($Config,[string]$Repository) {
-    if (!$Config.PSObject.Properties['submoduleUrls']) { return }
-    $policy=$Config.submoduleUrls.PSObject.Properties[$Repository]
-    if ($policy) { return $policy.Value }
-}
-
-function Get-SubmodulePins([string[]]$Git) {
-    $entries=Invoke-NativeCaptured git ($Git+@('ls-files','--stage','-z'))
+function Get-SubmodulePins([string[]]$Git,[string]$Commit) {
+    $entries=if ($Commit) {Invoke-NativeCaptured git ($Git+@('ls-tree','-r','-z',$Commit))} else {Invoke-NativeCaptured git ($Git+@('ls-files','--stage','-z'))}
     if ($entries.exitCode) { throw 'Could not read the submodule index.' }
     foreach ($entry in $entries.output.Split([char]0,[StringSplitOptions]::RemoveEmptyEntries)) {
         if (!$entry.StartsWith('160000 ')) { continue }
-        if ($entry -cnotmatch '^160000 ([a-f0-9]{40}|[a-f0-9]{64}) 0\t([a-zA-Z0-9_ .-]+(/[a-zA-Z0-9_ .-]+)*)\z') {
+        $pattern=if ($Commit) {'^160000 commit ([a-f0-9]{40}|[a-f0-9]{64})\t([a-zA-Z0-9_ .-]+(/[a-zA-Z0-9_ .-]+)*)\z'} else {'^160000 ([a-f0-9]{40}|[a-f0-9]{64}) 0\t([a-zA-Z0-9_ .-]+(/[a-zA-Z0-9_ .-]+)*)\z'}
+        if ($entry -cnotmatch $pattern) {
             throw 'Unresolved or unsupported gitlink.'
         }
         [pscustomobject]@{Commit=$Matches[1]; Path=$Matches[2]}
     }
 }
 
+# Reject any populated Git registration not in the authorized gitlink shape.
+# Skip expected child roots here; each child is checked recursively after its
+# exact pin and registration are verified. Never traverse links.
+function Assert-SubmoduleTopology([string]$Tree,[object[]]$Pins) {
+    $approved=[Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+    foreach($pin in $Pins){[void]$approved.Add([IO.Path]::GetFullPath((Join-Path $Tree $pin.Path)))}
+    $pending=[Collections.Generic.Stack[string]]::new()
+    $pending.Push([IO.Path]::GetFullPath($Tree))
+    $count=0
+    while($pending.Count) {
+        $dir=$pending.Pop()
+        if (++$count -gt 100000) {throw 'Submodule topology exceeds safe inspection bound.'}
+        $entries=@(Get-ChildItem -LiteralPath $dir -Force -ErrorAction Stop)
+        $names=@($entries|ForEach-Object Name)
+        if ('HEAD' -iin $names -and ('objects' -iin $names -or 'commondir' -iin $names)) {throw 'Unregistered nested bare Git repository.'}
+        foreach($entry in $entries) {
+            if ($entry.Name -ieq '.git') {
+                if ($dir -ine [IO.Path]::GetFullPath($Tree)) {throw 'Unregistered or removed submodule checkout retained.'}
+                continue
+            }
+            if (!$entry.PSIsContainer) {continue}
+            if ($entry.Attributes -band [IO.FileAttributes]::ReparsePoint -or $entry.LinkType) {throw 'Unverifiable linked directory in submodule topology.'}
+            if (!$approved.Contains($entry.FullName)) {$pending.Push($entry.FullName)}
+        }
+    }
+}
 function Assert-SafeSubmodulePath([string]$Relative) {
     if ($Relative -cnotmatch '^[a-zA-Z0-9_ .-]+(/[a-zA-Z0-9_ .-]+)*\z' -or
         @($Relative.Split('/') | Where-Object {
@@ -76,11 +97,16 @@ function Update-PinnedSubmodules(
     $git=@('-C',$Tree)+$options
     $pins=@(Get-SubmodulePins $git)
     if ($ExpectedHead) {
-        if ((Invoke-Checked git ($git+@('rev-parse','HEAD'))) -cne $ExpectedHead -or
-            (Invoke-NativeCaptured git ($git+@('diff-index','--cached','--quiet','--ignore-submodules=none',$ExpectedHead,'--'))).exitCode) {
-            throw 'Submodule verification requires the exact candidate commit and index.'
+        if ((Invoke-Checked git ($git+@('rev-parse','HEAD'))) -cne $ExpectedHead) {throw 'Submodule verification requires the exact candidate commit.'}
+        $committed=@(Get-SubmodulePins $git $ExpectedHead)
+        $committedKeys=@($committed|ForEach-Object {"$($_.Commit) $($_.Path)"}|Sort-Object)
+        $indexedKeys=@($pins|ForEach-Object {"$($_.Commit) $($_.Path)"}|Sort-Object)
+        if (($committedKeys -join "`n") -cne ($indexedKeys -join "`n") -or
+            (Invoke-NativeCaptured git ($git+@('diff-index','--cached','--quiet',$ExpectedHead,'--','.gitmodules'))).exitCode) {
+            throw 'Submodule declaration or pin differs from the committed candidate.'
         }
     }
+    Assert-SubmoduleTopology $Tree $pins
     if (!$pins.Count) { return }
 
     $null=Get-PlainAbsolutePath $Tree
@@ -156,6 +182,7 @@ function Update-PinnedSubmodules(
             throw 'Retained partial submodule initialization.'
         }
 
+        if (!$LocalFixture) { $before=Get-VerifiedSubmoduleSnapshot $url $pin.Commit $Owner; if ($before.Base -cne $snapshot.Base -or $before.Default -cne $snapshot.Default -or $before.Repository -cne $snapshot.Repository -or $before.RepositoryId -ne $snapshot.RepositoryId) {throw 'Submodule authorization changed before checkout.'} }
         if ($current -cne $pin.Commit) {
             if ($VerifyOnly) { throw 'Submodule checkout does not match its pin.' }
             if ($current -and (Invoke-NativeCaptured git ($childGit+@('cat-file','-e',"$($pin.Commit)^{commit}"))).exitCode) {
@@ -172,7 +199,7 @@ function Update-PinnedSubmodules(
         Update-PinnedSubmodules $child $ApprovedUrls $pin.Commit -VerifyOnly:$VerifyOnly -LocalFixture:$LocalFixture -Owner $Owner
         if (!$LocalFixture) {
             $checked=Get-VerifiedSubmoduleSnapshot $url $pin.Commit $Owner
-            if ($checked.Base -cne $snapshot.Base -or $checked.Default -cne $snapshot.Default -or $checked.Repository -cne $snapshot.Repository) {
+            if ($checked.Base -cne $snapshot.Base -or $checked.Default -cne $snapshot.Default -or $checked.Repository -cne $snapshot.Repository -or $checked.RepositoryId -ne $snapshot.RepositoryId) {
                 throw 'Submodule authorization changed before handover.'
             }
         }
@@ -202,4 +229,31 @@ function Get-SubmodulePublicReason($Failure) {
         return [string]$Failure.Exception.Data['issuepilot-submodule-public']
     }
     return 'Submodule preparation stopped; inspect the retained candidate.'
+}
+# Enumerate only registrations already verified by Prepare-WorktreeSubmodules.
+function Get-VerifiedSubmoduleRoots([string]$Tree,[string]$Head) {
+    foreach($pin in @(Get-SubmodulePins (Get-GuardedCheckoutArguments $Tree) $Head)) {
+        $child=Get-PlainAbsolutePath (Join-Path $Tree $pin.Path)
+        if ((Invoke-Checked git @('-C',$child,'rev-parse','HEAD')) -cne $pin.Commit) {
+            throw 'Verified submodule identity changed before candidate check.'
+        }
+        $child
+        Get-VerifiedSubmoduleRoots $child $pin.Commit
+    }
+}
+function Assert-AgentWorktreeSubmodules([string]$Tree,$Config,[string]$Repository) {
+    $actualHead=Invoke-Checked git @('-C',$Tree,'rev-parse','HEAD')
+    $merging=Invoke-NativeCaptured git @('-C',$Tree,'rev-parse','--verify','MERGE_HEAD')
+    if ($merging.exitCode -eq 0) {
+        Prepare-WorktreeSubmodules $Tree $Config $Repository -VerifyOnly
+    } else {
+        Prepare-WorktreeSubmodules $Tree $Config $Repository $actualHead -VerifyOnly
+    }
+}
+function New-GuardedCheckoutFailure($Failure) {
+    if ($Failure.Exception.Data.Contains('issuepilot-submodule-infrastructure')) {return $Failure.Exception}
+    $result=[InvalidOperationException]::new('Guarded checkout stopped before agent handover. Inspect the retained candidate.', $Failure.Exception)
+    $result.Data['issuepilot-submodule-infrastructure']=$true
+    $result.Data['issuepilot-submodule-public']=$result.Message
+    return $result
 }

@@ -19,7 +19,7 @@ function Invoke-Checked([string]$File,[string[]]$Arguments) {
 function G([string[]]$Arguments) { Invoke-Checked git $Arguments }
 function Test-Cancellation {}
 function Prepare-WorktreeSubmodules($Tree,$Config,$Repository,$ExpectedHead) {
-    Update-PinnedSubmodules $Tree @(Get-ApprovedSubmoduleUrls $Config $Repository) $ExpectedHead -LocalFixture
+    Update-PinnedSubmodules $Tree @($Config.submoduleUrls.PSObject.Properties[$Repository].Value) $ExpectedHead -LocalFixture
 }
 function Assert-Pin($Tree,$Head,$Pin,$Sources) {
     Update-PinnedSubmodules $Tree $Sources $Head -LocalFixture -VerifyOnly
@@ -89,6 +89,10 @@ try {
         [IO.File]::Delete($sentinel)
         Update-PinnedSubmodules $tree $sources $old -LocalFixture
         if (Test-Path -LiteralPath $sentinel){throw 'Checkout hook ran during trusted submodule preparation.'}
+        $guarded=Join-Path $root 'guarded'
+        Open-GuardedDetachedWorktree $source $guarded $old $configPolicy 'fixture/project'
+        Assert-Pin $guarded $old $oldPin $sources
+        if (Test-Path -LiteralPath $sentinel){throw 'Checkout hook ran in central worktree operation.'}
     } finally {
         foreach($name in $saved.Keys){[Environment]::SetEnvironmentVariable($name,$saved[$name],'Process')}
         $null=G @('-C',$source,'switch','main')
@@ -130,6 +134,20 @@ try {
     try { Update-PinnedSubmodules $failedTree @($leaf) $base -LocalFixture } catch { $failed=$_.Exception.Message -like '*requires repository-specific approval*' }
     if (!$failed -or (Test-Path "$failedTree/modules/vendor/.git")) { throw 'Unapproved source was fetched.' }
 
+    # A staged deletion must not hide a committed, populated module.
+    $null=G @('-C',$verifier,'rm','--cached','--','modules/vendor')
+    $blocked=$false
+    try {Update-PinnedSubmodules $verifier $sources $integrated -LocalFixture -VerifyOnly} catch {$blocked=$_.Exception.Message -like '*differs from the committed candidate*'}
+    if (!$blocked -or !(Test-Path "$verifier/modules/vendor/.git")) {throw 'Staged gitlink removal hid retained module.'}
+    # Detached arbitrary or obsolete module metadata must be rejected even if
+    # there are no current gitlinks at all. Do not clean it up on failure.
+    $obsolete=Join-Path $root 'obsolete'
+    $null=G @('-C',$source,'worktree','add','--detach',$obsolete,$empty)
+    $nestedPath=Join-Path $obsolete 'obsolete-module'
+    $null=G @('init','-q',$nestedPath)
+    $blocked=$false
+    try {Update-PinnedSubmodules $obsolete $sources $empty -LocalFixture -VerifyOnly} catch {$blocked=$_.Exception.Message -like '*Unregistered*'}
+    if (!$blocked -or !(Test-Path "$nestedPath/.git")) {throw 'Obsolete nested module checkout was missed or destroyed.'}
     Move-Item -LiteralPath $module -Destination (Join-Path $root 'offline')
     $failed=$false
     try { Update-PinnedSubmodules $failedTree $sources $base -LocalFixture } catch { $failed=$_.Exception.Message -like '*Fixture Git command failed*' }

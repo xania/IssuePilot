@@ -178,6 +178,17 @@ function Save-CiReviewApproval([string]$Sha,[string]$BaseSha) {
     "$($pr.number):$Sha"|Set-Content -LiteralPath (Join-Path $locks "$key.approved")
     Set-IssueStatus $labels.approved '0E8A16'
 }
+function Confirm-MergeSubmoduleSnapshot([string]$Sha,[string]$BaseSha) {
+    $base=$pr.baseRefName
+    if (!$base -or $base.StartsWith('-')) {throw 'Could not determine trusted merge base branch.'}
+    if ((Get-LiveBranchCommit $repo $base) -cne $BaseSha) {throw 'Merge base changed before submodule verification.'}
+    $checkout=Sync-Repository
+    $null=Invoke-Checked git @('-C',$checkout,'fetch','--no-tags','--no-recurse-submodules','--no-write-fetch-head','origin',"refs/pull/$($pr.number)/head")
+    $tree=Join-Path $runDir 'merge-verification-tree'
+    Open-GuardedDetachedWorktree $checkout $tree $Sha $cfg $repo
+    Prepare-WorktreeSubmodules $tree $cfg $repo $Sha -VerifyOnly
+    $null=Remove-WorktreeSafely $tree
+}
 function Invoke-HybridAutoMerge([string]$Sha,[string]$BaseSha,[switch]$Wait) {
     $approval=Join-Path $locks "$key.approved"
     $record=Read-CiReviewApproval $key
@@ -225,6 +236,7 @@ function Invoke-HybridAutoMerge([string]$Sha,[string]$BaseSha,[switch]$Wait) {
                         Write-Host 'Issue approval or dependencies changed; merge withheld.'
                         return
                     }
+                    Confirm-MergeSubmoduleSnapshot $Sha $BaseSha
                     $last=Get-HybridPR
                     if(!(Test-HybridPR $last $Sha $BaseSha)){Requeue-StaleReview $last $Sha $BaseSha;return}
                     $null=Invoke-Checked gh @('pr','merge',$pr.url,'--squash','--match-head-commit',$Sha)
@@ -234,6 +246,10 @@ function Invoke-HybridAutoMerge([string]$Sha,[string]$BaseSha,[switch]$Wait) {
                     return
                 }
             } catch {
+                if (Test-SubmoduleInfrastructureError $_) {
+                    $_.Exception.Message | Set-Content -LiteralPath (Join-Path $locks "$key.integration-hold") -ErrorAction Stop
+                    Request-Human (Get-SubmodulePublicReason $_); return
+                }
                 Add-Content -LiteralPath $script:LogFile -Value "Automatic merge not confirmed: $_"
                 Request-Human "Automatic merge could not be confirmed for $($pr.url). Check GitHub and required branch rules."
                 return
