@@ -10,7 +10,7 @@ function Write-HybridRecord([string] $Suffix,$Record) {
     $temp="$path.$PID.tmp"
     try {
         $Record | ConvertTo-Json -Depth 8 -Compress | Set-Content -LiteralPath $temp
-        [IO.File]::Move($temp,$path,$true)
+        Move-StateFileWithRetry $temp $path
     } finally { Remove-Item -LiteralPath $temp -ErrorAction SilentlyContinue }
 }
 # Called by the worker with its existing issue lock held, before claiming

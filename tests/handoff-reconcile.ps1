@@ -4,7 +4,7 @@ Set-StrictMode -Version Latest
 . (Join-Path $PSScriptRoot '../hybrid-review.ps1')
 . (Join-Path $PSScriptRoot '../error-triage.ps1')
 $common=[Management.Automation.Language.Parser]::ParseFile((Join-Path $PSScriptRoot '../common.ps1'),[ref]$null,[ref]$null)
-foreach($name in 'Get-Key','Test-PendingErrorRepair','Get-JobKind'){
+foreach($name in 'Get-Key','Test-PendingErrorRepair','Get-JobKind','Move-StateFileWithRetry'){
     $f=$common.Find({param($node) $node -is [Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -eq $name},$true)
     . ([scriptblock]::Create($f.Extent.Text))
 }

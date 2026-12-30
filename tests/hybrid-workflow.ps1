@@ -16,7 +16,7 @@ foreach ($status in 'REVIEW','NEEDS_CLOUD','COMPLETE','CHANGES_REQUESTED','HUMAN
 . (Join-Path $PSScriptRoot '../hybrid-review.ps1')
 # Load only read-only approval helpers; common.ps1 otherwise initializes live state.
 $commonAst=[Management.Automation.Language.Parser]::ParseFile((Join-Path $PSScriptRoot '../common.ps1'),[ref]$null,[ref]$null)
-foreach($name in 'Read-CiReviewApproval','Test-CiReviewApproval'){
+foreach($name in 'Read-CiReviewApproval','Test-CiReviewApproval','Move-StateFileWithRetry'){
     $definition=$commonAst.Find({param($node) $node -is [Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -eq $name},$true)
     . ([scriptblock]::Create($definition.Extent.Text))
 }

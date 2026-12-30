@@ -194,15 +194,27 @@ function Assert-LocalSandboxReady([switch] $IncludeCodex) {
         [Environment]::SetEnvironmentVariable('CODEX_OSS_BASE_URL',$originalUrl,'Process')
     }
 }
+
+# Windows can report a transient reader/antivirus sharing denial as either
+# IOException or UnauthorizedAccessException. Never change ACLs or overwrite
+# through a different path; retry the same atomic operation for a short bound.
+function Move-StateFileWithRetry([string]$Source,[string]$Destination) {
+    for($attempt=0;$attempt -lt 40;$attempt++){
+        try {[IO.File]::Move($Source,$Destination,$true);return}
+        catch {
+            $cause=$_.Exception
+            while($cause.InnerException -and $cause -isnot [IO.IOException] -and $cause -isnot [UnauthorizedAccessException]){$cause=$cause.InnerException}
+            if(($cause -isnot [IO.IOException] -and $cause -isnot [UnauthorizedAccessException]) -or $attempt -eq 39){throw}
+            Start-Sleep -Milliseconds 50
+        }
+    }
+}
 function Set-RunStage([string] $Value) {
     $path=Join-Path $runDir 'stage'
     $temp="$path.$PID.tmp"
     try {
         Set-Content -LiteralPath $temp -Value $Value
-        for($i=0;$i -lt 20;$i++) {
-            try { [IO.File]::Move($temp,$path,$true); return }
-            catch [IO.IOException] { if($i -eq 19){throw}; Start-Sleep -Milliseconds 50 }
-        }
+        Move-StateFileWithRetry $temp $path
     } finally { Remove-Item -LiteralPath $temp -ErrorAction SilentlyContinue }
 }
 function Get-GitHubRepository([string] $Url) {
@@ -253,7 +265,7 @@ function Write-UsagePause($Record) {
     $temp = "$usagePauseFile.$PID.$([guid]::NewGuid().ToString('N')).tmp"
     try {
         $Record | ConvertTo-Json -Compress | Set-Content -LiteralPath $temp -Encoding utf8
-        [IO.File]::Move($temp,$usagePauseFile,$true)
+        Move-StateFileWithRetry $temp $usagePauseFile
     } finally { Remove-Item -LiteralPath $temp -ErrorAction SilentlyContinue }
 }
 function Test-UsageProbe($Record) {
