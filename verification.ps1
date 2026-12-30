@@ -157,8 +157,9 @@ function Invoke-RepositoryVerification($Policy,[string]$Tree,[string]$Head,[stri
     $capture=Invoke-SandboxProbeProcess $selectedProvider $arguments -TimeoutSeconds 1200 -CheckCancellation { Test-Cancellation }
     Test-Cancellation
     $result=ConvertFrom-RepositoryVerificationEnvelope $capture $Head
+    Prepare-WorktreeSubmodules $Tree $cfg $Head -VerifyOnly
     if ((Invoke-Checked git @('-C',$Tree,'rev-parse','HEAD')) -cne $Head -or
-        (Invoke-GuardedCheckoutGit $Tree @('status','--porcelain','--untracked-files=all'))) {
+        (Invoke-GuardedCheckoutGit $Tree @('status','--porcelain','--untracked-files=all','--ignore-submodules=all'))) {
         throw 'Repository verification changed the candidate.'
     }
     return @{version=1;status=$result.status;warnings=$result.warnings;warningsDropped=$result.warningsDropped;head=$Head;base=$BaseSha;adapterHash=$Policy.sha256;check=$Policy.requiredCheck;appId=$Policy.checkAppId;startedAt=$startedAt}

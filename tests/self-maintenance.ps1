@@ -254,6 +254,11 @@ try {
             if(!$held -or (Test-Path $sentinel) -or (Invoke-Checked git @('-C',$candidate,'diff','--cached','--name-only')).Trim()){throw 'Candidate hook path reached staging or execution'}
         }
         $null=Invoke-Checked git @('-C',$candidate,'config','--worktree','core.hooksPath',$hooks)
+        & {
+            $production=$ast.Find({param($node) $node -is [Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -eq 'Invoke-Checked'},$true)
+            . ([scriptblock]::Create($production.Extent.Text))
+            Assert-Rejected {Assert-SelfMaintenanceGitExecution $candidate $candidate}
+        }
         Assert-Rejected {Get-VerifiedSelfMaintenanceRoot $config 'xania/IssuePilot' 11 $state $candidate $live $live $baseSha}
         Assert-Rejected {Assert-SelfMaintenanceCandidateIdentity $config 'xania/IssuePilot' 11 $state $candidate $live $live $baseSha $verified}
         $null=Invoke-Checked git @('-C',$candidate,'config','--worktree','--unset','core.hooksPath')
@@ -269,6 +274,11 @@ try {
         $null=New-Item -ItemType Junction -Path $linkedHooks -Target $hooks
         try {
             $null=Invoke-Checked git @('-C',$candidate,'config','--worktree','core.hooksPath',$linkedHooks)
+            & {
+                $production=$ast.Find({param($node) $node -is [Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -eq 'Invoke-Checked'},$true)
+                . ([scriptblock]::Create($production.Extent.Text))
+                Assert-Rejected {Assert-SelfMaintenanceGitExecution $candidate $candidate}
+            }
             Assert-Rejected {Get-VerifiedSelfMaintenanceRoot $config 'xania/IssuePilot' 11 $state $candidate $live $live $baseSha}
         } finally {
             $null=Invoke-Checked git @('-C',$candidate,'config','--worktree','--unset','core.hooksPath')

@@ -91,11 +91,12 @@ function Assert-CompleteSubmoduleCheckout([string[]]$Git,[switch]$ChangingPin) {
 
 function Update-PinnedSubmodules(
     [string]$Tree,[string[]]$ApprovedUrls,[string]$ExpectedHead,
-    [switch]$VerifyOnly,[switch]$LocalFixture,$Owner
+    [switch]$VerifyOnly,[switch]$LocalFixture,$Owner,[switch]$LocalRecheck
 ) {
+    if ($LocalRecheck -and !$VerifyOnly){throw 'Local recheck cannot initialize or fetch.'}
     $protocol=if ($LocalFixture) {'file'} else {'https'}
     $options=@('--literal-pathspecs','--no-replace-objects','-c','core.hooksPath=/dev/null','-c','core.fsmonitor=false',
-        '-c','submodule.recurse=false','-c','fetch.recurseSubmodules=false',
+        '-c','submodule.recurse=false','-c','fetch.recurseSubmodules=false','-c','diff.ignoreSubmodules=dirty',
         '-c','submodule.alternateLocation=no','-c','credential.helper=','-c','core.askPass=',
         '-c','protocol.allow=never','-c',"protocol.$protocol.allow=always",
         '-c','maintenance.auto=false','-c','gc.auto=0',
@@ -141,7 +142,7 @@ function Update-PinnedSubmodules(
             throw 'Unsupported submodule source. Use an approved absolute HTTPS URL.'
         }
         $snapshot=$null
-        if (!$LocalFixture) {
+        if (!$LocalFixture -and !$LocalRecheck) {
             try { $snapshot=Get-VerifiedSubmoduleSnapshot $url $pin.Commit $Owner } catch {
                 $reason='Submodule source or commit-range provenance could not be verified.'
                 if ($_.Exception.Message -cmatch '^Unverified or foreign submodule commit [a-f0-9]{40}\.$') {$reason=$_.Exception.Message}
@@ -179,6 +180,7 @@ function Update-PinnedSubmodules(
             }
             $null=Get-PlainAbsolutePath $metadata
             Assert-SubmoduleGitConfig $childGit
+            if ((Invoke-Checked git ($childGit+@('remote','get-url','--all','origin'))) -cne $url) {throw 'Retained submodule origin does not match its authorized declaration.'}
             if ((Invoke-Checked git ($childGit+@('rev-parse','--show-toplevel'))) -ine ($child.Replace('\','/'))) {
                 throw 'Submodule checkout is redirected.'
             }
@@ -189,7 +191,7 @@ function Update-PinnedSubmodules(
             throw 'Retained partial submodule initialization.'
         }
 
-        if (!$LocalFixture) { $before=Get-VerifiedSubmoduleSnapshot $url $pin.Commit $Owner; if ($before.Base -cne $snapshot.Base -or $before.Default -cne $snapshot.Default -or $before.Repository -cne $snapshot.Repository -or $before.RepositoryId -ne $snapshot.RepositoryId) {throw 'Submodule authorization changed before checkout.'} }
+        if (!$LocalFixture -and !$LocalRecheck) { $before=Get-VerifiedSubmoduleSnapshot $url $pin.Commit $Owner; if ($before.Base -cne $snapshot.Base -or $before.Default -cne $snapshot.Default -or $before.Repository -cne $snapshot.Repository -or $before.RepositoryId -ne $snapshot.RepositoryId) {throw 'Submodule authorization changed before checkout.'} }
         if ($current -cne $pin.Commit) {
             if ($VerifyOnly) { throw 'Submodule checkout does not match its pin.' }
             if ($current -and (Invoke-NativeCaptured git ($childGit+@('cat-file','-e',"$($pin.Commit)^{commit}"))).exitCode) {
@@ -201,10 +203,12 @@ function Update-PinnedSubmodules(
             if ($current) { $update+='--no-fetch' }
             $registration=@('-c',"submodule.$name.url=$url",'-c',"submodule.$name.active=true")
             $null=Invoke-Checked git ($git+$registration+$update+@('--',$pin.Path))
+            Assert-SubmoduleGitConfig $childGit
+            if ((Invoke-Checked git ($childGit+@('remote','get-url','--all','origin'))) -cne $url) {throw 'Initialized submodule origin differs from its authorized declaration.'}
             Assert-CompleteSubmoduleCheckout $childGit
         }
-        Update-PinnedSubmodules $child $ApprovedUrls $pin.Commit -VerifyOnly:$VerifyOnly -LocalFixture:$LocalFixture -Owner $Owner
-        if (!$LocalFixture) {
+        Update-PinnedSubmodules $child $ApprovedUrls $pin.Commit -VerifyOnly:$VerifyOnly -LocalFixture:$LocalFixture -Owner $Owner -LocalRecheck:$LocalRecheck
+        if (!$LocalFixture -and !$LocalRecheck) {
             $checked=Get-VerifiedSubmoduleSnapshot $url $pin.Commit $Owner
             if ($checked.Base -cne $snapshot.Base -or $checked.Default -cne $snapshot.Default -or $checked.Repository -cne $snapshot.Repository -or $checked.RepositoryId -ne $snapshot.RepositoryId) {
                 throw 'Submodule authorization changed before handover.'
@@ -216,7 +220,12 @@ function Update-PinnedSubmodules(
 function Prepare-WorktreeSubmodules([string]$Tree,$Config,[string]$ExpectedHead,[switch]$VerifyOnly) {
     try {
         $owner=if ($Config -and $Config.PSObject.Properties['submoduleOwner']) {$Config.submoduleOwner}
+        Assert-GuardedCheckoutPopulation $Tree
         Update-PinnedSubmodules $Tree @() $ExpectedHead -VerifyOnly:$VerifyOnly -Owner $owner
+        # No remote requests or child fetches follow this final recursive local
+        # verification. A changed earlier child cannot be hidden by sibling
+        # provenance lookups or by the last metadata refresh.
+        Update-PinnedSubmodules $Tree @() $ExpectedHead -VerifyOnly -Owner $owner -LocalRecheck
     } catch {
         $failure=[InvalidOperationException]::new("Submodule infrastructure preparation failed. $($_.Exception.Message)")
         $failure.Data['issuepilot-submodule-infrastructure']=$true
@@ -269,24 +278,37 @@ function Get-AuthorizedCheckoutIdentity([string]$Tree) {
     Assert-SubmoduleGitConfig $git
     $top=Get-PlainAbsolutePath (Invoke-Checked git ($git+@('rev-parse','--show-toplevel')))
     if($top -cne $path){throw 'Checkout top-level identity changed.'}
+    $gitDir=Get-PlainAbsolutePath (Invoke-Checked git ($git+@('rev-parse','--absolute-git-dir')))
+    $commonDir=Get-PlainAbsolutePath (Invoke-Checked git ($git+@('rev-parse','--path-format=absolute','--git-common-dir')))
+    $forward=Get-PlainAbsolutePath (Join-Path $path '.git')
+    $reverse=''
+    if (Test-Path -LiteralPath $forward -PathType Leaf) {
+        $pointer=[IO.File]::ReadAllText($forward).TrimEnd("`r","`n")
+        if (!$pointer.StartsWith('gitdir: ') -or
+            (Get-PlainAbsolutePath ([IO.Path]::GetFullPath($pointer.Substring(8),$path))) -cne $gitDir) {throw 'Invalid forward worktree registration.'}
+        $reverseFile=Get-PlainAbsolutePath (Join-Path $gitDir 'gitdir')
+        $reverse=Get-PlainAbsolutePath ([IO.File]::ReadAllText($reverseFile).TrimEnd("`r","`n"))
+        if ($reverse -cne $forward -or (Split-Path -Parent $gitDir) -cne (Join-Path $commonDir 'worktrees')) {throw 'Invalid reverse worktree registration.'}
+    } elseif ($forward -cne $gitDir -or $gitDir -cne $commonDir) {throw 'Standalone checkout registration is invalid.'}
+    $headFile=Get-PlainAbsolutePath (Join-Path $gitDir 'HEAD')
     return [pscustomobject]@{
-        Tree=$path
-        GitDir=(Get-PlainAbsolutePath (Invoke-Checked git ($git+@('rev-parse','--absolute-git-dir'))))
-        CommonDir=(Get-PlainAbsolutePath (Invoke-Checked git ($git+@('rev-parse','--path-format=absolute','--git-common-dir'))))
+        Tree=$path; GitDir=$gitDir; CommonDir=$commonDir
+        Forward=$forward; Reverse=$reverse; HeadIdentity=(Get-FileHash -LiteralPath $headFile -Algorithm SHA256).Hash
     }
 }
 function Assert-AuthorizedCheckoutIdentity([string]$Tree,$Authorization) {
     if(!$Authorization){throw 'Missing checkout authorization.'}
     $current=Get-AuthorizedCheckoutIdentity $Tree
     if($current.Tree -cne $Authorization.Tree -or $current.GitDir -cne $Authorization.GitDir -or
-        $current.CommonDir -cne $Authorization.CommonDir){throw 'Checkout registration changed after authorization.'}
+        $current.CommonDir -cne $Authorization.CommonDir -or $current.Forward -cne $Authorization.Forward -or
+        $current.Reverse -cne $Authorization.Reverse -or $current.HeadIdentity -cne $Authorization.HeadIdentity){throw 'Checkout registration or symbolic HEAD changed after authorization.'}
 }
 function New-AgentCheckoutAuthorization([string]$Tree,[string]$Head,[string]$MergeHead) {
     try {
         if (!$Head) {throw 'Missing trusted checkout HEAD.'}
         $identity=Get-AuthorizedCheckoutIdentity $Tree
         $fingerprint=if($MergeHead){Get-CheckoutSubmoduleFingerprint $Tree}else{''}
-        return [pscustomobject]@{Tree=$identity.Tree;GitDir=$identity.GitDir;CommonDir=$identity.CommonDir;Head=$Head;MergeHead=$MergeHead;Fingerprint=$fingerprint}
+        return [pscustomobject]@{Tree=$identity.Tree;GitDir=$identity.GitDir;CommonDir=$identity.CommonDir;Forward=$identity.Forward;Reverse=$identity.Reverse;HeadIdentity=$identity.HeadIdentity;Head=$Head;MergeHead=$MergeHead;Fingerprint=$fingerprint}
     } catch {throw (New-GuardedCheckoutFailure $_)}
 }
 # MERGE_HEAD is a file, not a porcelain single-ref lookup. Git permits
@@ -296,7 +318,7 @@ function Get-ExactMergeHead([string]$Tree) {
     $path=Join-Path $dir 'MERGE_HEAD'
     if (!(Test-Path -LiteralPath $path)) {return ''}
     $null=Get-PlainAbsolutePath $path
-    $record=[IO.File]::ReadAllText($path)
+    $record=[Text.Encoding]::ASCII.GetString([IO.File]::ReadAllBytes($path))
     if ($record -cnotmatch '\A([a-f0-9]{40}|[a-f0-9]{64})\r?\n\z') {throw 'Malformed or multiple merge parents.'}
     return $Matches[1]
 }

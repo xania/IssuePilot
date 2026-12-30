@@ -36,6 +36,8 @@ function Open-GuardedDetachedWorktree($Checkout,$Path,$Head,$Config) {
 }
 function Invoke-GuardedCheckoutGit($Path,$Arguments) { Invoke-Checked git (@('-C',$Path)+$Arguments) }
 function Assert-SubmoduleGitConfig {}
+function Get-SubmodulePins {return}
+function Assert-SubmoduleTopology {}
 function New-AgentCheckoutAuthorization($Tree,$Head) {return [pscustomobject]@{Tree=$Tree;Head=$Head;MergeHead=''}}
 function Test-UsagePauseError($ErrorRecord) { return $false }
 function Set-ClosedPRStatus($Pull) { throw 'Unexpected closed PR' }

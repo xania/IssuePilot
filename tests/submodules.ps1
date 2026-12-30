@@ -24,7 +24,9 @@ function G([string[]]$Arguments) {
 }
 function Test-Cancellation {}
 function Prepare-WorktreeSubmodules($Tree,$Config,$ExpectedHead,[switch]$VerifyOnly) {
+    Assert-GuardedCheckoutPopulation $Tree
     Update-PinnedSubmodules $Tree @($Config.fixtureUrls) $ExpectedHead -LocalFixture -VerifyOnly:$VerifyOnly
+    Update-PinnedSubmodules $Tree @($Config.fixtureUrls) $ExpectedHead -LocalFixture -VerifyOnly -LocalRecheck
 }
 function Assert-Pin($Tree,$Head,$Pin,$Sources) {
     Update-PinnedSubmodules $Tree $Sources $Head -LocalFixture -VerifyOnly
@@ -104,6 +106,20 @@ try {
         # A retry must use the previously authorized SHA, not observe a new one.
         $authorization=New-AgentCheckoutAuthorization $guarded $old
         Assert-AgentWorktreeSubmodules $guarded $configPolicy $authorization
+        $null=G @('-C',$guarded,'branch','same-sha-ref',$old)
+        $null=G @('-C',$guarded,'symbolic-ref','HEAD','refs/heads/same-sha-ref')
+        $rejected=$false
+        try {Assert-AgentWorktreeSubmodules $guarded $configPolicy $authorization} catch {$rejected=Test-SubmoduleInfrastructureError $_}
+        if(!$rejected){throw 'Same-SHA symbolic HEAD change escaped authorization'}
+        $null=G @('-C',$guarded,'update-ref','--no-deref','HEAD',$old)
+        $reversePath=Join-Path (G @('-C',$guarded,'rev-parse','--absolute-git-dir')) 'gitdir'
+        $savedReverse=[IO.File]::ReadAllBytes($reversePath)
+        try {
+            "$source/.git"|Set-Content -LiteralPath $reversePath
+            $rejected=$false
+            try {Assert-AgentWorktreeSubmodules $guarded $configPolicy $authorization} catch {$rejected=Test-SubmoduleInfrastructureError $_}
+            if(!$rejected){throw 'Changed reverse registration escaped authorization'}
+        } finally {[IO.File]::WriteAllBytes($reversePath,$savedReverse)}
         $null=G @('-C',$guarded,'update-ref','HEAD',$empty)
         $rejected=$false
         try {Assert-AgentWorktreeSubmodules $guarded $configPolicy $authorization} catch {$rejected=Test-SubmoduleInfrastructureError $_}
@@ -122,6 +138,12 @@ try {
                 $rejected=$false
                 try {Assert-AgentWorktreeSubmodules $guarded $configPolicy $mergeAuthorization} catch {$rejected=Test-SubmoduleInfrastructureError $_}
                 if (!$rejected){throw 'Additional or malformed MERGE_HEAD parent escaped authorization'}
+            }
+            foreach($encoding in [Text.UTF8Encoding]::new($true),[Text.UnicodeEncoding]::new($false,$true)) {
+                [IO.File]::WriteAllBytes($mergePath, [byte[]]($encoding.GetPreamble()+$encoding.GetBytes("$empty`n")))
+                $rejected=$false
+                try {Assert-AgentWorktreeSubmodules $guarded $configPolicy $mergeAuthorization} catch {$rejected=Test-SubmoduleInfrastructureError $_}
+                if(!$rejected){throw 'BOM/UTF-16 merge record escaped authorization'}
             }
             $empty|Set-Content -LiteralPath $mergePath
             $null=G @('-C',$guarded,'update-index','--force-remove','modules/vendor')

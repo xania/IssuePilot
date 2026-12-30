@@ -5,7 +5,7 @@
 # and a successful detached checkout includes submodule verification.
 function Get-GuardedCheckoutArguments([string]$Path) {
     return @('-C',$Path,'--no-replace-objects','-c','core.hooksPath=/dev/null','-c','core.fsmonitor=false',
-        '-c','submodule.recurse=false','-c','fetch.recurseSubmodules=false',
+        '-c','submodule.recurse=false','-c','fetch.recurseSubmodules=false','-c','diff.ignoreSubmodules=dirty',
         '-c','filter.lfs.process=','-c','filter.lfs.clean=','-c','filter.lfs.smudge=','-c','filter.lfs.required=false',
         '-c','diff.astextplain.textconv=','-c','maintenance.auto=false','-c','gc.auto=0')
 }
@@ -18,20 +18,40 @@ function Invoke-GuardedCheckoutGit([string]$Path,[string[]]$Arguments,[switch]$C
         return $result
     } catch {throw (New-GuardedCheckoutFailure $_)}
 }
+function Get-GuardedPopulationMarker([string]$Path) {
+    $gitDir=Get-PlainAbsolutePath (Invoke-Checked git ((Get-GuardedCheckoutArguments $Path)+@('rev-parse','--absolute-git-dir')))
+    return (Join-Path $gitDir 'issuepilot-population-pending')
+}
+function Assert-GuardedCheckoutPopulation([string]$Path) {
+    $marker=Get-GuardedPopulationMarker $Path
+    $gitDir=Split-Path -Parent $marker
+    if ((Test-Path -LiteralPath $marker) -or (Test-Path -LiteralPath (Join-Path $gitDir 'index.lock'))) {throw 'Retained worktree population is incomplete.'}
+    $index=Join-Path $gitDir 'index'
+    if (!(Test-Path -LiteralPath $index -PathType Leaf)) {throw 'Retained candidate has no populated index; preserve it for inspection.'}
+    $null=Get-PlainAbsolutePath $index
+}
 function Complete-NewIssueWorktree([string]$Path,[scriptblock]$VerifyBeforePopulate) {
     if ($VerifyBeforePopulate) {$null=& $VerifyBeforePopulate $Path}
     if (@(Get-ChildItem -LiteralPath $Path -Force | Where-Object Name -cne '.git').Count) {
         throw 'New candidate is unexpectedly populated; preserve it for review.'
     }
+    $marker=Get-GuardedPopulationMarker $Path
+    'Population not yet complete.' | Set-Content -LiteralPath $marker -ErrorAction Stop
     $null=Invoke-GuardedCheckoutGit $Path @('read-tree','--reset','-u','--no-recurse-submodules','--no-sparse-checkout','HEAD')
     if ($VerifyBeforePopulate) {$null=& $VerifyBeforePopulate $Path}
+    Remove-Item -LiteralPath $marker -ErrorAction Stop
+    Assert-GuardedCheckoutPopulation $Path
 }
 function Confirm-GuardedWorktree([string]$Path,[string]$Head,$Config) {
     try {
         $null=Get-PlainAbsolutePath $Path
         Assert-SubmoduleGitConfig (Get-GuardedCheckoutArguments $Path)
+        Assert-GuardedCheckoutPopulation $Path
+        $authorization=New-AgentCheckoutAuthorization $Path $Head
         if ((Invoke-Checked git @('-C',$Path,'rev-parse','HEAD')) -cne $Head) {throw 'Guarded checkout identity changed.'}
         Prepare-WorktreeSubmodules $Path $Config $Head
+        Assert-AuthorizedCheckoutIdentity $Path $authorization
+        if (Get-ExactMergeHead $Path) {throw 'Unexpected merge state during checkout.'}
         if ((Invoke-Checked git @('-C',$Path,'rev-parse','HEAD')) -cne $Head) {throw 'Guarded checkout changed before handover.'}
     } catch {throw (New-GuardedCheckoutFailure $_)}
 }
@@ -41,7 +61,9 @@ function New-GuardedWorktree([string]$Checkout,[string]$Path,[string]$Head,$Conf
     if ($Head -cnotmatch '^[a-f0-9]{40,64}$') {throw 'Invalid exact checkout identity.'}
     $null=Invoke-GuardedCheckoutGit $Checkout (@('worktree','add','--no-checkout')+$Registration)
     if ((Invoke-Checked git @('-C',$Path,'rev-parse','HEAD')) -cne $Head) {throw 'Guarded checkout identity changed before population.'}
+    $authorization=New-AgentCheckoutAuthorization $Path $Head
     Complete-NewIssueWorktree $Path $VerifyBeforePopulate
+    Assert-AuthorizedCheckoutIdentity $Path $authorization
     Confirm-GuardedWorktree $Path $Head $Config
 }
 function Open-GuardedDetachedWorktree([string]$Checkout,[string]$Path,[string]$Head,$Config) {
@@ -98,6 +120,7 @@ function Open-IssueWorktree {
         throw "Unexpected branch in $path."
     }
     if ($remote -and $localTip) {
+        Confirm-GuardedWorktree $path $localTip $Config
         # Keep local commits and pending edits. Never reset or force-push.
         $tip=Invoke-Checked git @('-C',$local,'rev-parse',"refs/remotes/origin/$BranchName")
         if ($remote -cne ($tip+[char]9+$ref)) {throw 'Remote branch changed before integration.'}
@@ -157,7 +180,11 @@ function Remove-WorktreeSafely([string] $Checkout,[string] $Path) {
     try {
         # Normal Git removal only. A worktree with submodules or pending edits
         # may be intentionally retained; never force removal or delete its files.
-        Assert-SubmoduleGitConfig (Get-GuardedCheckoutArguments $Path)
+        $git=Get-GuardedCheckoutArguments $Path
+        Assert-SubmoduleGitConfig $git
+        $pins=@(Get-SubmodulePins $git)
+        Assert-SubmoduleTopology $Path $pins
+        if ($pins.Count) {throw 'Managed submodule worktree retained; no implicit child inspection during cleanup.'}
         $null = Invoke-GuardedCheckoutGit $Checkout @('worktree','remove',$Path)
         Write-Host "Removed worktree: $Path"
         return $true
@@ -391,7 +418,11 @@ function Assert-SelfMaintenanceGitExecution([string]$Path,[string]$Candidate) {
     if ($code -notin 0,1 -or ($code -eq 0 -and ($configured.Count -ne 1 -or ![IO.Path]::IsPathFullyQualified($configured[0])))) {
         throw 'Self-maintenance requires a verifiable absolute Git hooks path.'
     }
-    $effective=Invoke-Checked git @('-C',$Path,'rev-parse','--path-format=absolute','--git-path','hooks')
+        # This dedicated, non-executing metadata query must see the configured
+    # hooks path, not the mutation wrapper's /dev/null override.
+    $effective=@(git -C $Path rev-parse --path-format=absolute --git-path hooks)
+    if($LASTEXITCODE -ne 0 -or $effective.Count -ne 1){throw 'Effective Git hooks path could not be resolved.'}
+    $effective=$effective[0]
     if (![IO.Path]::IsPathFullyQualified($effective)) {throw 'Effective Git hooks path is not absolute.'}
     $hookRoot=[IO.Path]::GetFullPath($effective)
     if ((Test-PathContainedIn $hookRoot $Candidate) -or (Test-PathContainedIn $Candidate $hookRoot)) {
@@ -538,8 +569,7 @@ function Assert-SelfMaintenanceLocationBeforeOpen($Config,[string]$Repository,[i
         $null=Get-VerifiedSelfMaintenanceRoot $Config $Repository $IssueNumber $StateDirectory $Candidate $Checkout $Installation $VerifiedBase
         # An earlier rejected no-checkout registration has no index. Never
         # let an existing incomplete tree look like intentional deletions.
-        $index=Invoke-Checked git @('-C',$expected,'rev-parse','--path-format=absolute','--git-path','index')
-        if (!(Test-Path -LiteralPath $index -PathType Leaf)) {throw 'Retained candidate has no index; preserve it for inspection.'}
+        Assert-GuardedCheckoutPopulation $expected
     } else {
         $registered=Invoke-Checked git @('-C',$Checkout,'worktree','list','--porcelain')
         $pathLine='worktree '+$expected.Replace('\','/')

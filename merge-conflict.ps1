@@ -3,7 +3,7 @@
 function Get-ConflictPR($Url) {
     Invoke-Checked gh @('pr','view',$Url,'--json','number,url,state,headRefOid,baseRefOid,headRefName,baseRefName,isDraft,isCrossRepository,mergeable,mergeStateStatus') | ConvertFrom-Json
 }
-function Assert-IntegrationWorkspace([string]$Checkout,[string]$Branch,[string]$Head,[string]$IssuePath) {
+function Assert-IntegrationWorkspace([string]$Checkout,[string]$Branch,[string]$Head,[string]$IssuePath,$Config) {
     $ref="refs/heads/$Branch"
     $tip=Invoke-Checked git @('-C',$Checkout,'for-each-ref','--format=%(objectname)',$ref)
     if ($tip -and $tip -cne $Head) {
@@ -16,8 +16,17 @@ function Assert-IntegrationWorkspace([string]$Checkout,[string]$Branch,[string]$
             throw 'The retained issue worktree is detached or registered on a different branch.'
         }
     }
-    if ($existing -and (Invoke-GuardedCheckoutGit $existing @('status','--porcelain','--untracked-files=all'))) {
-        throw 'An existing worktree contains unpublished changes.'
+    if ($existing) {
+        Assert-GuardedCheckoutPopulation $existing
+        $authorization=New-AgentCheckoutAuthorization $existing $tip
+        # Parent status must not launch Git inside a retained child whose local
+        # config has not yet been checked. Independently verify the exact child
+        # state without updating or deleting retained work.
+        if (Invoke-GuardedCheckoutGit $existing @('status','--porcelain','--untracked-files=all','--ignore-submodules=all')) {
+            throw 'An existing worktree contains unpublished changes.'
+        }
+        Prepare-WorktreeSubmodules $existing $Config $tip -VerifyOnly
+        Assert-AuthorizedCheckoutIdentity $existing $authorization
     }
 }
 function Test-IntegrationIssue($Item,$Labels,[int]$Number) {
@@ -124,7 +133,7 @@ function Invoke-MergeConflictRepair {
             Request-Human "A prior branch integration attempt for $($pr.url) remains unresolved. Inspect its retained work before requesting another attempt."
             return
         }
-        Assert-IntegrationWorkspace $local $pr.headRefName $head $managedPath
+        Assert-IntegrationWorkspace $local $pr.headRefName $head $managedPath $cfg
         $null=Open-GuardedDetachedWorktree $local $worktree $head $cfg
         $prepared=$true
         @{pr=$pr.number;head=$head;base=$baseSha;run=$runDir} | ConvertTo-Json -Compress | Set-Content -LiteralPath $attemptPath
@@ -173,7 +182,7 @@ function Invoke-MergeConflictRepair {
             Write-HybridRecord "verification-$newHead" $verification
         }
         Test-Cancellation
-        Assert-IntegrationWorkspace $local $pr.headRefName $head $managedPath
+        Assert-IntegrationWorkspace $local $pr.headRefName $head $managedPath $cfg
         $currentIssue=Invoke-Checked gh @('api',"repos/$repo/issues/$n") | ConvertFrom-Json
         if (!(Test-IntegrationIssue $currentIssue $labels $n) -or (Test-Blocked $currentIssue $repo)) { return }
         $stage='merge conflict publication'
@@ -320,7 +329,7 @@ function Merge-ImplementationBase([string]$Tree,[string]$Target,[scriptblock]$Ve
     $ancestry=Invoke-NativeCaptured git @('-C',$Tree,'merge-base','--is-ancestor',$Target,$before)
     if($ancestry.exitCode -eq 0){return $false}
     if($ancestry.exitCode -ne 1){throw 'Could not verify candidate base ancestry.'}
-    if(Invoke-GuardedCheckoutGit $Tree @('status','--porcelain','--untracked-files=all')){
+    if(Invoke-GuardedCheckoutGit $Tree @('status','--porcelain','--untracked-files=all','--ignore-submodules=all')){
         throw 'Retained unpublished edits prevent safe base integration; nothing was overwritten.'
     }
     Test-Cancellation
@@ -365,10 +374,11 @@ function Merge-ImplementationBase([string]$Tree,[string]$Target,[scriptblock]$Ve
     $null=Invoke-GuardedCheckoutGit $Tree @('commit','-m','Integrate current base')
     & $VerifyCandidate
     $head=Invoke-Checked git @('-C',$Tree,'rev-parse','HEAD')
+    Prepare-WorktreeSubmodules $Tree $Config $head -VerifyOnly
     $parents=(Invoke-Checked git @('-C',$Tree,'show','-s','--format=%P',$head)) -split ' '
     if($parents.Count -ne 2 -or $parents[0] -cne $before -or $parents[1] -cne $Target -or
         (Invoke-Checked git @('-C',$Tree,'rev-parse',"$($head)^{tree}")) -cne $expectedTree -or
-        (Invoke-GuardedCheckoutGit $Tree @('status','--porcelain','--untracked-files=all'))){throw 'Committed integration differs from its verified tree.'}
+        (Invoke-GuardedCheckoutGit $Tree @('status','--porcelain','--untracked-files=all','--ignore-submodules=all'))){throw 'Committed integration differs from its verified tree.'}
     return $true
 }
 function Invoke-IntegratedCandidateVerification([string]$Tree,[string]$Sha,[string]$BaseSha,[int]$Attempt) {
@@ -388,7 +398,7 @@ First line COMPLETE only if required checks actually passed (or no checks apply 
         throw 'Final integrated candidate verification failed.'
     }
     if((Invoke-Checked git @('-C',$Tree,'rev-parse','HEAD')) -cne $Sha -or
-        (Invoke-GuardedCheckoutGit $Tree @('status','--porcelain','--untracked-files=all'))){throw 'Verification altered the integrated candidate.'}
+        (Invoke-GuardedCheckoutGit $Tree @('status','--porcelain','--untracked-files=all','--ignore-submodules=all'))){throw 'Verification altered the integrated candidate.'}
 }
 function Publish-VerifiedImplementation([string]$Tree,[string]$Branch,[string]$ExpectedHead,[string]$CandidateHead,[string]$Base,[string]$BaseSha) {
     $ref="refs/heads/$Branch"

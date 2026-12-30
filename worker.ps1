@@ -488,7 +488,7 @@ try {
                 $integrated=Merge-ImplementationBase $worktree $baseSha $verifyMergeCandidate {param($paths) Invoke-ConflictAgent $paths "implementation-final-merge-$integrationAttempt"} $cfg
                 $verifiedHead=Assert-ImplementationCandidate $worktree $local $branch $initialRefs.Head
                 Prepare-WorktreeSubmodules $worktree $cfg $verifiedHead -VerifyOnly
-                if(Invoke-GuardedCheckoutGit $worktree @('status','--porcelain','--untracked-files=all')){throw 'Uncommitted content after implementation.'}
+                if(Invoke-GuardedCheckoutGit $worktree @('status','--porcelain','--untracked-files=all','--ignore-submodules=all')){throw 'Uncommitted content after implementation.'}
                 if($verificationPolicy){
                     $recordSuffix="verification-$verifiedHead"
                     $verification=Read-HybridRecord $recordSuffix
