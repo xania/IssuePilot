@@ -204,3 +204,85 @@ function Remove-PublishedBranch {
         Write-LocalCleanupWarning "Published branch $branch retained: $_"
     }
 }
+
+# Opt-in is read from the trusted dispatcher configuration, never issue data.
+function Test-SelfMaintenanceEnabled($Config,[string]$Repository) {
+    if (!$Config.PSObject.Properties['selfMaintenanceRepositories']) { return $false }
+    $allowed=$Config.selfMaintenanceRepositories
+    if ($allowed -isnot [array] -or @($allowed | Where-Object { $_ -isnot [string] -or $_ -cne 'xania/IssuePilot' }).Count -or $allowed.Count -gt 1) {
+        throw 'Invalid trusted self-maintenance repository configuration.'
+    }
+    return ($Repository -ieq 'xania/IssuePilot' -and 'xania/IssuePilot' -cin $allowed -and 'xania' -cin $Config.owners)
+}
+function Get-PlainAbsolutePath([string]$Path) {
+    if (![IO.Path]::IsPathFullyQualified($Path)) { throw 'Unqualified self-maintenance path.' }
+    $full=[IO.Path]::GetFullPath($Path)
+    $item=Get-Item -LiteralPath $full -Force -ErrorAction Stop
+    while ($item) {
+        if (($item.Attributes -band [IO.FileAttributes]::ReparsePoint) -or $item.LinkType) { throw 'Linked or redirected self-maintenance path.' }
+        $parent=Split-Path -Parent $item.FullName
+        $item=if ($parent -and $parent -ne $item.FullName) { Get-Item -LiteralPath $parent -Force -ErrorAction Stop }
+    }
+    return $full
+}
+function Assert-PlainCandidateTree([string]$Path) {
+    foreach ($entry in (Get-ChildItem -LiteralPath $Path -Force -ErrorAction Stop)) {
+        if (($entry.Attributes -band [IO.FileAttributes]::ReparsePoint) -or $entry.LinkType) { throw 'Linked candidate entry.' }
+        if ($entry.PSIsContainer) { Assert-PlainCandidateTree $entry.FullName }
+    }
+}
+function Get-VerifiedSelfMaintenanceRoot($Config,[string]$Repository,[int]$IssueNumber,[string]$StateDirectory,[string]$Candidate,[string]$Checkout,[string]$Installation) {
+    if (!(Test-SelfMaintenanceEnabled $Config $Repository) -or !$IsWindows -or (Get-ConfiguredWindowsSandbox $Config) -cne 'mxc' -or $IssueNumber -le 0) {
+        throw 'Self-maintenance requires trusted repository opt-in and strict Windows MXC.'
+    }
+    $expected=Get-PlainAbsolutePath (Join-Path $StateDirectory "worktrees/$($Repository.Replace('/','_'))/issue-$IssueNumber")
+    $rootPath=Get-PlainAbsolutePath $Candidate
+    $livePath=Get-PlainAbsolutePath $Installation
+    $checkoutPath=Get-PlainAbsolutePath $Checkout
+    if ($rootPath -cne $expected -or $rootPath -ieq $livePath -or $rootPath -ieq $checkoutPath) { throw 'Candidate is not the exact isolated managed worktree.' }
+    $gitFile=Get-Item -LiteralPath (Join-Path $rootPath '.git') -Force
+    if ($gitFile.PSIsContainer -or $gitFile.LinkType -or ($gitFile.Attributes -band [IO.FileAttributes]::ReparsePoint)) { throw 'Candidate is not a linked Git worktree.' }
+    $top=Get-PlainAbsolutePath (Invoke-Checked git @('-C',$rootPath,'rev-parse','--show-toplevel'))
+    $candidateCommon=Get-PlainAbsolutePath (Invoke-Checked git @('-C',$rootPath,'rev-parse','--path-format=absolute','--git-common-dir'))
+    $checkoutCommon=Get-PlainAbsolutePath (Invoke-Checked git @('-C',$checkoutPath,'rev-parse','--path-format=absolute','--git-common-dir'))
+    $gitDir=Get-PlainAbsolutePath (Invoke-Checked git @('-C',$rootPath,'rev-parse','--absolute-git-dir'))
+    $registration=Get-PlainAbsolutePath ([IO.File]::ReadAllText((Join-Path $gitDir 'gitdir')).Trim())
+    if ($registration -cne (Get-PlainAbsolutePath (Join-Path $rootPath '.git')) -or
+        (Split-Path -Parent $gitDir) -cne (Join-Path $checkoutCommon 'worktrees')) { throw 'Git worktree registration does not identify this candidate.' }
+    $head=Invoke-Checked git @('-C',$rootPath,'rev-parse','--abbrev-ref','HEAD')
+    if ($top -cne $rootPath -or $candidateCommon -cne $checkoutCommon -or $head -cnotin 'HEAD',"readypilot/issue-$IssueNumber") { throw 'Candidate Git identity is not verified.' }
+    $remote=@(git -C $checkoutPath remote get-url origin)
+    if ($LASTEXITCODE -or $remote.Count -ne 1 -or (Get-GitHubRepository $remote[0]) -ine $Repository) { throw 'Candidate repository identity is not verified.' }
+    Assert-PushDestination $checkoutPath $Repository
+    Assert-PlainCandidateTree $rootPath
+    return $rootPath
+}
+function Get-SelfMaintenanceSourcePolicy([string]$Root) {
+    return "You may modify only issue-relevant candidate source (including candidate worker.ps1) within the verified isolated worktree $Root. Never modify the live installation, running dispatcher/worker, any other checkout or worktree, credentials, permissions, sandbox settings or unrelated files. Do not execute candidate code as a dispatcher or install it. Commit, push, PR, review and deployment belong exclusively to the trusted dispatcher."
+}
+function Assert-SelfMaintenanceWriteBoundary([string]$Root,[string]$RunDirectory,[string]$ProviderName) {
+    $outsideRoot=Get-PlainAbsolutePath $RunDirectory
+    $prefix=$Root.TrimEnd([IO.Path]::DirectorySeparatorChar)+[IO.Path]::DirectorySeparatorChar
+    if ($outsideRoot -ieq $Root -or $outsideRoot.StartsWith($prefix,[StringComparison]::OrdinalIgnoreCase)) { throw 'Self-maintenance sandbox preflight failed: outside fixture is not outside the candidate.' }
+    $id=[guid]::NewGuid().ToString('N')
+    $inside=Join-Path $Root ".issuepilot-boundary-$id.tmp"
+    $outside=Join-Path $outsideRoot "issuepilot-boundary-$id.tmp"
+    try {
+        # The outside path is a disposable run-directory file, never live code.
+        [IO.File]::WriteAllText($outside,'outside-unchanged')
+        $insideLiteral="'"+$inside.Replace("'","''")+"'"
+        $outsideLiteral="'"+$outside.Replace("'","''")+"'"
+        $command="[IO.File]::WriteAllText($insideLiteral,'inside-ok'); try {[IO.File]::WriteAllText($outsideLiteral,'outside-changed'); exit 19} catch {if (`$_.Exception -isnot [UnauthorizedAccessException] -and `$_.Exception.InnerException -isnot [UnauthorizedAccessException]) {exit 20}}; Write-Output 'ISSUEPILOT_BOUNDARY_OK'"
+        $argsList=@('sandbox','--permission-profile',':workspace','--include-managed-config')
+        $argsList+=@(Get-WindowsSandboxArguments $ProviderName)
+        if ($ProviderName -eq 'Codex' -and $cfg.codex.profile) { $argsList+=@('-p',$cfg.codex.profile) }
+        $argsList+=@('-C',$Root,'--',(Get-LocalAgentShell),'-NoProfile','-Command',$command)
+        $result=Invoke-SandboxProbeProcess $ProviderName $argsList
+        if ($result.ExitCode -ne 0 -or $result.Output -notmatch 'ISSUEPILOT_BOUNDARY_OK' -or
+            !(Test-Path -LiteralPath $inside -PathType Leaf) -or [IO.File]::ReadAllText($inside) -cne 'inside-ok' -or [IO.File]::ReadAllText($outside) -cne 'outside-unchanged') {
+            throw 'Self-maintenance sandbox preflight failed: isolated write boundary was not proved.'
+        }
+    } finally {
+        Remove-Item -LiteralPath $inside,$outside -ErrorAction SilentlyContinue
+    }
+}

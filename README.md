@@ -125,3 +125,19 @@ Failed or interrupted integrations retain their isolated worktree and
 `merge-conflict.json` attempt record. An unresolved record blocks another
 integration even when a branch has moved. Inspect both before clearing the
 record for a deliberate retry. Never force-delete or force-push a repair.
+
+### Isolated IssuePilot self-maintenance
+
+The trusted local dispatcher configuration may explicitly set
+    "selfMaintenanceRepositories": ["xania/IssuePilot"]
+to permit issue-relevant source edits, including candidate worker.ps1, only in
+the exact managed linked worktree. The default is disabled, and other
+repositories retain their existing restrictions. Issue text cannot enable it.
+Strict Windows MXC, verified repository/branch identity and non-linked
+candidate paths are required. Before a workspace-write model invocation,
+a no-model sandbox probe must demonstrate allowed candidate writes and denied
+writes to a disposable file outside the candidate. It never touches live
+source. If isolation cannot be proved, implementation stops without fallback
+or permission changes. The dispatcher owns publication and deployment; the
+agent must not install or execute candidate code as a new dispatcher.
+Review and required exact-head CI remain mandatory.

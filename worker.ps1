@@ -24,12 +24,18 @@ $claimed = $false
 $implementationFinalized = $false
 $script:claimedHandoffs=@()
 $workflowSlot=$null
+$selfMaintenanceRoot=$null
 
 function Test-Cancellation {
     if (Test-Path -LiteralPath $cancel) { throw 'Cancellation requested.' }
 }
 function Invoke-Codex($Settings,$PromptText,$Sandbox,$OutputFile) {
     Test-Cancellation
+    if ($Sandbox -eq 'workspace-write' -and $selfMaintenanceRoot) {
+        $verified=Get-VerifiedSelfMaintenanceRoot $cfg $repo $n $state $worktree $local $PSScriptRoot
+        if ($verified -cne $selfMaintenanceRoot) { throw 'Self-maintenance sandbox preflight failed: candidate changed.' }
+        Assert-SelfMaintenanceWriteBoundary $verified $runDir $selectedProvider
+    }
     Set-RunStage $stage
     $a = Get-AgentArguments $Settings $Sandbox $OutputFile $worktree
     $request = "$OutputFile.request.json"
@@ -297,6 +303,10 @@ try {
     if ($kind -notin 'review','cloud-review') {
         $commonDir = Invoke-Checked git @('-C',$local,'rev-parse','--path-format=absolute','--git-common-dir')
         $worktree = Open-IssueWorktree $branch $managedPath
+        if (Test-SelfMaintenanceEnabled $cfg $repo) {
+            try { $selfMaintenanceRoot=Get-VerifiedSelfMaintenanceRoot $cfg $repo $n $state $worktree $local $PSScriptRoot }
+            catch { Request-Human 'Self-maintenance isolation could not be verified; no candidate-source exception granted.'; return }
+        }
         $errorRepairPrompt = ''
         if ($kind -in 'repair','repair-recover') {
             try { $errorRepairPrompt = Get-ErrorRepairPrompt } catch { Add-Content -LiteralPath $script:LogFile -Value "Error handoff could not be verified: $_"; Request-Human 'The error-repair handoff is missing or stale; verify the issue comment and current PR.'; return }

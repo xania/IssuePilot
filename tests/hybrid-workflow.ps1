@@ -87,6 +87,8 @@ function Assert-LocalModelReady([string]$Model) {
 }
 function Invoke-Codex($Settings,$PromptText,$Sandbox,$OutputFile) {
     if (@([regex]::Matches($PromptText, [regex]::Escape((Get-CodingStandards)))).Count -ne 1) { throw 'Shared coding standard missing or duplicated in hybrid prompt' }
+    if ($key -eq 'self-maintenance-fallback' -and ($PromptText -notmatch 'including candidate worker.ps1' -or $PromptText -notmatch 'Never modify the live installation' -or $PromptText -match 'Do not change the worker')) { throw 'Self-maintenance scope lost in implementation or fallback' }
+    if ($key -eq 'ordinary-restriction' -and $PromptText -notmatch 'Do not change the worker') { throw 'Ordinary restriction lost' }
     $script:calls+= "$selectedProvider/$Sandbox"
     if ($selectedProvider -eq 'Codex' -and $script:quotaOnce) {
         $script:quotaOnce=$false
@@ -129,6 +131,18 @@ $implementation=Join-Path $PSScriptRoot '../implementation.ps1'
 try {
     Reset-Test 'complete'; . $implementation
     if (($calls -join ',') -ne 'Ollama/workspace-write' -or !$saved) {throw 'Successful local run used paid model'}
+    & {
+        . (Join-Path $PSScriptRoot '../workspace.ps1')
+        # Restore the fixture save hook shadowed by dot-sourcing the policy helpers.
+        function Save-IssueChanges($Message) { $script:saved=$true }
+        $selfMaintenanceRoot='C:\fixture\isolated-candidate'
+        Reset-Test 'self-maintenance-fallback'; $script:localVerdict='NEEDS_CLOUD'; . $implementation
+        if (($calls -join ',') -ne 'Ollama/workspace-write,Codex/workspace-write' -or !$saved) {throw 'Self-maintenance fallback scope failed'}
+        $handoffId=Publish-AgentHandoff 'error-repair' 'head' 44 1 'Fixture recovery'
+        Write-HybridRecord 'error-repair' @{state='pending';sha='head';pr=44;round=1;commentId=$handoffId}
+        if ((Get-ErrorRepairPrompt) -notmatch 'including candidate worker.ps1'){throw 'Recovery scope lost'}
+    }
+    Reset-Test 'ordinary-restriction'; . $implementation
     Reset-Test 'fallback';$localVerdict='NEEDS_CLOUD'; . $implementation
     if (($calls -join ',') -ne 'Ollama/workspace-write,Codex/workspace-write' -or !$saved -or $selectedProvider -ne 'Ollama') {throw 'Provider fallback incorrect'}
     Reset-Test 'human';$localVerdict='REVIEW'; . $implementation
