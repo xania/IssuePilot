@@ -33,15 +33,23 @@ function Test-Cancellation {
 }
 function Invoke-Codex($Settings,$PromptText,$Sandbox,$OutputFile) {
     Test-Cancellation
-    if ($Sandbox -eq 'workspace-write' -and $selfMaintenanceRoot) {
+    $authorization=Get-Variable -Name agentCheckoutAuthorization -ValueOnly -ErrorAction SilentlyContinue
+    $protected=($Sandbox -eq 'workspace-write' -and $selfMaintenanceRoot)
+    $mergeAuthorization=($authorization -and $authorization.MergeHead)
+    if ($protected -and !$mergeAuthorization) {
         Assert-SelfMaintenanceAgentPreflight $cfg $repo $n $state $worktree $local $PSScriptRoot $baseSha $selfMaintenanceRoot $runDir $selectedProvider
+    }
+    if ($worktree) {Assert-AgentWorktreeSubmodules $worktree $cfg $authorization}
+    if ($protected -and $mergeAuthorization) {
+        $mergeRoots=@(Get-VerifiedSubmoduleRoots $worktree '')
+        Assert-SelfMaintenanceAgentPreflight $cfg $repo $n $state $worktree $local $PSScriptRoot $baseSha $selfMaintenanceRoot $runDir $selectedProvider -StructuralOnly -VerifiedSubmoduleRoots $mergeRoots
     }
     # All process outcomes (success, failure, interruption, cleanup failure)
     # cross this single boundary before the dispatcher can interpret them.
     $failureDiagnostic=''
     $prelaunchQuotaPause=$false
     try {
-        Invoke-CodexProcess $Settings $PromptText $Sandbox $OutputFile
+        Invoke-CodexProcess $Settings $PromptText $Sandbox $OutputFile $authorization
     } catch {
         $failureDiagnostic=$_.Exception.Message
         # Only the trusted reservation operation may certify that a quota
@@ -49,6 +57,7 @@ function Invoke-Codex($Settings,$PromptText,$Sandbox,$OutputFile) {
         $prelaunchQuotaPause=([bool]$_.Exception.Data['IssuePilotPrelaunchQuotaPause'] -and (Test-UsagePauseError $_))
         throw
     } finally {
+        if ($worktree) {Assert-AgentWorktreeSubmodules $worktree $cfg $authorization}
         if (!$prelaunchQuotaPause) {
             Assert-SelfMaintenanceAttemptResult $selfMaintenanceRoot $Sandbox $OutputFile $failureDiagnostic
         }
@@ -71,7 +80,23 @@ function Confirm-SelfMaintenanceCapture($OutputCopy,$ErrorCopy) {
     }
     return $true
 }
-function Invoke-CodexProcess($Settings,$PromptText,$Sandbox,$OutputFile) {
+# This is the only model process creation call. The exact saved authorization
+# is verified after execution capacity is acquired, not before an unbounded wait.
+function Start-AuthorizedAgentProcess($Info,[string]$Tree,$Config,$Authorization,[switch]$ProtectedAttempt) {
+    Test-Cancellation
+    Assert-AgentWorktreeSubmodules $Tree $Config $Authorization
+    if ($ProtectedAttempt) {
+        try {
+            Assert-SelfMaintenanceGitExecution $local $Tree
+            Assert-SelfMaintenanceGitExecution $Tree $Tree
+            foreach($child in $Authorization.Children){Assert-SelfMaintenanceGitExecution $child.Tree $Tree}
+            Assert-AuthorizedCheckoutIdentity $Tree $Authorization
+            Assert-NestedCheckoutIdentities $Tree $Authorization
+        } catch {throw (New-SelfMaintenanceIsolationError)}
+    }
+    return [Diagnostics.Process]::Start($Info)
+}
+function Invoke-CodexProcess($Settings,$PromptText,$Sandbox,$OutputFile,$Authorization) {
     Set-RunStage $stage
     $a = Get-AgentArguments $Settings $Sandbox $OutputFile $worktree
     $request = "$OutputFile.request.json"
@@ -99,7 +124,7 @@ function Invoke-CodexProcess($Settings,$PromptText,$Sandbox,$OutputFile) {
                 if (!$localGate) { Start-Sleep -Milliseconds 250 }
             }
             Test-Cancellation
-            $proc = [Diagnostics.Process]::Start($info)
+            $proc = Start-AuthorizedAgentProcess $info $worktree $cfg $authorization -ProtectedAttempt:$protectedAttempt
         } else {
             $gate = Enter-UsageLock
             try {
@@ -109,7 +134,7 @@ function Invoke-CodexProcess($Settings,$PromptText,$Sandbox,$OutputFile) {
                     if (Test-UsagePauseError $_) { $_.Exception.Data['IssuePilotPrelaunchQuotaPause']=$true }
                     throw
                 }
-                $proc = [Diagnostics.Process]::Start($info)
+                $proc = Start-AuthorizedAgentProcess $info $worktree $cfg $authorization -ProtectedAttempt:$protectedAttempt
             } finally { $gate.Dispose() }
         }
         $conflictClock = if ($selectedProvider -eq 'Ollama' -and $stage -eq 'merge conflict repair') { [Diagnostics.Stopwatch]::StartNew() }
@@ -226,10 +251,12 @@ function Invoke-Review {
     $sha = $pr.headRefOid
     $baseRef = $pr.baseRefName
     $reviewTree = Join-Path $runDir 'review-tree'
-    $null = Invoke-Checked git @('-C',$local,'fetch','--no-tags','--no-write-fetch-head','origin',"refs/pull/$($pr.number)/head","refs/heads/${baseRef}:refs/remotes/origin/$baseRef")
+    $null = Invoke-GuardedCheckoutGit $local @('fetch','--no-tags','--no-recurse-submodules','--no-write-fetch-head','origin',"refs/pull/$($pr.number)/head","refs/heads/${baseRef}:refs/remotes/origin/$baseRef")
     $mergeBase = Invoke-Checked git @('-C',$local,'merge-base',$sha,"refs/remotes/origin/$baseRef")
-    $null = Invoke-Checked git @('-C',$local,'worktree','add','--detach',$reviewTree,$sha)
+    Open-GuardedDetachedWorktree $local $reviewTree $sha $cfg
     $worktree = $reviewTree
+    $agentCheckoutAuthorization=New-AgentCheckoutAuthorization $reviewTree $sha
+    $retainCheckout=$false
     try {
         $file = Join-Path $runDir 'review.md'
         $text = @"
@@ -272,8 +299,11 @@ Follow with a concise public Markdown review including evidence, file locations 
             'CHANGES_REQUESTED' { Set-IssueStatus $labels.changes 'D93F0B' }
             'HUMAN_REVIEW' { Request-Human "Human decision required. Please see the review on $($pr.url)." }
         }
+    } catch {
+        if (Test-SubmoduleInfrastructureError $_) {$retainCheckout=$true}
+        throw
     } finally {
-        $null = Remove-WorktreeSafely $reviewTree
+        if (!$retainCheckout) {$null = Remove-WorktreeSafely $local $reviewTree}
         $worktree = $null
     }
 }
@@ -393,7 +423,7 @@ try {
                 $selfMaintenanceRoot=Open-VerifiedSelfMaintenanceWorktree $cfg $repo $n $state $managedPath $local $PSScriptRoot $baseSha $branch
                 $worktree=$selfMaintenanceRoot
             } else {
-                $worktree=Open-IssueWorktree $branch $managedPath
+                $worktree=Open-IssueWorktree $branch $managedPath $null $cfg
             }
             $afterOpen=Get-ImplementationRefs $local $repo $n $base $branch
             Assert-ImplementationRefContinuity $initialRefs $afterOpen
@@ -404,7 +434,7 @@ try {
                 throw 'Detached candidate is not derived from the verified base.'
             }
         } catch {
-            if(Test-SelfMaintenanceIsolationError $_){throw}
+            if((Test-SelfMaintenanceIsolationError $_) -or (Test-SubmoduleInfrastructureError $_)){throw}
             throw (New-ImplementationIntegrationError $_.Exception.Message)
         }
         $errorRepairPrompt = ''
@@ -422,22 +452,24 @@ try {
         }
         # A no-PR recovery claims its exact original HEAD before integration.
         $verifyMergeCandidate={
-            if($selfMaintenanceRoot){Assert-SelfMaintenanceCandidateIdentity $cfg $repo $n $state $worktree $local $PSScriptRoot $baseSha $selfMaintenanceRoot}
+            param([switch]$StructuralOnly,[string[]]$VerifiedSubmoduleRoots)
+            if($selfMaintenanceRoot){Assert-SelfMaintenanceCandidateIdentity $cfg $repo $n $state $worktree $local $PSScriptRoot $baseSha $selfMaintenanceRoot -StructuralOnly:$StructuralOnly -VerifiedSubmoduleRoots $VerifiedSubmoduleRoots}
             $null=Assert-ImplementationCandidate $worktree $local $branch $initialRefs.Head -AllowMerge
         }
         try {
             $stage='base integration before implementation'
             Set-RunStage $stage
-            $null=Merge-ImplementationBase $worktree $baseSha $verifyMergeCandidate {param($paths) Invoke-ConflictAgent $paths 'implementation-start-merge'}
-            $null=Assert-ImplementationCandidate $worktree $local $branch $initialRefs.Head
+            $null=Merge-ImplementationBase $worktree $baseSha $verifyMergeCandidate {param($paths) Invoke-ConflictAgent $paths 'implementation-start-merge'} $cfg
+            $implementationStartHead=Assert-ImplementationCandidate $worktree $local $branch $initialRefs.Head
+            $agentCheckoutAuthorization=New-AgentCheckoutAuthorization $worktree $implementationStartHead
             $beforeImplementation=Get-ImplementationRefs $local $repo $n $base $branch
+            Assert-AgentWorktreeSubmodules $worktree $cfg $agentCheckoutAuthorization
             Assert-ImplementationRefContinuity $initialRefs $beforeImplementation
             if($beforeImplementation.Base -cne $baseSha){throw 'Base advanced before implementation; retain the candidate.'}
         } catch {
-            if(Test-SelfMaintenanceIsolationError $_){throw}
+            if ((Test-SelfMaintenanceIsolationError $_) -or (Test-SubmoduleInfrastructureError $_)) { throw }
             throw (New-ImplementationIntegrationError $_.Exception.Message)
         }
-        $implementationStartHead=Invoke-Checked git @('-C',$worktree,'rev-parse','HEAD')
         . "$PSScriptRoot/implementation.ps1"
         if ($kind -in 'repair','repair-recover') {
             $record=Read-HybridRecord 'error-repair'; $record.state='consumed'; Write-HybridRecord 'error-repair' $record
@@ -462,9 +494,10 @@ try {
                 $currentRefs=Get-ImplementationRefs $local $repo $n $base $branch
                 Assert-ImplementationRefContinuity $initialRefs $currentRefs
                 $baseSha=Get-FetchedImplementationBase $local $base $currentRefs.Base $baseSha
-                $integrated=Merge-ImplementationBase $worktree $baseSha $verifyMergeCandidate {param($paths) Invoke-ConflictAgent $paths "implementation-final-merge-$integrationAttempt"}
+                $integrated=Merge-ImplementationBase $worktree $baseSha $verifyMergeCandidate {param($paths) Invoke-ConflictAgent $paths "implementation-final-merge-$integrationAttempt"} $cfg
                 $verifiedHead=Assert-ImplementationCandidate $worktree $local $branch $initialRefs.Head
-                if(Invoke-Checked git @('-C',$worktree,'status','--porcelain','--untracked-files=all')){throw 'Uncommitted content after implementation.'}
+                Prepare-WorktreeSubmodules $worktree $cfg $verifiedHead -VerifyOnly
+                if(Invoke-GuardedCheckoutGit $worktree @('status','--porcelain','--untracked-files=all','--ignore-submodules=all')){throw 'Uncommitted content after implementation.'}
                 if($verificationPolicy){
                     $recordSuffix="verification-$verifiedHead"
                     $verification=Read-HybridRecord $recordSuffix
@@ -487,7 +520,9 @@ try {
             & $verifyMergeCandidate
             $headBeforePublish=Assert-ImplementationCandidate $worktree $local $branch $initialRefs.Head
             if($headBeforePublish -cne $verifiedHead){throw 'Verified candidate head changed.'}
-            $diff=Invoke-Checked git @('-C',$worktree,'diff','--name-only',"$baseSha...HEAD")
+            Prepare-WorktreeSubmodules $worktree $cfg $verifiedHead -VerifyOnly
+            $publicationAuthorization=New-AgentCheckoutAuthorization $worktree $verifiedHead
+            $diff=Invoke-GuardedCheckoutGit $worktree @('diff','--name-only',"$baseSha...HEAD")
             $currentIssue=Get-Issue $n
             if($currentIssue.state -ne 'open' -or $labels.inProgress -notin $currentIssue.labels.name -or (Test-Blocked $currentIssue $repo)){throw 'Issue authorization changed before publication.'}
             $publicationRefs=Get-ImplementationRefs $local $repo $n $base $branch
@@ -500,7 +535,7 @@ try {
                 Write-Host "Audit pending for $verifiedHead. Fresh strict CI is required before merge."
             }
         } catch {
-            if(Test-SelfMaintenanceIsolationError $_){throw}
+            if ((Test-SelfMaintenanceIsolationError $_) -or (Test-SubmoduleInfrastructureError $_)) { throw }
             throw (New-ImplementationIntegrationError $_.Exception.Message)
         }
         if (!$diff.Trim() -and !$pr) {
@@ -515,9 +550,9 @@ try {
             try {
                 Test-Cancellation
                 Assert-PushDestination $worktree $repo
-                $published=Publish-VerifiedImplementation $worktree $branch $initialRefs.Head $verifiedHead $base $baseSha
+                $published=Publish-VerifiedImplementation $worktree $branch $initialRefs.Head $verifiedHead $base $baseSha $cfg $publicationAuthorization
             } catch {
-                if(Test-SelfMaintenanceIsolationError $_){throw}
+                if((Test-SelfMaintenanceIsolationError $_) -or (Test-SubmoduleInfrastructureError $_)){throw}
                 throw (New-ImplementationIntegrationError $_.Exception.Message)
             }
             if (!$pr -or $pr.isCrossRepository -or $pr.headRefName -ne $branch) {
@@ -569,6 +604,15 @@ try {
     Invoke-Review
 } catch {
     $failure = $_
+    if (Test-SubmoduleInfrastructureError $failure) {
+        Add-Content -LiteralPath $script:LogFile -Value "$stage failed: $failure"
+        if ($worktree) { Write-LocalCleanupWarning "Submodule preparation stopped. Worktree retained at $worktree." }
+        $worktree=$null
+        $failure.Exception.Message | Set-Content -LiteralPath (Join-Path $locks "$key.integration-hold") -ErrorAction Stop
+        try { Complete-AgentHandoffs 'blocked' } catch { Write-LocalCleanupWarning 'Could not flag integration handoff.' }
+        Request-Human (Get-SubmodulePublicReason $failure $repo $branch)
+        return
+    }
     # Every failed writable attempt must pass the same candidate identity gate
     # before quota handling or scheduling another agent.
     if ($selfMaintenanceRoot -and $worktree -and !(Test-SelfMaintenanceIsolationError $failure)) {
@@ -589,7 +633,7 @@ try {
         $record=Read-HybridRecord 'correction'
         if($record){$record|Add-Member NoteProperty state 'blocked' -Force;$record|Add-Member NoteProperty reconciledState 'claim-failed' -Force;Write-HybridRecord 'correction' $record}
         try {Complete-AgentHandoffs 'blocked'} catch {Write-LocalCleanupWarning 'Could not flag failed correction handoff.'}
-        Request-Human $failure.Exception.Message
+        Request-Human 'Correction handoff could not be verified. Inspect the retained candidate and current PR.'
         return
     }
     if (Test-SelfMaintenanceIsolationError $failure) {

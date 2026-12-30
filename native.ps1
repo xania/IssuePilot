@@ -3,6 +3,9 @@
 # $OutputEncoding only controls text sent into native pipelines.
 function Invoke-NativeCaptured {
     param([string] $File, [string[]] $Arguments)
+    if ($File -ceq 'git') {
+        $Arguments=@('--no-replace-objects','-c','core.hooksPath=/dev/null','-c','core.fsmonitor=false')+$Arguments
+    }
     $previousConsoleEncoding = [Console]::OutputEncoding
     $utf8 = [System.Text.UTF8Encoding]::new($false, $true)
     $OutputEncoding = $utf8

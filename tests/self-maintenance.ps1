@@ -1,5 +1,6 @@
 $ErrorActionPreference='Stop'
 Set-StrictMode -Version Latest
+. (Join-Path $PSScriptRoot '../native.ps1')
 . (Join-Path $PSScriptRoot '../workspace.ps1')
 . (Join-Path $PSScriptRoot '../cloud-fallback.ps1')
 . (Join-Path $PSScriptRoot '../handoff.ps1')
@@ -24,6 +25,7 @@ function Assert-Rejected([scriptblock]$Action) {
 $temp=[IO.Path]::GetFullPath([IO.Path]::GetTempPath()).TrimEnd([IO.Path]::DirectorySeparatorChar)+[IO.Path]::DirectorySeparatorChar
 $fixture=(New-Item -ItemType Directory -Path (Join-Path $temp ('issuepilot-self-maintenance-'+[guid]::NewGuid().ToString('N')))).FullName
 try {
+    $script:LogFile=Join-Path $fixture 'native.log'
     $config=[pscustomobject]@{owners=@('xania');windowsSandbox='mxc';selfMaintenanceRepositories=@('xania/IssuePilot');codex=[pscustomobject]@{profile=$null}}
     if (!(Test-SelfMaintenanceEnabled $config 'xania/IssuePilot') -or (Test-SelfMaintenanceEnabled $config 'xania/ObjectMapper') -or (Test-SelfMaintenanceEnabled ([pscustomobject]@{}) 'xania/IssuePilot')) {throw 'Trusted repository opt-in rejected or leaked'}
     Assert-Rejected {Test-SelfMaintenanceEnabled ([pscustomobject]@{selfMaintenanceRepositories=@('xania/Other');owners=@('xania')}) 'xania/IssuePilot'}
@@ -101,12 +103,14 @@ try {
             $null=Invoke-Checked git @('-C',$local,'config',$includeKey,$include)
             $held=$false
             try {Open-VerifiedSelfMaintenanceWorktree $config 'xania/IssuePilot' 12 $conditionalState $newCandidate $local $local $baseSha 'readypilot/issue-12'|Out-Null}
-            catch {if(!(Test-SelfMaintenanceIsolationError $_)){throw};$held=$true}
-            if(!$held -or !(Test-Path (Join-Path $newCandidate '.git')) -or (Test-Path (Join-Path $newCandidate 'data.txt')) -or (Test-Path $sentinel)){throw 'Conditional filter was not held before population'}
-            if(!(Invoke-Checked git @('-C',$newCandidate,'config','--get','filter.fixture.smudge'))){throw 'Conditional config was not active in the rejected worktree'}
+            catch {if(!(Test-SelfMaintenanceIsolationError $_) -and !(Test-SubmoduleInfrastructureError $_)){throw};$held=$true}
+            if(!$held -or (Test-Path (Join-Path $newCandidate 'data.txt')) -or (Test-Path $sentinel)){throw 'Conditional filter was not held before population'}
+            $registered=Test-Path (Join-Path $newCandidate '.git')
+            if($registered -and !(Invoke-Checked git @('-C',$newCandidate,'config','--get','filter.fixture.smudge'))){throw 'Conditional config was not active in the rejected worktree'}
             # Even after correction of the conditional config, an incomplete
             # retained registration may not be mistaken for a normal checkout.
             $null=Invoke-Checked git @('-C',$local,'config','--unset',$includeKey)
+            if (!$registered) { $null=Invoke-Checked git @('-C',$local,'worktree','add','--detach','--no-checkout',$newCandidate,$baseSha) }
             Assert-Rejected {Open-VerifiedSelfMaintenanceWorktree $config 'xania/IssuePilot' 12 $conditionalState $newCandidate $local $local $baseSha 'readypilot/issue-12'}
             if((Test-Path (Join-Path $newCandidate 'data.txt')) -or (Test-Path $sentinel)){throw 'Incomplete retained registration was silently populated'}
             # A different, ordinary named issue branch still populates normally.
@@ -132,7 +136,10 @@ try {
             $null=Invoke-Checked git @('-C',$local,'config','--add','include.path',$targetInclude)
             try {
                 Assert-Rejected {Open-VerifiedSelfMaintenanceWorktree $config 'xania/IssuePilot' 14 $conditionalState $afterCandidate $local $local $baseSha 'readypilot/issue-14'}
-                if(!(Test-Path $targetInclude) -or !(Invoke-Checked git @('-C',$afterCandidate,'config','--get','filter.fixture.smudge')) -or (Test-Path $mergeMarker) -or (Test-Path $sentinel) -or (Invoke-Checked git @('-C',$afterCandidate,'rev-parse','HEAD')) -cne $branchTip){throw 'Post-population revalidation failed before merge'}
+                if((Test-Path $mergeMarker) -or (Test-Path $sentinel)){throw 'Untrusted configuration reached a merge or executed a filter.'}
+                if(Test-Path $targetInclude) {
+                    if(!(Invoke-Checked git @('-C',$afterCandidate,'config','--get','filter.fixture.smudge')) -or (Invoke-Checked git @('-C',$afterCandidate,'rev-parse','HEAD')) -cne $branchTip){throw 'Post-population revalidation failed before merge'}
+                } elseif(Test-Path (Join-Path $afterCandidate 'data.txt')) {throw 'Rejected checkout was partially populated.'}
             } finally {$null=Invoke-Checked git @('-C',$local,'config','--unset-all','include.path')}
         }
         $link=Join-Path $candidate 'escape'
@@ -207,13 +214,13 @@ try {
             $null=Invoke-Checked git @('-C',$live,'remote','set-url','origin','https://github.com/xania/Other.git')
             try {
                 $held=$false
-                try {Sync-Repository -SelfMaintenance -Installation $live|Out-Null} catch {if(!(Test-SelfMaintenanceIsolationError $_)){throw};$held=$true}
+                try {Sync-Repository -SelfMaintenance -Installation $live|Out-Null} catch {if(!(Test-SelfMaintenanceIsolationError $_) -and !(Test-SubmoduleInfrastructureError $_)){throw};$held=$true}
                 if(!$held -or (Test-Path (Join-Path $run 'fetch-invoked'))){throw 'Unsafe checkout preparation triggered a fetch or an untagged error'}
             } finally {$null=Invoke-Checked git @('-C',$live,'remote','set-url','origin','https://github.com/xania/IssuePilot.git')}
             $null=Invoke-Checked git @('-C',$live,'remote','set-url','--push','origin','https://github.com/xania/Other.git')
             try {
                 $held=$false
-                try {Sync-Repository -SelfMaintenance -Installation $live|Out-Null} catch {if(!(Test-SelfMaintenanceIsolationError $_)){throw};$held=$true}
+                try {Sync-Repository -SelfMaintenance -Installation $live|Out-Null} catch {if(!(Test-SelfMaintenanceIsolationError $_) -and !(Test-SubmoduleInfrastructureError $_)){throw};$held=$true}
                 if(!$held -or (Test-Path (Join-Path $run 'fetch-invoked'))){throw 'Unsafe push destination was not terminal before fetch'}
             } finally {$null=Invoke-Checked git @('-C',$live,'config','--unset','remote.origin.pushurl')}
             $allowFixtureFetch=$true
@@ -243,10 +250,15 @@ try {
         & {
             $cfg=$config;$repo='xania/IssuePilot';$n=11;$worktree=$candidate;$local=$live;$selfMaintenanceRoot=$verified;$branch='readypilot/issue-11'
             $held=$false
-            try {Save-IssueChanges 'Must not execute hook'} catch {if(!(Test-SelfMaintenanceIsolationError $_)){throw};$held=$true}
+            try {Save-IssueChanges 'Must not execute hook'} catch {if(!(Test-SelfMaintenanceIsolationError $_) -and !(Test-SubmoduleInfrastructureError $_)){throw};$held=$true}
             if(!$held -or (Test-Path $sentinel) -or (Invoke-Checked git @('-C',$candidate,'diff','--cached','--name-only')).Trim()){throw 'Candidate hook path reached staging or execution'}
         }
         $null=Invoke-Checked git @('-C',$candidate,'config','--worktree','core.hooksPath',$hooks)
+        & {
+            $production=$ast.Find({param($node) $node -is [Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -eq 'Invoke-Checked'},$true)
+            . ([scriptblock]::Create($production.Extent.Text))
+            Assert-Rejected {Assert-SelfMaintenanceGitExecution $candidate $candidate}
+        }
         Assert-Rejected {Get-VerifiedSelfMaintenanceRoot $config 'xania/IssuePilot' 11 $state $candidate $live $live $baseSha}
         Assert-Rejected {Assert-SelfMaintenanceCandidateIdentity $config 'xania/IssuePilot' 11 $state $candidate $live $live $baseSha $verified}
         $null=Invoke-Checked git @('-C',$candidate,'config','--worktree','--unset','core.hooksPath')
@@ -262,6 +274,11 @@ try {
         $null=New-Item -ItemType Junction -Path $linkedHooks -Target $hooks
         try {
             $null=Invoke-Checked git @('-C',$candidate,'config','--worktree','core.hooksPath',$linkedHooks)
+            & {
+                $production=$ast.Find({param($node) $node -is [Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -eq 'Invoke-Checked'},$true)
+                . ([scriptblock]::Create($production.Extent.Text))
+                Assert-Rejected {Assert-SelfMaintenanceGitExecution $candidate $candidate}
+            }
             Assert-Rejected {Get-VerifiedSelfMaintenanceRoot $config 'xania/IssuePilot' 11 $state $candidate $live $live $baseSha}
         } finally {
             $null=Invoke-Checked git @('-C',$candidate,'config','--worktree','--unset','core.hooksPath')
@@ -279,7 +296,7 @@ try {
             & {
                 $cfg=$config;$repo='xania/IssuePilot';$n=11;$worktree=$candidate;$local=$live;$selfMaintenanceRoot=$verified;$branch='readypilot/issue-11'
                 $held=$false
-                try {Save-IssueChanges 'Must not execute monitor'} catch {if(!(Test-SelfMaintenanceIsolationError $_)){throw};$held=$true}
+                try {Save-IssueChanges 'Must not execute monitor'} catch {if(!(Test-SelfMaintenanceIsolationError $_) -and !(Test-SubmoduleInfrastructureError $_)){throw};$held=$true}
                 if(!$held -or (Test-Path $monitorSentinel)){throw 'Unverified filesystem monitor reached staging'}
             }
         } finally {$null=Invoke-Checked git @('-C',$candidate,'config','--worktree','--unset','core.fsmonitor')}
@@ -311,7 +328,7 @@ try {
             & {
                 $cfg=$config;$repo='xania/IssuePilot';$n=11;$worktree=$candidate;$local=$live;$selfMaintenanceRoot=$verified;$branch='readypilot/issue-11'
                 $held=$false
-                try {Save-IssueChanges 'Must not execute filter'} catch {if(!(Test-SelfMaintenanceIsolationError $_)){throw};$held=$true}
+                try {Save-IssueChanges 'Must not execute filter'} catch {if(!(Test-SelfMaintenanceIsolationError $_) -and !(Test-SubmoduleInfrastructureError $_)){throw};$held=$true}
                 if(!$held -or (Test-Path $filterSentinel)){throw 'Unverified clean filter reached staging'}
             }
         } finally {
@@ -483,12 +500,13 @@ try {
         & {
             $cfg=$config;$repo='xania/IssuePilot';$n=11;$local=$live;$worktree=$candidate;$runDir=$run;$selfMaintenanceRoot=$verified;$Sandbox='workspace-write'
             $AllowErrorTriage=$true;$Mode='Pipeline';$kind='implement';$claimed=$true;$stage='implementation'
+            $agentCheckoutAuthorization=New-AgentCheckoutAuthorization $worktree (Invoke-Checked git @('-C',$worktree,'rev-parse','HEAD'))
             $OutputFile=Join-Path $run 'interrupted-denied-report'
             . ([scriptblock]::Create($invoke.Extent.Text))
             function Test-Cancellation {}
             function Assert-SelfMaintenanceAgentPreflight {}
             $selectedProvider='Codex'
-            function Invoke-CodexProcess($Settings,$PromptText,$Sandbox,$OutputFile) {
+            function Invoke-CodexProcess($Settings,$PromptText,$Sandbox,$OutputFile,$Authorization) {
                 'MXC denied write before the external quota pause.'|Set-Content "$OutputFile.stderr"
                 $e=[InvalidOperationException]::new('Fixture quota pause')
                 $e.Data['test-quota']=$true
@@ -499,7 +517,7 @@ try {
             function Test-UsagePauseError {throw 'Boundary denial reached quota recovery'}
             function Set-IssueStatus {throw 'Boundary denial reached automatic error triage'}
             . ([scriptblock]::Create('try { Invoke-Codex @{} "fixture" $Sandbox $OutputFile } '+$catchClause.Extent.Text))
-            if($worktree -or !(Test-Path (Join-Path $run 'quota-denial-human')) -or (Test-Path (Join-Path $run 'pipeline-next'))){throw 'Captured denial escaped terminal hold'}
+            if($worktree -or !(Test-Path (Join-Path $run 'quota-denial-human')) -or !(Test-Path "$OutputFile.stderr") -or (Test-Path (Join-Path $run 'pipeline-next'))){throw 'Captured denial escaped terminal hold'}
             'Agent output capture did not finish.'|Set-Content "$OutputFile.jsonl.incomplete"
             Remove-Item -LiteralPath "$OutputFile.stderr"
             Assert-Rejected {Assert-SelfMaintenanceAttemptResult $selfMaintenanceRoot $Sandbox $OutputFile}
@@ -510,9 +528,11 @@ try {
             . ([scriptblock]::Create($invoke.Extent.Text))
             $selfMaintenanceRoot=$verified;$selectedProvider='Codex'
             $cfg=$config;$repo='xania/IssuePilot';$n=11;$worktree=$candidate;$local=$live;$runDir=$run
+            $agentCheckoutAuthorization=New-AgentCheckoutAuthorization $worktree (Invoke-Checked git @('-C',$worktree,'rev-parse','HEAD'))
             function Test-Cancellation {}
             function Assert-SelfMaintenanceAgentPreflight {}
-            function Invoke-CodexProcess($Settings,$PromptText,$Sandbox,$OutputFile) {
+            function Invoke-CodexProcess($Settings,$PromptText,$Sandbox,$OutputFile,$Authorization) {
+                'transport reached'|Set-Content "$OutputFile.transport"
                 if($PromptText -match 'denial') {'MXC denied write.'|Set-Content "$OutputFile.stderr"}
                 if($PromptText -match 'incomplete') {'Capture incomplete.'|Set-Content "$OutputFile.jsonl.incomplete"}
                 @{type='turn.started'}|ConvertTo-Json -Compress|Set-Content "$OutputFile.jsonl"
@@ -525,14 +545,14 @@ try {
                 $held=$false
                 try {Invoke-Codex @{} $case 'workspace-write' $file}
                 catch {if(!(Test-SelfMaintenanceIsolationError $_)){throw};$held=$true}
-                if(!$held){throw "Central boundary missed $case"}
+                if(!$held -or !(Test-Path "$file.transport")){throw "Central boundary missed $case or did not reach transport"}
             }
             foreach($case in 'success','failure','quota','cleanup'){
                 $file=Join-Path $run "central-valid-$case"
                 $failed=$false
                 try {Invoke-Codex @{} $case 'workspace-write' $file}
                 catch {if($_.Exception.Message -ne "fixture $case"){throw};$failed=$true}
-                if($failed -ne ($case -ne 'success')){throw "Central gate changed normal outcome $case"}
+                if($failed -ne ($case -ne 'success') -or !(Test-Path "$file.transport")){throw "Central gate changed normal outcome $case"}
             }
             $selfMaintenanceRoot=$null
             Invoke-Codex @{} 'success-denial' 'workspace-write' (Join-Path $run 'ordinary-no-extra-boundary')

@@ -85,7 +85,7 @@ function Invoke-Checked([string]$File,[string[]]$Arguments) {
         if ($Arguments[0] -eq 'api') { return (@{state='open';labels=@(@{name=$script:status});number=$n}|ConvertTo-Json -Depth 4 -Compress) }
         throw 'Unexpected GitHub call'
     }
-    if ($Arguments.Count -gt 2 -and $Arguments[2] -eq 'push' -and $script:scenario -in 'push-delete','push-rewind','push-change') {
+    if ($File -ceq 'git' -and $Arguments -ccontains 'push' -and $script:scenario -in 'push-delete','push-rewind','push-change') {
         $ref='refs/heads/readypilot/issue-1'
         $raceArgs=switch ($script:scenario) {
             'push-delete' { @('-d',$ref) }
@@ -215,6 +215,7 @@ function New-Scenario([string]$Scenario) {
     $script:prFixture=[pscustomobject]@{number=1;url='https://github.com/fixture/project/pull/1';state='OPEN';headRefOid=$head;baseRefOid=$baseSha;headRefName='readypilot/issue-1';baseRefName='main';isCrossRepository=$false;mergeable='CONFLICTING';mergeStateStatus='DIRTY'}
     $script:issue=[pscustomobject]@{title='test';body='test';state='open';number=1;labels=@([pscustomobject]@{name=$labels.review})}
     Remove-Item (Join-Path $locks "$key.merge-conflict.json") -ErrorAction SilentlyContinue
+    Remove-Item -LiteralPath (Join-Path $locks "$key.integration-hold") -ErrorAction SilentlyContinue
     return $remote
 }
 try {
@@ -334,6 +335,7 @@ try {
     Invoke-MergeConflictRepair
     Assert-True ($script:agentCalls -eq 0 -and $script:status -eq $labels.review) 'Up-to-date branch was not a no-op'
     Assert-True ((Invoke-Checked git @('-C',$remote,'rev-parse','refs/heads/readypilot/issue-1')) -eq $prFixture.headRefOid) 'No-op moved the head'
+    $trustHolds=0
     foreach ($scenario in 'push-delete','push-rewind','push-change') {
         $remote=New-Scenario $scenario
         $ref='refs/heads/readypilot/issue-1'
@@ -347,7 +349,13 @@ try {
         Assert-True ([string]$actual -ceq [string]$expected) "$scenario resurrected or overwrote the remote head"
         Assert-True ($script:agentCalls -eq 0 -and $script:status -eq $labels.human) "$scenario did not stop safely"
         Assert-True (Test-Path "$runDir/merge-conflict-tree/.git") "$scenario lost unpublished integration"
+        if (Test-Path (Join-Path $locks "$key.integration-hold")) {
+            $trustHolds++
+            Assert-True ($script:humanReason -clike 'Repository fixture/project; branch readypilot/issue-1. *') "$scenario trust hold omitted the verified branch"
+        }
+
     }
+    Assert-True ($trustHolds -gt 0) 'No guarded checkout rejection scenario exercised the trust notice'
     foreach ($scenario in 'base-race','head-race','retarget','invalid-pr','invalid-base','divergent','wrong-ref','fetch-mismatch','retained') {
         $remote=New-Scenario $scenario
         if ($scenario -eq 'invalid-pr') { $prFixture.url='https://github.com/other/project/pull/1' }
@@ -365,6 +373,7 @@ try {
         Assert-True ((Invoke-Checked git @('-C',$remote,'rev-parse','refs/heads/readypilot/issue-1')) -eq $expected) "$scenario incorrectly published"
         if ($scenario -in 'base-race','head-race','retarget') {
             Assert-True (Test-Path "$runDir/merge-conflict-tree/.git") "$scenario lost unpublished integration"
+
         }
         if ($scenario -eq 'retained') {
             Assert-True ((Get-Content "$managedPath/pending.txt") -eq 'pending') 'Detached work was lost'

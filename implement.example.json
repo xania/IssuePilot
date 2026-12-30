@@ -4,6 +4,7 @@
   "windowsSandbox": null,
   "selfMaintenanceRepositories": [],
   "verificationAdapters": {},
+  "submoduleOwner": null,
   "cloudFallback": false,
   "errorTriage": false,
   "maxTriageAgents": 3,

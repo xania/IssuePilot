@@ -190,8 +190,13 @@ try {
         Start-Job -ScriptBlock { param($path,$config,$number,$directory) Set-Location $directory; & $path -Mode All -ConfigPath $config -Repo fixture/project -IssueNumber $number } -ArgumentList $scriptPath,"$dir/config.json",$number,$dir
     })
     try {
-        $finished = @($jobs | Wait-Job -Timeout 90)
-        if ($finished.Count -ne 2) { throw 'Parallel pause/resume timed out' }
+        # The end-to-end bound includes real guarded Git, quota reset,
+        # retries and both final reviews. Keep all strict assertions below.
+        $finished = @($jobs | Wait-Job -Timeout 240)
+        if ($finished.Count -ne 2) {
+            foreach($job in $jobs){Receive-Job $job -Keep -ErrorAction Continue | Out-Host}
+            throw "Parallel pause/resume timed out (12: $(Get-Content "$dir/12"); 13: $(Get-Content "$dir/13"))"
+        }
         foreach ($job in $jobs) {
             Receive-Job $job -ErrorAction Stop | Out-Host
             if ($job.State -ne 'Completed') { throw 'Parallel dispatcher failed' }

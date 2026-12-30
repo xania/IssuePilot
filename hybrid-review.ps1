@@ -178,6 +178,19 @@ function Save-CiReviewApproval([string]$Sha,[string]$BaseSha) {
     "$($pr.number):$Sha"|Set-Content -LiteralPath (Join-Path $locks "$key.approved")
     Set-IssueStatus $labels.approved '0E8A16'
 }
+function Confirm-MergeSubmoduleSnapshot([string]$Sha,[string]$BaseSha) {
+    $base=$pr.baseRefName
+    if (!$base -or $base.StartsWith('-')) {throw 'Could not determine trusted merge base branch.'}
+    if ((Get-LiveBranchCommit $repo $base) -cne $BaseSha) {throw 'Merge base changed before submodule verification.'}
+    $checkout=Sync-Repository
+    $null=Invoke-GuardedCheckoutGit $checkout @('fetch','--no-tags','--no-recurse-submodules','--no-write-fetch-head','origin',"refs/pull/$($pr.number)/head")
+    # Keep this basename no longer than review-tree: Git for Windows can reject
+    # a long GIT_DIR when normal worktree removal launches git status.
+    $tree=Join-Path $runDir 'merge-tree'
+    Open-GuardedDetachedWorktree $checkout $tree $Sha $cfg
+    Prepare-WorktreeSubmodules $tree $cfg $Sha -VerifyOnly
+    $null=Remove-WorktreeSafely $checkout $tree
+}
 function Invoke-HybridAutoMerge([string]$Sha,[string]$BaseSha,[switch]$Wait) {
     $approval=Join-Path $locks "$key.approved"
     $record=Read-CiReviewApproval $key
@@ -225,6 +238,7 @@ function Invoke-HybridAutoMerge([string]$Sha,[string]$BaseSha,[switch]$Wait) {
                         Write-Host 'Issue approval or dependencies changed; merge withheld.'
                         return
                     }
+                    Confirm-MergeSubmoduleSnapshot $Sha $BaseSha
                     $last=Get-HybridPR
                     if(!(Test-HybridPR $last $Sha $BaseSha)){Requeue-StaleReview $last $Sha $BaseSha;return}
                     $null=Invoke-Checked gh @('pr','merge',$pr.url,'--squash','--match-head-commit',$Sha)
@@ -234,6 +248,10 @@ function Invoke-HybridAutoMerge([string]$Sha,[string]$BaseSha,[switch]$Wait) {
                     return
                 }
             } catch {
+                if (Test-SubmoduleInfrastructureError $_) {
+                    $_.Exception.Message | Set-Content -LiteralPath (Join-Path $locks "$key.integration-hold") -ErrorAction Stop
+                    Request-Human (Get-SubmodulePublicReason $_ $repo $branch); return
+                }
                 Add-Content -LiteralPath $script:LogFile -Value "Automatic merge not confirmed: $_"
                 Request-Human "Automatic merge could not be confirmed for $($pr.url). Check GitHub and required branch rules."
                 return
@@ -261,7 +279,7 @@ function Invoke-HybridReview($ReviewPrompt,[string]$Sha,[string]$MergeBase,[swit
     }
     $cached=$null
     if (!$CloudOnly) {
-    $changed=Invoke-Checked git @('-C',$local,'diff','--name-status',"$MergeBase..$Sha")
+    $changed=Invoke-GuardedCheckoutGit $local @('diff','--name-status',"$MergeBase..$Sha")
     $scope=(($changed -split '\r?\n' | Select-Object -First 60) -join [Environment]::NewLine)
     $cached=Read-HybridRecord 'local-review'
     $jobKind=Get-Variable -Name kind -ValueOnly -ErrorAction SilentlyContinue
@@ -288,7 +306,7 @@ function Invoke-HybridReview($ReviewPrompt,[string]$Sha,[string]$MergeBase,[swit
             }
         } catch {
             Test-Cancellation
-            if (Test-UsagePauseError $_) { throw }
+            if ((Test-UsagePauseError $_) -or (Test-SubmoduleInfrastructureError $_)) { throw }
             Add-Content -LiteralPath $script:LogFile -Value "Local review incomplete: $_"
         }
         $cached=[pscustomobject]@{pr=$pr.number;sha=$Sha;base=$MergeBase;verdict=$localVerdict;body=$report}
@@ -312,7 +330,7 @@ function Invoke-HybridReview($ReviewPrompt,[string]$Sha,[string]$MergeBase,[swit
         $task=$ReviewPrompt+[Environment]::NewLine+'Independently assess the exact PR diff and verified evidence. Do not edit code or invoke builds/restores in this read-only review. Return CHANGES_REQUESTED for ordinary actionable defects; HUMAN_REVIEW for confirmed hard-rule violations, unapproved exceptions, missing runtime verification or human decisions; APPROVED for code quality when every hard rule and implementation requirement is satisfied based on available evidence. Pending or not-yet-reported GitHub CI alone is not a code finding or a human decision; the dispatcher independently gates merge on required and all exact-head CI. Do not falsely claim tests passed.'+[Environment]::NewLine+"CI required checks: $required. All checks: $all. Exact commit verification: $($checks.State). Exact head: $Sha. Base: $MergeBase. CI: $($pr.url)/checks."
     }
     try { $file=Invoke-PaidAgent $cfg.codex.review $task 'read-only' 'cloud-review' 'review cloud validation' }
-    catch { Test-Cancellation; Add-Content -LiteralPath $script:LogFile -Value "Codex validation incomplete: $_"; Request-Human "Codex validation could not complete. Existing draft $($pr.url) is preserved."; return }
+    catch { Test-Cancellation; if(Test-SubmoduleInfrastructureError $_){throw}; Add-Content -LiteralPath $script:LogFile -Value "Codex validation incomplete: $_"; Request-Human "Codex validation could not complete. Existing draft $($pr.url) is preserved."; return }
     $verdict=if(Test-Path -LiteralPath $file){Get-Content -LiteralPath $file -TotalCount 1}
     $current=Get-HybridPR
     if ($current.state -ne 'OPEN') { Set-ClosedPRStatus $current; return }

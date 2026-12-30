@@ -51,7 +51,7 @@ Start your final response with one status on its own line. Use REVIEW if a human
                 Write-ImplementationAttemptMetric $report $model $outcome
                 break
             } catch {
-                if ($verifiedRoot -and (Test-SelfMaintenanceIsolationError $_)) { throw }
+                if ((Test-SubmoduleInfrastructureError $_) -or ($verifiedRoot -and (Test-SelfMaintenanceIsolationError $_))) { throw }
                 if (Test-UsagePauseError $_) { throw }
                 Test-Cancellation
                 $reason = Get-ImplementationFallbackReason $report ([string]$_) -ExcludeDispatcherHints:([bool]$verifiedRoot)
