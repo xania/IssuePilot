@@ -91,6 +91,50 @@ try {
         }
     }
     [IO.File]::Delete($pending)
+    # A pending marker on a retained child must block an otherwise advancing pin.
+    $null=G @('-C',$child,'update-ref','HEAD',$first)
+    $childPending=Get-GuardedPopulationMarker $child
+    'incomplete'|Set-Content -LiteralPath $childPending
+    & {
+        function Get-VerifiedSubmoduleSnapshot($Url,$Pin,$Owner) {
+            return [pscustomobject]@{Base=$second;Default='main';Repository='fixture/dependency';RepositoryId=123}
+        }
+        $held=$false
+        try {Prepare-WorktreeSubmodules $source $cfg $head} catch {$held=Test-SubmoduleInfrastructureError $_}
+        if(!$held -or (G @('-C',$child,'rev-parse','HEAD')) -cne $first -or !(Test-Path -LiteralPath $childPending)){
+            throw 'Pending child population was not retained'
+        }
+    }
+    [IO.File]::Delete($childPending)
+    $null=G @('-C',$child,'update-ref','HEAD',$second)
+    # An origin must be rejected without logging a credential-shaped sentinel.
+    $secret='fixture-origin-secret-'+[guid]::NewGuid().ToString('N')
+    $null=G @('-C',$child,'remote','set-url','origin',"https://fixture:$secret@github.com/fixture/dependency.git")
+    & {
+        function Get-VerifiedSubmoduleSnapshot($Url,$Pin,$Owner) {
+            return [pscustomobject]@{Base=$second;Default='main';Repository='fixture/dependency';RepositoryId=123}
+        }
+        $held=$false
+        try {Prepare-WorktreeSubmodules $source $cfg $head -VerifyOnly} catch {$held=Test-SubmoduleInfrastructureError $_}
+        if(!$held -or (Select-String -LiteralPath $script:LogFile -SimpleMatch $secret)){
+            throw 'Credential-shaped origin was not safely rejected'
+        }
+    }
+    $null=G @('-C',$child,'remote','set-url','origin',$url)
+    # Reverse registration can change during the second metadata lookup.
+    $coreWorktree=G @('-C',$child,'config','--local','--get','core.worktree')
+    $other=(New-Item -ItemType Directory -Path (Join-Path $root 'wrong-worktree')).FullName
+    & {
+        $state=[pscustomobject]@{Calls=0}
+        function Get-VerifiedSubmoduleSnapshot($Url,$Pin,$Owner) {
+            if(++$state.Calls -eq 2){$null=G @('-C',$child,'config','core.worktree',$other)}
+            return [pscustomobject]@{Base=$second;Default='main';Repository='fixture/dependency';RepositoryId=123}
+        }
+        $held=$false
+        try {Prepare-WorktreeSubmodules $source $cfg $head -VerifyOnly} catch {$held=Test-SubmoduleInfrastructureError $_}
+        if(!$held -or $state.Calls -ne 2){throw 'Changed reverse registration was accepted'}
+    }
+    $null=G @('-C',$child,'config','core.worktree',$coreWorktree)
     # Positive control: ordinary parent status can run a child-local clean
     # filter. The actual retained conflict workspace inspection must not.
     $retained=Join-Path $root 'retained'
@@ -137,6 +181,54 @@ try {
     $held=$false
     try {Open-IssueWorktree 'readypilot/issue-1' $partial $null $cfg} catch {$held=Test-SubmoduleInfrastructureError $_}
     if(!$held -or !(Test-Path "$partial/.git") -or (Test-Path "$partial/file.txt")){throw 'Interrupted ordinary population was accepted, deleted or rewritten'}
+    # Change a named branch while its initial checkout is not yet populated.
+    'replacement contents'|Set-Content -LiteralPath "$ordinary/replacement.txt"
+    $null=G @('-C',$ordinary,'add','replacement.txt')
+    $null=G @('-C',$ordinary,'commit','-qm','replacement')
+    $replacement=G @('-C',$ordinary,'rev-parse','HEAD')
+    $named=Join-Path $root 'named-race'
+    $held=$false
+    try {
+        New-GuardedWorktree $ordinary $named $baseSha $cfg @('-b','fixture-named-race',$named,$baseSha) {
+            param($candidate)
+            $null=G @('-C',$ordinary,'update-ref','refs/heads/fixture-named-race',$replacement)
+        }
+    } catch {$held=$true}
+    if(!$held -or !(Test-Path "$named/.git") -or (Test-Path "$named/replacement.txt") -or (Test-Path "$named/file.txt")){
+        throw 'Mutable named HEAD was materialized before rejection'
+    }
+    # Inject a child-local executable filter during the actual missing-object
+    # fetch, using only the explicitly enabled local fixture transport.
+    'new authorized contents'|Set-Content -LiteralPath "$dep/file.txt"
+    $null=G @('-C',$dep,'add','file.txt')
+    $null=G @('-C',$dep,'commit','-qm','fourth')
+    $fourth=G @('-C',$dep,'rev-parse','HEAD')
+    $null=G @('-C',$source,'config','-f','.gitmodules','submodule.dep.url',$dep)
+    $null=G @('-C',$source,'add','.gitmodules')
+    $null=G @('-C',$source,'update-index','--cacheinfo',"160000,$fourth,dep")
+    $null=G @('-C',$source,'commit','-qm','new local pin')
+    $newHead=G @('-C',$source,'rev-parse','HEAD')
+    $null=G @('-C',$child,'remote','set-url','origin',$dep)
+    $fetchMarker=Join-Path $root 'fetch-filter-executed'
+    $savedChecked=(Get-Command Invoke-Checked -CommandType Function).ScriptBlock
+    & {
+        $state=[pscustomobject]@{Injected=$false}
+        function Invoke-Checked([string]$File,[string[]]$Arguments) {
+            $result=& $savedChecked $File $Arguments
+            if($File -ceq 'git' -and $Arguments -ccontains 'fetch' -and $Arguments -ccontains $child){
+                $state.Injected=$true
+                $command="sh -c 'printf unsafe > $($fetchMarker.Replace('\','/')); cat'"
+                $null=G @('-C',$child,'config','filter.fixture.smudge',$command)
+            }
+            return $result
+        }
+        $held=$false
+        try {Update-PinnedSubmodules $source @($dep) $newHead -LocalFixture} catch {$held=$true}
+        if(!$held -or !$state.Injected -or (Test-Path -LiteralPath $fetchMarker) -or (G @('-C',$child,'rev-parse','HEAD')) -cne $second){
+            throw 'Child fetch introduced an executable filter without holding the old checkout'
+        }
+    }
+    $null=G @('-C',$child,'config','--remove-section','filter.fixture')
     'PASS: final local child pin verification, retained child filter safety, incomplete ordinary checkout retained'
 } finally {
     $temp=[IO.Path]::GetFullPath([IO.Path]::GetTempPath()).TrimEnd([IO.Path]::DirectorySeparatorChar)+[IO.Path]::DirectorySeparatorChar

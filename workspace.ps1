@@ -30,14 +30,16 @@ function Assert-GuardedCheckoutPopulation([string]$Path) {
     if (!(Test-Path -LiteralPath $index -PathType Leaf)) {throw 'Retained candidate has no populated index; preserve it for inspection.'}
     $null=Get-PlainAbsolutePath $index
 }
-function Complete-NewIssueWorktree([string]$Path,[scriptblock]$VerifyBeforePopulate) {
+function Complete-NewIssueWorktree([string]$Path,$Authorization,[scriptblock]$VerifyBeforePopulate) {
     if ($VerifyBeforePopulate) {$null=& $VerifyBeforePopulate $Path}
     if (@(Get-ChildItem -LiteralPath $Path -Force | Where-Object Name -cne '.git').Count) {
         throw 'New candidate is unexpectedly populated; preserve it for review.'
     }
+    Assert-AuthorizedCheckoutIdentity $Path $Authorization
+    if ((Invoke-Checked git @('-C',$Path,'rev-parse','HEAD')) -cne $Authorization.Head) {throw 'Authorized commit changed before population.'}
     $marker=Get-GuardedPopulationMarker $Path
     'Population not yet complete.' | Set-Content -LiteralPath $marker -ErrorAction Stop
-    $null=Invoke-GuardedCheckoutGit $Path @('read-tree','--reset','-u','--no-recurse-submodules','--no-sparse-checkout','HEAD')
+    $null=Invoke-GuardedCheckoutGit $Path @('read-tree','--reset','-u','--no-recurse-submodules','--no-sparse-checkout',$Authorization.Head)
     if ($VerifyBeforePopulate) {$null=& $VerifyBeforePopulate $Path}
     Remove-Item -LiteralPath $marker -ErrorAction Stop
     Assert-GuardedCheckoutPopulation $Path
@@ -62,7 +64,7 @@ function New-GuardedWorktree([string]$Checkout,[string]$Path,[string]$Head,$Conf
     $null=Invoke-GuardedCheckoutGit $Checkout (@('worktree','add','--no-checkout')+$Registration)
     if ((Invoke-Checked git @('-C',$Path,'rev-parse','HEAD')) -cne $Head) {throw 'Guarded checkout identity changed before population.'}
     $authorization=New-AgentCheckoutAuthorization $Path $Head
-    Complete-NewIssueWorktree $Path $VerifyBeforePopulate
+    Complete-NewIssueWorktree $Path $authorization $VerifyBeforePopulate
     Assert-AuthorizedCheckoutIdentity $Path $authorization
     Confirm-GuardedWorktree $Path $Head $Config
 }

@@ -1,6 +1,42 @@
 . "$PSScriptRoot/provenance.ps1"
-function Get-SubmodulePins([string[]]$Git,[string]$Commit) {
-    $entries=if ($Commit) {Invoke-NativeCaptured git ($Git+@('ls-tree','-r','-z',$Commit))} else {Invoke-NativeCaptured git ($Git+@('ls-files','--stage','-z'))}
+# Use a process-local index and never log potentially credential-bearing output.
+function Invoke-PrivateGit([string[]]$Arguments,[string]$Index) {
+    $start=[Diagnostics.ProcessStartInfo]::new()
+    $start.FileName=(Get-Command git -CommandType Application | Select-Object -First 1).Source
+    $start.UseShellExecute=$false
+    $start.CreateNoWindow=$true
+    $start.RedirectStandardOutput=$true
+    $start.RedirectStandardError=$true
+    $start.StandardOutputEncoding=[Text.UTF8Encoding]::new($false,$true)
+    $start.StandardErrorEncoding=[Text.UTF8Encoding]::new($false,$true)
+    foreach($argument in @('--no-replace-objects','-c','core.hooksPath=/dev/null','-c','core.fsmonitor=false')+$Arguments){$start.ArgumentList.Add($argument)}
+    if ($Index){$start.Environment['GIT_INDEX_FILE']=$Index}
+    $process=[Diagnostics.Process]::new()
+    $process.StartInfo=$start
+    try {
+        if (!$process.Start()){throw 'Private Git process did not start.'}
+        $stdout=$process.StandardOutput.ReadToEndAsync()
+        $stderr=$process.StandardError.ReadToEndAsync()
+        $process.WaitForExit()
+        $output=$stdout.GetAwaiter().GetResult().TrimEnd([char]13,[char]10)
+        $null=$stderr.GetAwaiter().GetResult()
+        return @{output=$output;exitCode=$process.ExitCode}
+    } finally {$process.Dispose()}
+}
+function Assert-SubmoduleOrigin([string[]]$Git,[string]$Url) {
+    $origin=Invoke-PrivateGit ($Git+@('remote','get-url','--all','origin'))
+    if ($origin.exitCode -or $origin.output -cne $Url) {throw 'Submodule origin does not match its authorized declaration.'}
+}
+function Assert-RetainedSubmodule([string]$Child,[string[]]$Git,$Identity,[string]$Current,[string]$Pin,[string]$Url) {
+    Assert-AuthorizedCheckoutIdentity $Child $Identity
+    Assert-GuardedCheckoutPopulation $Child
+    Assert-SubmoduleGitConfig $Git
+    Assert-SubmoduleOrigin $Git $Url
+    if ((Invoke-Checked git ($Git+@('rev-parse','HEAD'))) -cne $Current){throw 'Retained submodule HEAD changed.'}
+    Assert-CompleteSubmoduleCheckout $Git -ChangingPin:($Current -cne $Pin)
+}
+function Get-SubmodulePins([string[]]$Git,[string]$Commit,[string]$Index) {
+    $entries=if ($Commit) {Invoke-NativeCaptured git ($Git+@('ls-tree','-r','-z',$Commit))} elseif ($Index){Invoke-PrivateGit ($Git+@('ls-files','--stage','-z')) $Index} else {Invoke-NativeCaptured git ($Git+@('ls-files','--stage','-z'))}
     if ($entries.exitCode) { throw 'Could not read the submodule index.' }
     foreach ($entry in $entries.output.Split([char]0,[StringSplitOptions]::RemoveEmptyEntries)) {
         if (!$entry.StartsWith('160000 ')) { continue }
@@ -173,6 +209,7 @@ function Update-PinnedSubmodules(
         $childGit=@('-C',$child)+$options
         $pointer=Get-Item -LiteralPath (Join-Path $child '.git') -Force -ErrorAction SilentlyContinue
         $current=''
+        $childIdentity=$null
         if ($pointer) {
             if ($pointer.PSIsContainer -or $pointer.LinkType -or ($pointer.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
                 throw 'Unsupported submodule Git metadata.'
@@ -182,13 +219,9 @@ function Update-PinnedSubmodules(
                 throw 'Submodule Git metadata is outside its worktree registration.'
             }
             $null=Get-PlainAbsolutePath $metadata
-            Assert-SubmoduleGitConfig $childGit
-            if ((Invoke-Checked git ($childGit+@('remote','get-url','--all','origin'))) -cne $url) {throw 'Retained submodule origin does not match its authorized declaration.'}
-            if ((Invoke-Checked git ($childGit+@('rev-parse','--show-toplevel'))) -ine ($child.Replace('\','/'))) {
-                throw 'Submodule checkout is redirected.'
-            }
+            $childIdentity=Get-AuthorizedCheckoutIdentity $child -Submodule
             $current=Invoke-Checked git ($childGit+@('rev-parse','--verify','HEAD'))
-            Assert-CompleteSubmoduleCheckout $childGit -ChangingPin:($current -cne $pin.Commit)
+            Assert-RetainedSubmodule $child $childGit $childIdentity $current $pin.Commit $url
         } elseif ((Test-Path -LiteralPath $metadata) -or
             ((Test-Path -LiteralPath $child) -and @(Get-ChildItem -LiteralPath $child -Force).Count)) {
             throw 'Retained partial submodule initialization.'
@@ -199,11 +232,7 @@ function Update-PinnedSubmodules(
         Assert-GuardedCheckoutPopulation $Tree
         if ((Get-CheckoutSubmoduleFingerprint $Tree) -cne $fingerprint) {throw 'Submodule declarations or pins changed before checkout.'}
         if ($pointer) {
-            Assert-SubmoduleGitConfig $childGit
-            if ((Invoke-Checked git ($childGit+@('rev-parse','HEAD'))) -cne $current -or
-                (Invoke-Checked git ($childGit+@('remote','get-url','--all','origin'))) -cne $url -or
-                (Get-Content -LiteralPath $pointer.FullName -Raw).TrimEnd("`r","`n") -cne $line) {throw 'Submodule registration changed before checkout.'}
-            Assert-CompleteSubmoduleCheckout $childGit -ChangingPin:($current -cne $pin.Commit)
+            Assert-RetainedSubmodule $child $childGit $childIdentity $current $pin.Commit $url
         } elseif ((Test-Path -LiteralPath $metadata) -or
             ((Test-Path -LiteralPath $child) -and @(Get-ChildItem -LiteralPath $child -Force).Count)) {
             throw 'Submodule registration changed before checkout.'
@@ -224,20 +253,24 @@ function Update-PinnedSubmodules(
             Assert-GuardedCheckoutPopulation $Tree
             if ((Get-CheckoutSubmoduleFingerprint $Tree) -cne $fingerprint) {throw 'Submodule declarations or pins changed before materialization.'}
             $privateIndex=Join-Path $gitDir ('issuepilot-index-'+[guid]::NewGuid().ToString('N'))
-            $priorIndex=$env:GIT_INDEX_FILE
-            if ($priorIndex) {throw 'Unexpected alternate Git index.'}
+            if ($env:GIT_INDEX_FILE) {throw 'Unexpected alternate Git index.'}
             try {
                 [IO.File]::Copy((Join-Path $gitDir 'index'),$privateIndex,$false)
-                $env:GIT_INDEX_FILE=$privateIndex
-                if ((Get-CheckoutSubmoduleFingerprint $Tree) -cne $fingerprint) {throw 'Private index differs from the authorized submodule snapshot.'}
+                if ((Get-CheckoutSubmoduleFingerprint $Tree $privateIndex) -cne $fingerprint) {throw 'Private index differs from the authorized submodule snapshot.'}
                 Assert-SubmoduleGitConfig $git
-                $null=Invoke-Checked git ($git+$registration+$update+@('--',$pin.Path))
+                if ($pointer) {
+                    Assert-RetainedSubmodule $child $childGit $childIdentity $current $pin.Commit $url
+                } elseif ((Test-Path -LiteralPath $metadata) -or
+                    ((Test-Path -LiteralPath $child) -and @(Get-ChildItem -LiteralPath $child -Force).Count)) {
+                    throw 'Submodule registration changed before materialization.'
+                }
+                $updated=Invoke-PrivateGit ($git+$registration+$update+@('--',$pin.Path)) $privateIndex
+                if($updated.exitCode){throw 'Verified submodule update failed; retain candidate.'}
             } finally {
-                $env:GIT_INDEX_FILE=$priorIndex
                 [IO.File]::Delete($privateIndex)
             }
             Assert-SubmoduleGitConfig $childGit
-            if ((Invoke-Checked git ($childGit+@('remote','get-url','--all','origin'))) -cne $url) {throw 'Initialized submodule origin differs from its authorized declaration.'}
+            Assert-SubmoduleOrigin $childGit $url
             Assert-CompleteSubmoduleCheckout $childGit
         }
         Update-PinnedSubmodules $child $ApprovedUrls $pin.Commit -VerifyOnly:$VerifyOnly -LocalFixture:$LocalFixture -Owner $Owner -LocalRecheck:$LocalRecheck -Nested
@@ -296,11 +329,13 @@ function Get-VerifiedSubmoduleRoots([string]$Tree,[string]$Head) {
 # The dispatcher establishes the authorized HEAD/merge parent, never the
 # candidate's own current HEAD at retry time. A merge also binds its exact
 # staged gitlinks and declaration blob before the first writable attempt.
-function Get-CheckoutSubmoduleFingerprint([string]$Tree) {
+function Get-CheckoutSubmoduleFingerprint([string]$Tree,[string]$Index) {
     $git=Get-GuardedCheckoutArguments $Tree
     Assert-SubmoduleGitConfig $git
-    $pins=@(Get-SubmodulePins $git | ForEach-Object {"$($_.Commit) $($_.Path)"} | Sort-Object)
-    $declaration=Invoke-Checked git ($git+@('ls-files','--stage','--','.gitmodules'))
+    $pins=@(Get-SubmodulePins $git -Index $Index | ForEach-Object {"$($_.Commit) $($_.Path)"} | Sort-Object)
+    $metadata=if($Index){Invoke-PrivateGit ($git+@('ls-files','--stage','--','.gitmodules')) $Index}else{Invoke-NativeCaptured git ($git+@('ls-files','--stage','--','.gitmodules'))}
+    if($metadata.exitCode){throw 'Could not read submodule declaration.'}
+    $declaration=$metadata.output
     $working=Join-Path $Tree '.gitmodules'
     $workingHash=if(Test-Path -LiteralPath $working) {
         $null=Get-PlainAbsolutePath $working
@@ -336,7 +371,7 @@ function Get-AuthorizedCheckoutIdentity([string]$Tree,[switch]$Submodule) {
     $headFile=Get-PlainAbsolutePath (Join-Path $gitDir 'HEAD')
     return [pscustomobject]@{
         Tree=$path; GitDir=$gitDir; CommonDir=$commonDir
-        Forward=$forward; Reverse=$reverse; Submodule=[bool]$Submodule; HeadIdentity=(Get-FileHash -LiteralPath $headFile -Algorithm SHA256).Hash
+        Forward=$forward; Reverse=$reverse; Submodule=[bool]$Submodule; ResolvedHead=(Invoke-Checked git ($git+@('rev-parse','HEAD'))); HeadIdentity=(Get-FileHash -LiteralPath $headFile -Algorithm SHA256).Hash
     }
 }
 function Assert-AuthorizedCheckoutIdentity([string]$Tree,$Authorization) {
@@ -344,14 +379,14 @@ function Assert-AuthorizedCheckoutIdentity([string]$Tree,$Authorization) {
     $current=Get-AuthorizedCheckoutIdentity $Tree -Submodule:([bool]$Authorization.Submodule)
     if($current.Tree -cne $Authorization.Tree -or $current.GitDir -cne $Authorization.GitDir -or
         $current.CommonDir -cne $Authorization.CommonDir -or $current.Forward -cne $Authorization.Forward -or
-        $current.Reverse -cne $Authorization.Reverse -or $current.HeadIdentity -cne $Authorization.HeadIdentity){throw 'Checkout registration or symbolic HEAD changed after authorization.'}
+        $current.Reverse -cne $Authorization.Reverse -or $current.ResolvedHead -cne $Authorization.ResolvedHead -or $current.HeadIdentity -cne $Authorization.HeadIdentity){throw 'Checkout registration or symbolic HEAD changed after authorization.'}
 }
 function New-AgentCheckoutAuthorization([string]$Tree,[string]$Head,[string]$MergeHead) {
     try {
         if (!$Head) {throw 'Missing trusted checkout HEAD.'}
         $identity=Get-AuthorizedCheckoutIdentity $Tree
         $fingerprint=if($MergeHead){Get-CheckoutSubmoduleFingerprint $Tree}else{''}
-        return [pscustomobject]@{Tree=$identity.Tree;GitDir=$identity.GitDir;CommonDir=$identity.CommonDir;Forward=$identity.Forward;Reverse=$identity.Reverse;Submodule=$false;HeadIdentity=$identity.HeadIdentity;Head=$Head;MergeHead=$MergeHead;Fingerprint=$fingerprint}
+        return [pscustomobject]@{Tree=$identity.Tree;GitDir=$identity.GitDir;CommonDir=$identity.CommonDir;Forward=$identity.Forward;Reverse=$identity.Reverse;Submodule=$false;ResolvedHead=$identity.ResolvedHead;HeadIdentity=$identity.HeadIdentity;Head=$Head;MergeHead=$MergeHead;Fingerprint=$fingerprint}
     } catch {throw (New-GuardedCheckoutFailure $_)}
 }
 # MERGE_HEAD is a file, not a porcelain single-ref lookup. Git permits
