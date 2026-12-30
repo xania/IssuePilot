@@ -27,6 +27,9 @@ if (!$def) { throw 'Invoke-Review function missing' }
 $root = Join-Path ([IO.Path]::GetTempPath()) ('issuepilot-review-policy-' + [guid]::NewGuid().ToString('N'))
 $root = (New-Item -ItemType Directory -Path $root).FullName
 function Test-Cancellation {}
+function Prepare-WorktreeSubmodules($Tree,$Config,$Repository,$Head) {
+    if ($Head -cne 'head-sha') { throw 'Review prepared a different commit' }
+}
 function Test-UsagePauseError($ErrorRecord) { return $false }
 function Set-ClosedPRStatus($Pull) { throw 'Unexpected closed PR' }
 function Request-Human($Message) { $script:status = 'human-review'; $script:reason = $Message }

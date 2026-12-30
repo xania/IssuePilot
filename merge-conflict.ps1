@@ -110,7 +110,7 @@ function Invoke-MergeConflictRepair {
         if ((Get-LiveBranchCommit $repo $pr.headRefName) -cne $head) { return }
         $local=Sync-Repository
         $actualBase=Invoke-Checked git @('-C',$local,'rev-parse','--verify',"refs/remotes/origin/$base")
-        $null=Invoke-Checked git @('-C',$local,'fetch','--no-tags','origin',"refs/heads/$($pr.headRefName):refs/remotes/origin/$($pr.headRefName)")
+        $null=Invoke-Checked git @('-C',$local,'fetch','--no-tags','--no-recurse-submodules','origin',"refs/heads/$($pr.headRefName):refs/remotes/origin/$($pr.headRefName)")
         $actualHead=Invoke-Checked git @('-C',$local,'rev-parse','--verify',"refs/remotes/origin/$($pr.headRefName)")
         if ($actualBase -cne $baseSha -or $actualHead -cne $head) { return }
         $ancestry=Invoke-NativeCaptured git @('-C',$local,'merge-base','--is-ancestor',$baseSha,$head)
@@ -130,12 +130,13 @@ function Invoke-MergeConflictRepair {
         @{pr=$pr.number;head=$head;base=$baseSha;run=$runDir} | ConvertTo-Json -Compress | Set-Content -LiteralPath $attemptPath
         $stage='merge conflict Git integration'
         Set-RunStage $stage
-        $merge=Invoke-NativeCaptured git @('-C',$worktree,'merge','--no-commit','--no-ff','--no-autostash',$baseSha)
+        $merge=Invoke-NativeCaptured git @('-C',$worktree,'-c','submodule.recurse=false','merge','--no-commit','--no-ff','--no-autostash',$baseSha)
         $paths=@(Get-ConflictPaths $worktree)
         if ($merge.exitCode -ne 0) {
             if (!$paths.Count) { throw 'Git merge failed without resolvable conflict paths.' }
             if (@($paths | Where-Object { $_ -match "[\r\n\t]" }).Count -gt 0) { throw 'Unsupported unusual conflict path.' }
             $index=@(Get-IndexOutsideConflicts $worktree $paths)
+            Prepare-WorktreeSubmodules $worktree $cfg $repo
             $result=Invoke-ConflictAgent $paths
             if ($result.Outcome -eq 'REVIEW') {
                 $currentIssue=Get-Issue $n
@@ -153,6 +154,7 @@ function Invoke-MergeConflictRepair {
         } elseif ($paths.Count) { throw 'Git reported success with unresolved paths.' }
         $mergeHead=Invoke-NativeCaptured git @('-C',$worktree,'rev-parse','--verify','MERGE_HEAD')
         if ($mergeHead.exitCode -ne 0 -or $mergeHead.output -cne $baseSha) { throw 'Expected merge state missing; check stale GitHub mergeability.' }
+        Prepare-WorktreeSubmodules $worktree $cfg $repo
         $null=Invoke-Checked git @('-C',$worktree,'diff','--cached','--check')
         $expectedTree=Invoke-Checked git @('-C',$worktree,'write-tree')
         $null=Invoke-Checked git @('-C',$worktree,'commit','-m',"Integrate $base for issue #$n")
@@ -160,6 +162,7 @@ function Invoke-MergeConflictRepair {
         if ((Invoke-Checked git @('-C',$worktree,'rev-parse',"${newHead}^{tree}")) -cne $expectedTree) { throw 'The committed tree differs from the verified conflict resolution.' }
         $parents=(Invoke-Checked git @('-C',$worktree,'show','-s','--format=%P',$newHead)) -split ' '
         if ($parents.Count -ne 2 -or $parents[0] -cne $head -or $parents[1] -cne $baseSha) { throw 'Unexpected merge commit parents.' }
+        Prepare-WorktreeSubmodules $worktree $cfg $repo $newHead -VerifyOnly
         $verificationPolicy=Get-Variable -Name verificationPolicy -ValueOnly -ErrorAction SilentlyContinue
         if ($verificationPolicy) {
             $verification=Invoke-RepositoryVerification $verificationPolicy $worktree $newHead $baseSha
@@ -186,9 +189,10 @@ function Invoke-MergeConflictRepair {
             throw 'Git no longer advertises the verified base and head; publication withheld.'
         }
         Test-Cancellation
+        Prepare-WorktreeSubmodules $worktree $cfg $repo $newHead -VerifyOnly
         # The explicit lease requires the verified old head. The parent check
         # above ensures this update can only fast-forward that exact commit.
-        $null=Invoke-Checked git @('-C',$worktree,'push','--no-follow-tags',"--force-with-lease=${headRef}:$head",'origin',"${newHead}:$headRef")
+        $null=Invoke-Checked git @('-C',$worktree,'push','--no-follow-tags','--recurse-submodules=no',"--force-with-lease=${headRef}:$head",'origin',"${newHead}:$headRef")
         $remote=Invoke-Checked git @('-C',$worktree,'ls-remote','--heads','origin',"refs/heads/$($pr.headRefName)")
         if ($remote -cne "$newHead`t$headRef") { throw 'Updated PR head could not be confirmed.' }
         $published=$true
@@ -223,6 +227,8 @@ function Invoke-MergeConflictRepair {
         if ($published) {
             # Publication is not undone by a later status-update failure.
             Request-Human "Branch integration was published to $($pr.url), but workflow continuation could not be confirmed. Recheck the new head and CI."
+        } elseif (Test-SubmoduleInfrastructureError $_) {
+            Request-Human "Submodule infrastructure preparation stopped for $($pr.url). Inspect the source approvals and retained integration worktree before retrying."
         } else {
             Request-Human "Automatic branch integration stopped for $($pr.url). Existing work is preserved. Inspect the integration log and any retained worktree before retrying."
         }
@@ -268,7 +274,7 @@ function Assert-ImplementationRefContinuity($Initial,$Current) {
     }
 }
 function Get-FetchedImplementationBase([string]$Checkout,[string]$Base,[string]$Expected,[string]$Previous) {
-    $null=Invoke-Checked git @('-C',$Checkout,'fetch','--no-tags','origin',"refs/heads/$($Base):refs/remotes/origin/$Base")
+    $null=Invoke-Checked git @('-C',$Checkout,'fetch','--no-tags','--no-recurse-submodules','origin',"refs/heads/$($Base):refs/remotes/origin/$($Base)")
     $fetched=Invoke-Checked git @('-C',$Checkout,'rev-parse','--verify',"refs/remotes/origin/$Base")
     if($fetched -cne $Expected){throw 'The base moved while fetching; retain the candidate.'}
     if($Previous -and (Invoke-NativeCaptured git @('-C',$Checkout,'merge-base','--is-ancestor',$Previous,$fetched)).exitCode -ne 0){
@@ -301,9 +307,10 @@ function Assert-ImplementationCandidate([string]$Tree,[string]$Checkout,[string]
     }
     return $head
 }
-function Merge-ImplementationBase([string]$Tree,[string]$Target,[scriptblock]$VerifyCandidate,[scriptblock]$ResolveConflicts) {
+function Merge-ImplementationBase([string]$Tree,[string]$Target,[scriptblock]$VerifyCandidate,[scriptblock]$ResolveConflicts,$Config,[string]$Repository) {
     & $VerifyCandidate
     $before=Invoke-Checked git @('-C',$Tree,'rev-parse','HEAD')
+    Prepare-WorktreeSubmodules $Tree $Config $Repository
     $ancestry=Invoke-NativeCaptured git @('-C',$Tree,'merge-base','--is-ancestor',$Target,$before)
     if($ancestry.exitCode -eq 0){return $false}
     if($ancestry.exitCode -ne 1){throw 'Could not verify candidate base ancestry.'}
@@ -313,18 +320,20 @@ function Merge-ImplementationBase([string]$Tree,[string]$Target,[scriptblock]$Ve
     Test-Cancellation
     $ff=Invoke-NativeCaptured git @('-C',$Tree,'merge-base','--is-ancestor',$before,$Target)
     if($ff.exitCode -eq 0){
-        $null=Invoke-Checked git @('-C',$Tree,'merge','--ff-only','--no-autostash',$Target)
+        $null=Invoke-Checked git @('-C',$Tree,'-c','submodule.recurse=false','merge','--ff-only','--no-autostash',$Target)
         & $VerifyCandidate
         if((Invoke-Checked git @('-C',$Tree,'rev-parse','HEAD')) -cne $Target){throw 'Unexpected fast-forward result.'}
+        Prepare-WorktreeSubmodules $Tree $Config $Repository $Target
         return $true
     }
     if($ff.exitCode -ne 1){throw 'Could not establish candidate ancestry.'}
-    $merge=Invoke-NativeCaptured git @('-C',$Tree,'merge','--no-commit','--no-ff','--no-autostash',$Target)
+    $merge=Invoke-NativeCaptured git @('-C',$Tree,'-c','submodule.recurse=false','merge','--no-commit','--no-ff','--no-autostash',$Target)
     & $VerifyCandidate
     $paths=@(Get-ConflictPaths $Tree)
     if($merge.exitCode -ne 0){
         if(!$paths.Count -or @($paths|Where-Object {$_ -match "[\r\n\t]"}).Count){throw 'Merge failed without safely resolvable conflict paths.'}
         $index=@(Get-IndexOutsideConflicts $Tree $paths)
+        Prepare-WorktreeSubmodules $Tree $Config $Repository
         $result=& $ResolveConflicts $paths
         if($result.Outcome -cne 'COMPLETE'){throw 'Conflict resolution was not completed; retain the merge for review.'}
         & $VerifyCandidate
@@ -334,6 +343,7 @@ function Merge-ImplementationBase([string]$Tree,[string]$Target,[scriptblock]$Ve
         $null=Invoke-Checked git (@('-C',$Tree,'--literal-pathspecs','add','-A','--')+$paths)
     } elseif($paths.Count){throw 'Git reported a clean merge with unresolved conflicts.'}
     if(@(Get-ConflictPaths $Tree).Count -or (Invoke-Checked git @('-C',$Tree,'rev-parse','MERGE_HEAD')) -cne $Target){throw 'Merge is not resolved against the expected base.'}
+    Prepare-WorktreeSubmodules $Tree $Config $Repository
     Test-Cancellation
     $null=Invoke-Checked git @('-C',$Tree,'diff','--cached','--check')
     $expectedTree=Invoke-Checked git @('-C',$Tree,'write-tree')

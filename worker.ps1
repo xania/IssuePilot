@@ -226,10 +226,11 @@ function Invoke-Review {
     $sha = $pr.headRefOid
     $baseRef = $pr.baseRefName
     $reviewTree = Join-Path $runDir 'review-tree'
-    $null = Invoke-Checked git @('-C',$local,'fetch','--no-tags','--no-write-fetch-head','origin',"refs/pull/$($pr.number)/head","refs/heads/${baseRef}:refs/remotes/origin/$baseRef")
+    $null = Invoke-Checked git @('-C',$local,'fetch','--no-tags','--no-recurse-submodules','--no-write-fetch-head','origin',"refs/pull/$($pr.number)/head","refs/heads/${baseRef}:refs/remotes/origin/$baseRef")
     $mergeBase = Invoke-Checked git @('-C',$local,'merge-base',$sha,"refs/remotes/origin/$baseRef")
     $null = Invoke-Checked git @('-C',$local,'worktree','add','--detach',$reviewTree,$sha)
     $worktree = $reviewTree
+    Prepare-WorktreeSubmodules $worktree $cfg $repo $sha
     try {
         $file = Join-Path $runDir 'review.md'
         $text = @"
@@ -428,13 +429,13 @@ try {
         try {
             $stage='base integration before implementation'
             Set-RunStage $stage
-            $null=Merge-ImplementationBase $worktree $baseSha $verifyMergeCandidate {param($paths) Invoke-ConflictAgent $paths 'implementation-start-merge'}
+            $null=Merge-ImplementationBase $worktree $baseSha $verifyMergeCandidate {param($paths) Invoke-ConflictAgent $paths 'implementation-start-merge'} $cfg $repo
             $null=Assert-ImplementationCandidate $worktree $local $branch $initialRefs.Head
             $beforeImplementation=Get-ImplementationRefs $local $repo $n $base $branch
             Assert-ImplementationRefContinuity $initialRefs $beforeImplementation
             if($beforeImplementation.Base -cne $baseSha){throw 'Base advanced before implementation; retain the candidate.'}
         } catch {
-            if(Test-SelfMaintenanceIsolationError $_){throw}
+            if ((Test-SelfMaintenanceIsolationError $_) -or (Test-SubmoduleInfrastructureError $_)) { throw }
             throw (New-ImplementationIntegrationError $_.Exception.Message)
         }
         $implementationStartHead=Invoke-Checked git @('-C',$worktree,'rev-parse','HEAD')
@@ -462,8 +463,9 @@ try {
                 $currentRefs=Get-ImplementationRefs $local $repo $n $base $branch
                 Assert-ImplementationRefContinuity $initialRefs $currentRefs
                 $baseSha=Get-FetchedImplementationBase $local $base $currentRefs.Base $baseSha
-                $integrated=Merge-ImplementationBase $worktree $baseSha $verifyMergeCandidate {param($paths) Invoke-ConflictAgent $paths "implementation-final-merge-$integrationAttempt"}
+                $integrated=Merge-ImplementationBase $worktree $baseSha $verifyMergeCandidate {param($paths) Invoke-ConflictAgent $paths "implementation-final-merge-$integrationAttempt"} $cfg $repo
                 $verifiedHead=Assert-ImplementationCandidate $worktree $local $branch $initialRefs.Head
+                Prepare-WorktreeSubmodules $worktree $cfg $repo $verifiedHead -VerifyOnly
                 if(Invoke-Checked git @('-C',$worktree,'status','--porcelain','--untracked-files=all')){throw 'Uncommitted content after implementation.'}
                 if($verificationPolicy){
                     $recordSuffix="verification-$verifiedHead"
@@ -487,6 +489,7 @@ try {
             & $verifyMergeCandidate
             $headBeforePublish=Assert-ImplementationCandidate $worktree $local $branch $initialRefs.Head
             if($headBeforePublish -cne $verifiedHead){throw 'Verified candidate head changed.'}
+            Prepare-WorktreeSubmodules $worktree $cfg $repo $verifiedHead -VerifyOnly
             $diff=Invoke-Checked git @('-C',$worktree,'diff','--name-only',"$baseSha...HEAD")
             $currentIssue=Get-Issue $n
             if($currentIssue.state -ne 'open' -or $labels.inProgress -notin $currentIssue.labels.name -or (Test-Blocked $currentIssue $repo)){throw 'Issue authorization changed before publication.'}
@@ -500,7 +503,7 @@ try {
                 Write-Host "Audit pending for $verifiedHead. Fresh strict CI is required before merge."
             }
         } catch {
-            if(Test-SelfMaintenanceIsolationError $_){throw}
+            if ((Test-SelfMaintenanceIsolationError $_) -or (Test-SubmoduleInfrastructureError $_)) { throw }
             throw (New-ImplementationIntegrationError $_.Exception.Message)
         }
         if (!$diff.Trim() -and !$pr) {
@@ -569,6 +572,15 @@ try {
     Invoke-Review
 } catch {
     $failure = $_
+    if (Test-SubmoduleInfrastructureError $failure) {
+        Add-Content -LiteralPath $script:LogFile -Value "$stage failed: $failure"
+        if ($worktree) { Write-LocalCleanupWarning "Submodule preparation stopped. Worktree retained at $worktree." }
+        $worktree=$null
+        $failure.Exception.Message | Set-Content -LiteralPath (Join-Path $locks "$key.integration-hold") -ErrorAction Stop
+        try { Complete-AgentHandoffs 'blocked' } catch { Write-LocalCleanupWarning 'Could not flag integration handoff.' }
+        Request-Human (Get-SubmodulePublicReason $failure)
+        return
+    }
     # Every failed writable attempt must pass the same candidate identity gate
     # before quota handling or scheduling another agent.
     if ($selfMaintenanceRoot -and $worktree -and !(Test-SelfMaintenanceIsolationError $failure)) {
@@ -589,7 +601,7 @@ try {
         $record=Read-HybridRecord 'correction'
         if($record){$record|Add-Member NoteProperty state 'blocked' -Force;$record|Add-Member NoteProperty reconciledState 'claim-failed' -Force;Write-HybridRecord 'correction' $record}
         try {Complete-AgentHandoffs 'blocked'} catch {Write-LocalCleanupWarning 'Could not flag failed correction handoff.'}
-        Request-Human $failure.Exception.Message
+        Request-Human (Get-SubmodulePublicReason $failure)
         return
     }
     if (Test-SelfMaintenanceIsolationError $failure) {

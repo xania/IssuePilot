@@ -1,0 +1,145 @@
+# Real Git fixture. Only this test enables the local transport.
+param([string]$ResumeTree,[string]$ResumeBase,[string]$ResumeModule,[string]$ResumeLeaf)
+
+$ErrorActionPreference='Stop'
+$PSNativeCommandUseErrorActionPreference=$false
+. "$PSScriptRoot/../native.ps1"
+. "$PSScriptRoot/../workspace.ps1"
+. "$PSScriptRoot/../merge-conflict.ps1"
+$env:GIT_AUTHOR_NAME=$env:GIT_COMMITTER_NAME='Fixture'
+$env:GIT_AUTHOR_EMAIL=$env:GIT_COMMITTER_EMAIL='fixture@example.invalid'
+function Invoke-Checked([string]$File,[string[]]$Arguments) {
+    $result=Invoke-NativeCaptured $File $Arguments
+    if ($result.exitCode) {
+        throw "Fixture Git command failed ($($Arguments -join ' ')): $(Get-Content -LiteralPath $script:LogFile -Tail 8)"
+    }
+    return $result.output
+}
+
+function G([string[]]$Arguments) { Invoke-Checked git $Arguments }
+function Test-Cancellation {}
+function Prepare-WorktreeSubmodules($Tree,$Config,$Repository,$ExpectedHead) {
+    Update-PinnedSubmodules $Tree @(Get-ApprovedSubmoduleUrls $Config $Repository) $ExpectedHead -LocalFixture
+}
+function Assert-Pin($Tree,$Head,$Pin,$Sources) {
+    Update-PinnedSubmodules $Tree $Sources $Head -LocalFixture -VerifyOnly
+    if ((G @('-C',"$Tree/modules/vendor",'rev-parse','HEAD')) -cne $Pin) { throw 'Incorrect submodule pin.' }
+}
+
+$resolve={ throw 'Clean base integration launched a model.' }
+if ($ResumeTree) {
+    $script:LogFile=Join-Path (Split-Path -Parent $ResumeTree) 'restart.log'
+    $policy=[pscustomobject]@{submoduleUrls=[pscustomobject]@{'fixture/project'=@($ResumeModule,$ResumeLeaf)}}
+    if (Merge-ImplementationBase $ResumeTree $ResumeBase {} $resolve $policy 'fixture/project') { throw 'Restart created a second merge.' }
+    return
+}
+
+$root=(New-Item -ItemType Directory -Path (Join-Path ([IO.Path]::GetTempPath()) ('issuepilot-submodules-'+[guid]::NewGuid().ToString('N')))).FullName
+$script:LogFile=Join-Path $root 'run.log'
+try {
+    $leaf=Join-Path $root 'leaf'
+    $module=Join-Path $root 'module'
+    $source=Join-Path $root 'source'
+    $tree=Join-Path $root 'candidate'
+    $verifier=Join-Path $root 'verifier'
+    $failedTree=Join-Path $root 'failed-fetch'
+    foreach ($path in @($leaf,$module,$source)) {
+        $null=G @('init','-q','-b','main',$path)
+        'initial' | Set-Content (Join-Path $path 'file.txt')
+        $null=G @('-C',$path,'add','file.txt')
+        $null=G @('-C',$path,'commit','-qm','initial')
+    }
+    $empty=G @('-C',$source,'rev-parse','HEAD')
+    Update-PinnedSubmodules $source @() $empty -VerifyOnly
+    $leafPin=G @('-C',$leaf,'rev-parse','HEAD')
+    $null=G @('-C',$module,'-c','protocol.file.allow=always','submodule','add',$leaf,'nested')
+    $null=G @('-C',$module,'commit','-qam','nested dependency')
+    $oldPin=G @('-C',$module,'rev-parse','HEAD')
+    $null=G @('-C',$source,'-c','protocol.file.allow=always','submodule','add',$module,'modules/vendor')
+    $null=G @('-C',$source,'commit','-qm','first pin')
+    $old=G @('-C',$source,'rev-parse','HEAD')
+    $null=G @('-C',$source,'worktree','add','--detach',$tree,$old)
+    $null=G @('-C',$source,'config','--remove-section','submodule.modules/vendor')
+
+    $sources=@($module,$leaf)
+    $configPolicy=[pscustomobject]@{submoduleUrls=[pscustomobject]@{'fixture/project'=$sources}}
+    $config=Get-Content (Join-Path $source '.git/config') -Raw
+    # A candidate-controlled executable filter must stop before any child is
+    # initialized; then verify that a configured post-checkout hook cannot run
+    # during the trusted submodule operation. Use only disposable marker files.
+    $sentinel=Join-Path $root 'unsafe-executed'
+    $unsafe="sh -c 'touch $($sentinel.Replace('\','/'))'"
+    $null=G @('-C',$tree,'config','filter.fixture.smudge',$unsafe)
+    $blocked=$false
+    try {Update-PinnedSubmodules $tree $sources $old -LocalFixture} catch {$blocked=$_.Exception.Message -like '*configuration could not be verified*'}
+    if (!$blocked -or (Test-Path $sentinel) -or (Test-Path "$tree/modules/vendor/.git")) {throw 'Unsafe filter was not blocked before materialization.'}
+    $null=G @('-C',$tree,'config','--remove-section','filter.fixture')
+    $config=Get-Content (Join-Path $source '.git/config') -Raw
+    $hooks=(New-Item -ItemType Directory -Path (Join-Path $root 'hooks')).FullName
+    [IO.File]::WriteAllText((Join-Path $hooks 'post-checkout'),"#!/bin/sh`nprintf unsafe > '$($sentinel.Replace('\','/'))'`n")
+    if (!$IsWindows) { & chmod +x (Join-Path $hooks 'post-checkout'); if ($LASTEXITCODE){throw 'Fixture chmod failed'} }
+    # Scope the hook configuration to this process alone rather than changing
+    # the owner's system/user config. Validate with a positive control first.
+    $saved=@{}
+    foreach($name in 'GIT_CONFIG_COUNT','GIT_CONFIG_KEY_0','GIT_CONFIG_VALUE_0'){$saved[$name]=[Environment]::GetEnvironmentVariable($name,'Process')}
+    try {
+        $env:GIT_CONFIG_COUNT='1'; $env:GIT_CONFIG_KEY_0='core.hooksPath'; $env:GIT_CONFIG_VALUE_0=$hooks
+        $null=G @('-C',$source,'checkout','--detach',$old)
+        if (!(Test-Path -LiteralPath $sentinel)){throw 'Positive-control checkout hook did not run.'}
+        [IO.File]::Delete($sentinel)
+        Update-PinnedSubmodules $tree $sources $old -LocalFixture
+        if (Test-Path -LiteralPath $sentinel){throw 'Checkout hook ran during trusted submodule preparation.'}
+    } finally {
+        foreach($name in $saved.Keys){[Environment]::SetEnvironmentVariable($name,$saved[$name],'Process')}
+        $null=G @('-C',$source,'switch','main')
+    }
+    Assert-Pin $tree $old $oldPin $sources
+    if ((G @('-C',"$tree/modules/vendor/nested",'rev-parse','HEAD')) -cne $leafPin) { throw 'Wrong nested pin.' }
+    if ((Get-Content (Join-Path $source '.git/config') -Raw) -cne $config) { throw 'Preparation changed shared Git configuration.' }
+    'candidate edit' | Set-Content (Join-Path $tree 'candidate.txt')
+    $null=G @('-C',$tree,'add','candidate.txt')
+    $null=G @('-C',$tree,'commit','-qm','candidate edit')
+
+    'base change' | Set-Content (Join-Path $module 'file.txt')
+    $null=G @('-C',$module,'commit','-qam','new dependency commit')
+    $newPin=G @('-C',$module,'rev-parse','HEAD')
+    $null=G @('-C',$source,'update-index','--cacheinfo',"160000,$newPin,modules/vendor")
+    $null=G @('-C',$source,'commit','-qm','change pin on base')
+    $base=G @('-C',$source,'rev-parse','HEAD')
+    if (!(Merge-ImplementationBase $tree $base {} $resolve $configPolicy 'fixture/project')) { throw 'Base was not integrated.' }
+    $integrated=G @('-C',$tree,'rev-parse','HEAD')
+    Assert-Pin $tree $integrated $newPin $sources
+    & pwsh -NoProfile -NonInteractive -File $PSCommandPath -ResumeTree $tree -ResumeBase $base -ResumeModule $module -ResumeLeaf $leaf
+    if ($LASTEXITCODE) { throw 'Fresh process could not resume integration.' }
+    Assert-Pin $tree $integrated $newPin $sources
+
+    $null=G @('-C',"$tree/modules/vendor",'checkout','--detach',$oldPin)
+    $file=Join-Path $tree 'modules/vendor/file.txt'
+    'retain me' | Set-Content $file
+    $failed=$false
+    try { Update-PinnedSubmodules $tree $sources $integrated -LocalFixture } catch { $failed=$_.Exception.Message -like '*Retained dirty*' }
+    if (!$failed -or (Get-Content $file) -cne 'retain me' -or
+        (G @('-C',"$tree/modules/vendor",'rev-parse','HEAD')) -cne $oldPin) { throw 'Dirty module was not preserved.' }
+
+    $null=G @('-C',$source,'worktree','add','--detach',$verifier,$integrated)
+    Update-PinnedSubmodules $verifier $sources $integrated -LocalFixture
+    Assert-Pin $verifier $integrated $newPin $sources
+
+    $null=G @('-C',$source,'worktree','add','--detach',$failedTree,$base)
+    $failed=$false
+    try { Update-PinnedSubmodules $failedTree @($leaf) $base -LocalFixture } catch { $failed=$_.Exception.Message -like '*requires repository-specific approval*' }
+    if (!$failed -or (Test-Path "$failedTree/modules/vendor/.git")) { throw 'Unapproved source was fetched.' }
+
+    Move-Item -LiteralPath $module -Destination (Join-Path $root 'offline')
+    $failed=$false
+    try { Update-PinnedSubmodules $failedTree $sources $base -LocalFixture } catch { $failed=$_.Exception.Message -like '*Fixture Git command failed*' }
+    if (!$failed -or (G @('-C',$failedTree,'rev-parse','HEAD')) -cne $base) { throw 'Fetch failure did not preserve candidate identity.' }
+    'PASS: pinned nested setup, changed base, restart, no-op, retained dirt and blocked fetch using local Git'
+} finally {
+    $temp=[IO.Path]::GetFullPath([IO.Path]::GetTempPath()).TrimEnd([IO.Path]::DirectorySeparatorChar)+[IO.Path]::DirectorySeparatorChar
+    $resolved=[IO.Path]::GetFullPath($root)
+    if ($resolved.StartsWith($temp,[StringComparison]::OrdinalIgnoreCase) -and
+        [IO.Path]::GetFileName($resolved) -match '^issuepilot-submodules-[a-f0-9]{32}$') {
+        Remove-Item -LiteralPath $resolved -Recurse -Force
+    }
+}

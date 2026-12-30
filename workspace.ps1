@@ -1,3 +1,5 @@
+. "$PSScriptRoot/submodules.ps1"
+
 function Complete-NewIssueWorktree([string]$Path,[scriptblock]$VerifyBeforePopulate) {
     if (!$VerifyBeforePopulate) {return}
     # New candidates are registered without checkout. Only a successful
@@ -6,7 +8,7 @@ function Complete-NewIssueWorktree([string]$Path,[scriptblock]$VerifyBeforePopul
     if (@(Get-ChildItem -LiteralPath $Path -Force | Where-Object Name -cne '.git').Count) {
         throw 'New candidate is unexpectedly populated; preserve it for review.'
     }
-    $null=Invoke-Checked git @('-C',$Path,'restore','--source=HEAD','--staged','--worktree','--','.')
+    $null=Invoke-Checked git @('-C',$Path,'restore','--no-recurse-submodules','--source=HEAD','--staged','--worktree','--','.')
     # A tracked Git configuration include can become active during population.
     # Verify again before subsequent merge or other Git mutation.
     $null=& $VerifyBeforePopulate $Path
@@ -37,7 +39,7 @@ function Open-IssueWorktree {
         return $DefaultPath
     }
     if ($remote) {
-        $null = Invoke-Checked git ($git + @('fetch','--no-tags','origin',"${ref}:refs/remotes/origin/$BranchName"))
+        $null = Invoke-Checked git ($git + @('fetch','--no-tags','--no-recurse-submodules','origin',"${ref}:refs/remotes/origin/$BranchName"))
     }
     $path = Invoke-Checked git ($git + @('for-each-ref','--format=%(worktreepath)',$ref))
     if ($path -and [IO.Path]::GetFullPath($path) -ne [IO.Path]::GetFullPath($DefaultPath)) {
@@ -241,7 +243,7 @@ function Sync-Repository {
             $path=Resolve-Checkout
             Assert-PushDestination $path $repo
         }
-        $null = Invoke-Checked git @('-C',$path,'fetch','--no-tags','origin',"refs/heads/${base}:refs/remotes/origin/$base")
+        $null = Invoke-Checked git @('-C',$path,'fetch','--no-tags','--no-recurse-submodules','origin',"refs/heads/${base}:refs/remotes/origin/$base")
         return $path
     } catch {
         if ($SelfMaintenance) {throw (New-SelfMaintenanceIsolationError)}

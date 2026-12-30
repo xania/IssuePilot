@@ -54,7 +54,7 @@ function Invoke-ErrorTriage {
         $pr=Get-OpenPR $repo $n
         if($pr){
             $pull=[int]$pr.number
-            $null=Invoke-Checked git @('-C',$local,'fetch','--no-tags','--no-write-fetch-head','origin',"refs/pull/$pull/head")
+            $null=Invoke-Checked git @('-C',$local,'fetch','--no-tags','--no-recurse-submodules','--no-write-fetch-head','origin',"refs/pull/$pull/head")
             $sha=[string]$pr.headRefOid
         } else {
             $sha=Invoke-Checked git @('-C',$local,'for-each-ref','--format=%(objectname)',"refs/heads/$branch")
@@ -62,8 +62,14 @@ function Invoke-ErrorTriage {
         }
         if($sha -notmatch '^[a-f0-9]{40,64}$'){throw 'Invalid inspection commit'}
         $null=Invoke-Checked git @('-C',$local,'worktree','add','--detach',$triageTree,$sha)
+        Prepare-WorktreeSubmodules $triageTree $cfg $repo $sha
         $checkoutReady=$true
     } catch {
+        if (Test-SubmoduleInfrastructureError $_) {
+            $_.Exception.Message | Set-Content -LiteralPath (Join-Path $locks "$key.integration-hold") -ErrorAction Stop
+            Request-Human (Get-SubmodulePublicReason $_)
+            return
+        }
         Add-Content -LiteralPath $script:LogFile -Value "Error triage inspection checkout unavailable: $_"
         $null=New-Item -ItemType Directory -Path $triageTree -Force
         $diagnosis+=' Inspection checkout unavailable; human decision required rather than guessing.'

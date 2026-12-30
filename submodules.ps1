@@ -1,0 +1,205 @@
+. "$PSScriptRoot/provenance.ps1"
+function Get-ApprovedSubmoduleUrls($Config,[string]$Repository) {
+    if (!$Config.PSObject.Properties['submoduleUrls']) { return }
+    $policy=$Config.submoduleUrls.PSObject.Properties[$Repository]
+    if ($policy) { return $policy.Value }
+}
+
+function Get-SubmodulePins([string[]]$Git) {
+    $entries=Invoke-NativeCaptured git ($Git+@('ls-files','--stage','-z'))
+    if ($entries.exitCode) { throw 'Could not read the submodule index.' }
+    foreach ($entry in $entries.output.Split([char]0,[StringSplitOptions]::RemoveEmptyEntries)) {
+        if (!$entry.StartsWith('160000 ')) { continue }
+        if ($entry -cnotmatch '^160000 ([a-f0-9]{40}|[a-f0-9]{64}) 0\t([a-zA-Z0-9_ .-]+(/[a-zA-Z0-9_ .-]+)*)\z') {
+            throw 'Unresolved or unsupported gitlink.'
+        }
+        [pscustomobject]@{Commit=$Matches[1]; Path=$Matches[2]}
+    }
+}
+
+function Assert-SafeSubmodulePath([string]$Relative) {
+    if ($Relative -cnotmatch '^[a-zA-Z0-9_ .-]+(/[a-zA-Z0-9_ .-]+)*\z' -or
+        @($Relative.Split('/') | Where-Object {
+            $_ -match '^ |[. ]$|^\.git$|^(CON|PRN|AUX|NUL|COM[0-9]|LPT[0-9])(\.|$)'
+        }).Count) { throw 'Unsupported submodule path or name.' }
+}
+
+function Get-SubmoduleDeclarations([string[]]$Git,[string]$Tree) {
+    $null=Get-PlainAbsolutePath (Join-Path $Tree '.gitmodules')
+    $query=@('--null','--get-regexp','^submodule\..*\.(path|url)$')
+    $indexed=Invoke-NativeCaptured git ($Git+@('config','--no-includes','--blob',':.gitmodules')+$query)
+    $working=Invoke-NativeCaptured git ($Git+@('config','--no-includes','--file','.gitmodules')+$query)
+    if ($indexed.exitCode -or $working.exitCode -or $indexed.output -cne $working.output) {
+        throw 'Submodule declarations must match the resolved index.'
+    }
+    foreach ($entry in $indexed.output.Split([char]0,[StringSplitOptions]::RemoveEmptyEntries)) {
+        if ($entry -cnotmatch '\Asubmodule\.(.+)\.(path|url)\r?\n([^\r\n]+)\z') {
+            throw 'Unsupported submodule declaration.'
+        }
+        [pscustomobject]@{Name=$Matches[1]; Key=$Matches[2]; Value=$Matches[3]}
+    }
+}
+
+function Assert-SubmoduleGitConfig([string[]]$Git) {
+    # The worker supplies hooksPath, disables recursion and leaves LFS filters
+    # for the isolated build. Reject other executable or URL-rewriting config.
+    $pattern='^(url\..*\.(insteadof|pushinsteadof)|include\.path|includeif\..*\.path|diff\..*\.(command|textconv)|merge\..*\.driver|filter\..*|core\.(alternaterefscommand|gitproxy)|remote\..*\.(uploadpack|vcs|promisor)|extensions\.partialclone|http\..*\.(followredirects|sslverify|curloptresolve)|credential\..*\.helper)$'
+    $capture=Invoke-NativeCaptured git ($Git+@('config','--name-only','--get-regexp',$pattern))
+    if ($capture.exitCode -notin 0,1 -or @($capture.lines | Where-Object {
+        $_ -cnotmatch '^(filter\.lfs\.(process|clean|smudge|required)|diff\.astextplain\.textconv)$'
+    }).Count) {
+        throw 'Submodule Git configuration could not be verified.'
+    }
+}
+
+function Assert-CompleteSubmoduleCheckout([string[]]$Git,[switch]$ChangingPin) {
+    $status=@('status','--porcelain','--untracked-files=all','--ignore-submodules=all')
+    if ($ChangingPin) { $status+='--ignored=matching' }
+    $files=Invoke-NativeCaptured git ($Git+@('ls-files','-v','-z'))
+    if ($files.exitCode -or $files.output -cmatch '(^|\x00)[a-zS] ' -or (Invoke-Checked git ($Git+$status))) {
+        throw 'Retained dirty or partial submodule checkout.'
+    }
+}
+
+function Update-PinnedSubmodules(
+    [string]$Tree,[string[]]$ApprovedUrls,[string]$ExpectedHead,
+    [switch]$VerifyOnly,[switch]$LocalFixture,$Owner
+) {
+    $protocol=if ($LocalFixture) {'file'} else {'https'}
+    $options=@('--literal-pathspecs','--no-replace-objects','-c','core.hooksPath=/dev/null','-c','core.fsmonitor=false',
+        '-c','submodule.recurse=false','-c','fetch.recurseSubmodules=false',
+        '-c','submodule.alternateLocation=no','-c','credential.helper=','-c','core.askPass=',
+        '-c','protocol.allow=never','-c',"protocol.$protocol.allow=always",
+        '-c','maintenance.auto=false','-c','gc.auto=0',
+        '-c','http.followRedirects=false','-c','http.sslVerify=true','-c','init.templateDir=',
+        '-c','diff.astextplain.textconv=','-c','filter.lfs.process=','-c','filter.lfs.clean=','-c','filter.lfs.smudge=','-c','filter.lfs.required=false')
+    $git=@('-C',$Tree)+$options
+    $pins=@(Get-SubmodulePins $git)
+    if ($ExpectedHead) {
+        if ((Invoke-Checked git ($git+@('rev-parse','HEAD'))) -cne $ExpectedHead -or
+            (Invoke-NativeCaptured git ($git+@('diff-index','--cached','--quiet','--ignore-submodules=none',$ExpectedHead,'--'))).exitCode) {
+            throw 'Submodule verification requires the exact candidate commit and index.'
+        }
+    }
+    if (!$pins.Count) { return }
+
+    $null=Get-PlainAbsolutePath $Tree
+    Assert-SubmoduleGitConfig $git
+    $declarations=@(Get-SubmoduleDeclarations $git $Tree)
+    $gitDir=Get-PlainAbsolutePath (Invoke-Checked git ($git+@('rev-parse','--absolute-git-dir')))
+    foreach ($pin in $pins) {
+        Assert-SafeSubmodulePath $pin.Path
+        $paths=@($declarations | Where-Object { $_.Key -ceq 'path' -and $_.Value -ieq $pin.Path })
+        if ($paths.Count -ne 1 -or $paths[0].Value -cne $pin.Path) { throw 'Gitlink declaration is missing or ambiguous.' }
+        $name=$paths[0].Name
+        Assert-SafeSubmodulePath $name
+        if (@($declarations | Where-Object { $_.Name -ieq $name -and $_.Key -ceq 'path' }).Count -ne 1) {
+            throw 'Submodule name is ambiguous.'
+        }
+        $urls=@($declarations | Where-Object { $_.Name -ieq $name -and $_.Key -ceq 'url' })
+        if ($urls.Count -ne 1 -or $urls[0].Name -cne $name -or ($LocalFixture -and $urls[0].Value -cnotin $ApprovedUrls)) {
+            throw 'Submodule source requires repository-specific approval.'
+        }
+        $url=$urls[0].Value
+        if ($LocalFixture) {
+            if (![IO.Path]::IsPathFullyQualified($url)) { throw 'Invalid fixture source.' }
+        } elseif ($url -cnotmatch '^https://[a-zA-Z0-9][a-zA-Z0-9.-]*(?::[0-9]{1,5})?/[a-zA-Z0-9_.-]+(/[a-zA-Z0-9_.-]+)*\z' -or
+            $url -match '/\.{1,2}(/|$)') {
+            throw 'Unsupported submodule source. Use an approved absolute HTTPS URL.'
+        }
+        $snapshot=$null
+        if (!$LocalFixture) {
+            try { $snapshot=Get-VerifiedSubmoduleSnapshot $url $pin.Commit $Owner } catch {
+                $reason='Submodule source or commit-range provenance could not be verified.'
+                if ($_.Exception.Message -cmatch '^Unverified or foreign submodule commit [a-f0-9]{40}\.$') {$reason=$_.Exception.Message}
+                $failure=[InvalidOperationException]::new("Submodule pin $($pin.Commit): $reason",$_.Exception)
+                $failure.Data['issuepilot-submodule-public']=$failure.Message
+                throw $failure
+            }
+        }
+        $child=Join-Path $Tree $pin.Path
+        $metadata=Join-Path $gitDir "modules/$name"
+        $parent=Split-Path -Parent $metadata
+        while ($parent -ine (Join-Path $gitDir 'modules')) {
+            if (Test-Path -LiteralPath (Join-Path $parent 'HEAD')) {
+                throw 'Submodule metadata overlaps another module.'
+            }
+            $parent=Split-Path -Parent $parent
+        }
+        # Check even missing destinations' existing ancestors before Git writes.
+        foreach ($destination in @($child,$metadata)) {
+            while (!(Get-Item -LiteralPath $destination -Force -ErrorAction SilentlyContinue)) {
+                $destination=Split-Path -Parent $destination
+            }
+            $null=Get-PlainAbsolutePath $destination
+        }
+        $childGit=@('-C',$child)+$options
+        $pointer=Get-Item -LiteralPath (Join-Path $child '.git') -Force -ErrorAction SilentlyContinue
+        $current=''
+        if ($pointer) {
+            if ($pointer.PSIsContainer -or $pointer.LinkType -or ($pointer.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+                throw 'Unsupported submodule Git metadata.'
+            }
+            $line=(Get-Content -LiteralPath $pointer.FullName -Raw).TrimEnd("`r","`n")
+            if (!$line.StartsWith('gitdir: ') -or [IO.Path]::GetFullPath($line.Substring(8),$child) -cne [IO.Path]::GetFullPath($metadata)) {
+                throw 'Submodule Git metadata is outside its worktree registration.'
+            }
+            $null=Get-PlainAbsolutePath $metadata
+            Assert-SubmoduleGitConfig $childGit
+            if ((Invoke-Checked git ($childGit+@('rev-parse','--show-toplevel'))) -ine ($child.Replace('\','/'))) {
+                throw 'Submodule checkout is redirected.'
+            }
+            $current=Invoke-Checked git ($childGit+@('rev-parse','--verify','HEAD'))
+            Assert-CompleteSubmoduleCheckout $childGit -ChangingPin:($current -cne $pin.Commit)
+        } elseif ((Test-Path -LiteralPath $metadata) -or
+            ((Test-Path -LiteralPath $child) -and @(Get-ChildItem -LiteralPath $child -Force).Count)) {
+            throw 'Retained partial submodule initialization.'
+        }
+
+        if ($current -cne $pin.Commit) {
+            if ($VerifyOnly) { throw 'Submodule checkout does not match its pin.' }
+            if ($current -and (Invoke-NativeCaptured git ($childGit+@('cat-file','-e',"$($pin.Commit)^{commit}"))).exitCode) {
+                $null=Invoke-Checked git ($childGit+@('fetch','--no-tags','--no-recurse-submodules','--no-write-fetch-head','--',$url,$pin.Commit))
+            }
+            # Scope initialization to one verified path. Descend only after
+            # reading and authorizing that commit's own gitlinks and URLs.
+            $update=@('submodule','update','--init','--checkout')
+            if ($current) { $update+='--no-fetch' }
+            $registration=@('-c',"submodule.$name.url=$url",'-c',"submodule.$name.active=true")
+            $null=Invoke-Checked git ($git+$registration+$update+@('--',$pin.Path))
+            Assert-CompleteSubmoduleCheckout $childGit
+        }
+        Update-PinnedSubmodules $child $ApprovedUrls $pin.Commit -VerifyOnly:$VerifyOnly -LocalFixture:$LocalFixture -Owner $Owner
+        if (!$LocalFixture) {
+            $checked=Get-VerifiedSubmoduleSnapshot $url $pin.Commit $Owner
+            if ($checked.Base -cne $snapshot.Base -or $checked.Default -cne $snapshot.Default -or $checked.Repository -cne $snapshot.Repository) {
+                throw 'Submodule authorization changed before handover.'
+            }
+        }
+    }
+}
+
+function Prepare-WorktreeSubmodules([string]$Tree,$Config,[string]$Repository,[string]$ExpectedHead,[switch]$VerifyOnly) {
+    try {
+        $owner=if ($Config -and $Config.PSObject.Properties['submoduleOwner']) {$Config.submoduleOwner}
+        Update-PinnedSubmodules $Tree @() $ExpectedHead -VerifyOnly:$VerifyOnly -Owner $owner
+    } catch {
+        $failure=[InvalidOperationException]::new("Submodule infrastructure preparation failed. $($_.Exception.Message)")
+        $failure.Data['issuepilot-submodule-infrastructure']=$true
+        $failure.Data['issuepilot-submodule-public']=if ($_.Exception.Data.Contains('issuepilot-submodule-public')) {
+            [string]$_.Exception.Data['issuepilot-submodule-public']
+        } else { 'Submodule infrastructure preparation stopped. Inspect the retained candidate and trusted metadata before retrying.' }
+        throw $failure
+    }
+}
+
+function Test-SubmoduleInfrastructureError($Failure) {
+    return $Failure.Exception.Data.Contains('issuepilot-submodule-infrastructure')
+}
+
+function Get-SubmodulePublicReason($Failure) {
+    if ($Failure.Exception.Data.Contains('issuepilot-submodule-public')) {
+        return [string]$Failure.Exception.Data['issuepilot-submodule-public']
+    }
+    return 'Submodule preparation stopped; inspect the retained candidate.'
+}
