@@ -102,6 +102,24 @@ try {
         if ($c.provider -eq 'Ollama' -and $c.response -eq 'APPROVED' -and $script:posted -notmatch '^APPROVED') { throw 'Cloud verdict not published' }
         if ($c.response -in 'MISSING','TIMEOUT','COMPLETE' -and $script:reason -notmatch 'Existing draft') { throw 'Existing draft not preserved in human-review reason' }
     }
+    # Independent direct review: optional diagnostics never weaken a blocking verdict.
+    $repo='fixture/project'; $labels.implement='implement'
+    function Record-IndependentReviewFollowups($Review,$Repository,$Issue,$Pull,$Head,$Directory,$Label) {
+        if($Repository -cne 'fixture/project' -or $Issue -ne 36 -or $Pull -ne 1 -or $Head -cne 'head-sha' -or $Review.warnings.Count -ne 1){throw 'Incorrect direct review follow-up handoff'}
+        $script:directFollowups++
+    }
+    foreach($v in 'APPROVED','CHANGES_REQUESTED','HUMAN_REVIEW') {
+        $selectedProvider='Codex';$script:directFollowups=0;$script:status=''
+        $script:case="$v`nConcrete review evidence.`nFOLLOW_UPS_JSON: [{`"code`":`"NAMING`",`"location`":`"src/File.cs`",`"message`":`"Clarify names.`"}]"
+        $runDir=Join-Path $root ([guid]::NewGuid().ToString('N'));$null=New-Item -ItemType Directory -Path $runDir
+        Invoke-Review
+        $expected=@{APPROVED='agent-approved';CHANGES_REQUESTED='changes-requested';HUMAN_REVIEW='human-review'}[$v]
+        if($script:status -cne $expected -or $script:directFollowups -ne 1){throw "Direct optional follow-up changed $v disposition"}
+    }
+    $script:case="APPROVED`nFOLLOW_UPS_JSON: [{`"code`":`"CRITICAL`",`"location`":`"src/File.cs`",`"message`":`"Security defect.`"}]"
+    $script:directFollowups=0;$script:status='';$runDir=Join-Path $root ([guid]::NewGuid().ToString('N'));$null=New-Item -ItemType Directory -Path $runDir
+    Invoke-Review
+    if($script:status -cne 'human-review' -or $script:directFollowups){throw 'Invalid critical optional finding approved directly'}
     $script:failCleanup=$true
     $selectedProvider='Codex'; $script:case='APPROVED'; $script:status=''
     $runDir=Join-Path $root ([guid]::NewGuid().ToString('N')); $null=New-Item -ItemType Directory -Path $runDir

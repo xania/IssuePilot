@@ -16,6 +16,8 @@ param(
 $null = Read-CodingStandards
 $ConfigPath = (Resolve-Path -LiteralPath $ConfigPath -ErrorAction Stop).Path
 . "$PSScriptRoot/common.ps1"
+. "$PSScriptRoot/verification.ps1"
+. "$PSScriptRoot/review-followups.ps1"
 foreach ($flag in 'cloudFallback','hybridReview','autoMerge','errorTriage') {
     if ($cfg.PSObject.Properties[$flag] -and $cfg.$flag -isnot [bool]) { throw "$flag must be a boolean." }
 }
@@ -99,6 +101,7 @@ function Find-Issues {
     }
 }
 function Get-Queue {
+    if (!$DryRun) {Publish-PendingReviewFollowups $Repo $locks $labels.implement @($cfg.owners)}
     $seen = @{}
     foreach ($item in (Find-Issues)) {
         if ($item.PSObject.Properties['pull_request']) { continue }

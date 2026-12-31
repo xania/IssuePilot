@@ -176,3 +176,44 @@ if ((Get-JobPriority 'implement' @('priority-low')) -ne 1 -or
     throw 'Verification warnings affected unrelated priority or review ordering.'
 }
 Write-Host 'PASS: only explicit warning implementations have reduced priority.'
+
+# CI-only warnings use the same generic publisher, without interpreting
+# annotation text as instructions or relaxing the exact-commit CI gate.
+$ciHead='a'*40
+$ciOther='b'*40
+$ciRuns=@(
+    [pscustomobject]@{id=81;head_sha=$ciHead;annotationCount=5},
+    [pscustomobject]@{id=82;head_sha=$ciOther;annotationCount=1},
+    [pscustomobject]@{id='bad';head_sha=$ciHead;annotationCount=1},
+    [pscustomobject]@{id=83;head_sha=$ciHead;annotationCount=0}
+)
+$ciEvidence=[pscustomobject]@{state='passed';runs=$ciRuns}
+$ciFixture=@{requests=0;published=$null}
+function Invoke-Checked($File,$Arguments) {
+    if ($File -cne 'gh' -or $Arguments[1] -cne 'repos/fixture/project/check-runs/81/annotations?per_page=100') {throw 'Unexpected annotation request.'}
+    $ciFixture.requests++
+    @(
+        @{title='IssuePilot verification warning NU1904';annotation_level='warning';path='tests/test.csproj';message='Critical package vulnerability.'},
+        @{title='IssuePilot verification warning NU1904';annotation_level='warning';path='tests/test.csproj';message='Critical package vulnerability.'},
+        @{title='IssuePilot verification warning NU1900';annotation_level='failure';path='tests/test.csproj';message='Not a warning.'},
+        @{title='IssuePilot verification warning NU1900';annotation_level='warning';path='../private.txt';message='Unsafe path.'},
+        @{title='Unrelated warning';annotation_level='warning';path='tests/test.csproj';message='Ignore me.'}
+    ) | ForEach-Object {$_ | ConvertTo-Json -Compress}
+}
+# The actual native wrapper returns a newline-delimited string.
+$fixtureDefinition=(Get-Command Invoke-Checked).ScriptBlock
+function Invoke-Checked($File,$Arguments) { (& $fixtureDefinition $File $Arguments) -join [Environment]::NewLine }
+function Publish-RepositoryVerificationWarnings($Repository,$Record,$LockDirectory,$ImplementationLabel) {
+    if ($Repository -cne 'fixture/project' -or $Record.head -cne $ciHead -or $ImplementationLabel -cne 'implement') {throw 'Invalid warning publication scope.'}
+    $ciFixture.published=$Record
+    return $true
+}
+Publish-RepositoryCiWarnings 'fixture/project' $ciEvidence $ciHead 'fixture-locks' 'implement'
+if ($ciFixture.requests -ne 1 -or $ciFixture.published.warnings.Count -ne 1 -or $ciFixture.published.warnings[0].code -cne 'NU1904') {
+    throw 'Verified CI warning was not published exactly once with safe data.'
+}
+$ciEvidence.state='unverified'
+$ciFixture.published=$null
+Publish-RepositoryCiWarnings 'fixture/project' $ciEvidence $ciHead 'fixture-locks' 'implement'
+if ($ciFixture.requests -ne 1 -or $ciFixture.published) {throw 'Unverified CI evidence was consumed.'}
+Write-Host 'Exact CI warning intake fixtures passed.'
