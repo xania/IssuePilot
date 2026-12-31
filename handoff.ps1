@@ -112,9 +112,9 @@ function Get-LocalReviewCorrectionId([string]$Repository,[int]$Issue,[int]$Pull,
     $identity=ConvertTo-Json -Compress -InputObject @($Repository.ToLowerInvariant(),$Issue,$Pull,$Sha,$Base,$Round,$Text)
     [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData([Text.Encoding]::UTF8.GetBytes($identity))).ToLowerInvariant()
 }
-function Publish-LocalReviewCorrection([string]$Sha,[string]$Base,[int]$Pull,[int]$Round,[string]$Text) {
+function Publish-LocalReviewCorrection([string]$Sha,[string]$Base,[int]$Pull,[int]$Round,[string]$Text,[switch]$PublicReportValidated) {
     $id=Get-LocalReviewCorrectionId $repo $n $Pull $Sha $Base $Round $Text
-    $record=[ordered]@{version=1;transport='local-v1';id=$id;repository=$repo.ToLowerInvariant();issue=$n;pr=$Pull;sha=$Sha;base=$Base;round=$Round;state='pending';text=$Text}
+    $record=[ordered]@{version=1;transport='local-v1';id=$id;repository=$repo.ToLowerInvariant();issue=$n;pr=$Pull;sha=$Sha;base=$Base;round=$Round;state='pending';text=$Text;publicReportValidated=[bool]$PublicReportValidated}
     Write-HybridRecord 'correction' $record
     $record
 }

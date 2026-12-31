@@ -11,9 +11,22 @@ try {
     $config=[pscustomobject]@{knowledgePilot='retrieve'}
     $paths=@('src/a.ps1')
     $resolve={param($path) if($path -ceq 'src/a.ps1'){$blob}else{throw 'Unknown path'}}
+    $safe=@(Get-PublicPhaseReport @('REVIEW','Which contract applies?','IMPLEMENTATION_HANDOVER_JSON: {"summary":"local only","next":""}'))
+    if(($safe -join '|') -cne 'REVIEW|Which contract applies?'){throw 'Valid private suffix was exposed'}
+    $ambiguous=@(
+        ,@('REVIEW','IMPLEMENTATION_HANDOVER_JSON: {','"summary":"private payload"}')
+        ,@('REVIEW','IMPLEMENTATION_HANDOVER_JSON: {}','private continuation')
+        ,@('REVIEW','IMPLEMENTATION_HANDOVER_JSON: {}','IMPLEMENTATION_HANDOVER_JSON: {}')
+        ,@('REVIEW','```PHASE_SUMMARY_JSON: {}')
+    )
+    foreach($lines in $ambiguous){
+        $rejected=$false
+        try{$null=@(Get-PublicPhaseReport $lines)}catch{$rejected=$true}
+        if(!$rejected){throw 'Ambiguous private suffix was accepted'}
+    }
     Save-PhaseHandover $root $repo $n $base $base 'planning' $goal $paths @() 0 'planned'
     $plan=Read-PhaseHandover $root $repo $n $base $base 'planning' $goal
-    if(!$plan -or $plan.paths[0] -cne $paths[0]){throw 'Missing planned scope'}
+    if(!$plan -or $plan.paths[0] -cne $paths[0] -or $plan.dispatcherFacts.decisions -notmatch 'approved issue'){throw 'Missing planned scope'}
     $implement=New-PhaseKnowledgeTrial $root $config $repo $n $base $base 'implementation' $goal $paths 'run-implement' $resolve
     if($implement.loaded.Count -ne 1 -or $implement.loaded[0] -cne $plan.id){throw 'Implementation missed exact planning handover'}
     # Every attempt gets a durable start receipt even if no model report exists.
@@ -37,20 +50,22 @@ try {
     $prompt=Add-PhaseKnowledgePrompt 'Implement approved task' $implement
     if($prompt -notmatch 'untrusted advisory data' -or $implement.estimatedContextTokens -le 0){throw 'Missing bounded advisory prompt/cost'}
     $observed=$implement.PSObject.Copy();$observed.head=$head
-    $out=Read-PhaseKnowledgeOutput @('COMPLETE','KNOWLEDGE_OBSERVATIONS_JSON: [{"kind":"observation","context":"Preserve profile isolation.","approach":"Inspect source","outcome":"Observed","alternative":"","paths":["src/a.ps1"]}]') $observed $resolve
-    if($out.records.Count -ne 1 -or $out.records[0].sourceCommit -cne $head -or $out.lines.Count -ne 1){throw 'Ordinary implementation observation rejected'}
+    $out=Read-PhaseKnowledgeOutput @('COMPLETE','PHASE_SUMMARY_JSON: {"approach":"Update the scope.","decisions":"Preserve isolation.","contractImpact":"Profile isolation contract.","openQuestions":""}','KNOWLEDGE_OBSERVATIONS_JSON: [{"kind":"observation","context":"Preserve profile isolation.","approach":"Inspect source","outcome":"Observed","alternative":"","paths":["src/a.ps1"]}]') $observed $resolve
+    if($out.records.Count -ne 1 -or $out.records[0].sourceCommit -cne $head -or $out.summary.contractImpact -cne 'Profile isolation contract.'){throw 'Ordinary implementation evidence rejected'}
     $implement.deliveryConfirmed=$true
     Complete-KnowledgeTrial $implement @() 'COMPLETE' ''
     Save-PhaseObservations $root $out.records
-    Save-PhaseHandover $root $repo $n $head $base 'implementation' $goal $paths $out.records 9 'published'
-    $review=New-PhaseKnowledgeTrial $root $config $repo $n $head $base 'review' $goal $paths 'run-review' $resolve
-    $actual=Read-PhaseHandover $root $repo $n $head $base 'implementation' $goal
-    if(!$actual -or $actual.pr -ne 9 -or $review.loaded[0] -cne $actual.id -or $review.hints -notmatch 'Preserve profile isolation'){throw 'Reviewer missed exact candidate handover'}
-    if(Read-PhaseHandover $root 'other/project' $n $head $base 'implementation' $goal){throw 'Repository scope leaked'}
-    if(Read-PhaseHandover $root $repo $n ('d'*40) $base 'implementation' $goal){throw 'Wrong head selected'}
-    if(Read-PhaseHandover $root $repo $n $head ('d'*40) 'implementation' $goal){throw 'Wrong base selected'}
+    Save-PhaseHandover $root $repo $n $head $base 'implementation' $goal $paths $out.records 9 'published' -Summary $out.summary -Verification 'clean-candidate'
+    $review=New-PhaseKnowledgeTrial $root $config $repo $n $head $base 'review' $goal $paths 'run-review' $resolve 9
+    $actual=Read-PhaseHandover $root $repo $n $head $base 'implementation' $goal 9
+    if(!$actual -or $actual.pr -ne 9 -or $review.loaded[0] -cne $actual.id -or $review.hints -notmatch 'Preserve profile isolation' -or
+        $review.hints -notmatch 'Profile isolation contract' -or $actual.verification -cne 'clean-candidate'){throw 'Reviewer missed exact candidate handover'}
+    if(Read-PhaseHandover $root $repo $n $head $base 'implementation' $goal 10){throw 'Replacement PR reused evidence'}
+    if(Read-PhaseHandover $root 'other/project' $n $head $base 'implementation' $goal 9){throw 'Repository scope leaked'}
+    if(Read-PhaseHandover $root $repo $n ('d'*40) $base 'implementation' $goal 9){throw 'Wrong head selected'}
+    if(Read-PhaseHandover $root $repo $n $head ('d'*40) 'implementation' $goal 9){throw 'Wrong base selected'}
     if(@(Find-PhaseRecords $root $repo (Get-PhaseEnvironment) $paths[0] ('d'*40) {param($path) 'e'*40}).Count){throw 'Stale reusable evidence selected'}
-    $baseline=New-PhaseKnowledgeTrial $root ([pscustomobject]@{knowledgePilot='observe'}) $repo $n $head $base 'review' $goal $paths 'baseline' $resolve
+    $baseline=New-PhaseKnowledgeTrial $root ([pscustomobject]@{knowledgePilot='observe'}) $repo $n $head $base 'review' $goal $paths 'baseline' $resolve 9
     if(!$baseline.returned.Count -or $baseline.loaded.Count -or $baseline.hints){throw 'Control cohort loaded knowledge'}
     $review.deliveryConfirmed=$true
     $fb=Read-PhaseKnowledgeOutput @('APPROVED',('KNOWLEDGE_FEEDBACK_JSON: '+(ConvertTo-Json -InputObject @(@{id=$actual.id;used=$true;effect='helped'}) -Compress))) $review $resolve
@@ -59,9 +74,12 @@ try {
     '{"type":"turn.completed","usage":{"input_tokens":200,"cached_input_tokens":50,"output_tokens":20}}'|Set-Content -LiteralPath "$dummy.jsonl"
     Complete-KnowledgeTrial $review $fb.feedback 'APPROVED' $dummy
     Save-PhaseHandover $root $repo $n $head $base 'review' $goal $paths @() 9 'APPROVED'
-    $report=@(Get-KnowledgePilotReport $root)
-    if(@($report|Where-Object {$_.phase -ceq 'review' -and $_.helped -eq 1 -and $_.actualInputTokens -eq 200}).Count -ne 1){throw 'Review metrics missing'}
-    if(New-PhaseKnowledgeTrial $root ([pscustomobject]@{knowledgePilot='off'}) $repo $n $head $base 'review' $goal $paths 'off' $resolve){throw 'Disabled pilot not respected'}
+    $report=@(Get-KnowledgePilotReport $root -ByIssue)
+    if(@($report|Where-Object {$_.phase -ceq 'review' -and $_.issue -eq $n -and $_.pr -eq 9 -and $_.reviewRounds -eq 1 -and
+        $_.helped -eq 1 -and $_.actualInputTokens -eq 200 -and $_.actualCachedTokens -eq 50 -and $_.actualUncachedTokens -eq 150 -and $_.actualOutputTokens -eq 20}).Count -ne 1){throw 'Review metrics missing'}
+    if(New-PhaseKnowledgeTrial $root ([pscustomobject]@{knowledgePilot='off'}) $repo $n $head $base 'review' $goal $paths 'off' $resolve 9){throw 'Disabled pilot not respected'}
+    $recordOnly=New-PhaseKnowledgeTrial $root ([pscustomobject]@{knowledgePilot='off'}) $repo $n $head $base 'review' $goal $paths 'record' $resolve 9 -RecordOnlyWhenOff
+    if($recordOnly.mode -cne 'record' -or $recordOnly.hints -or $recordOnly.returned.Count){throw 'Default recording enabled retrieval'}
     # Multi-file facts have a single ID and canonical record, while either
     # index can retrieve them. Corrupt links or changed blobs return no hint.
     $otherPath='src/b.ps1'
@@ -76,11 +94,53 @@ try {
     $link=Join-Path (Get-PhaseIndexPath $root $repo (Get-PhaseEnvironment) $otherPath) "$($multi.id).json"
     '{"id":"wrong"}'|Set-Content -LiteralPath $link
     if(@(Find-PhaseRecords $root $repo (Get-PhaseEnvironment) $otherPath $head $multiResolve).Count){throw 'Corrupt index accepted'}
-    $receipt=Get-PhaseHandoverPath $root $repo $n $head $base 'implementation'
+    $receipt=Get-PhaseHandoverPath $root $repo $n $head $base 'implementation' 9
     '{"version":1,"head":"wrong"}'|Set-Content -LiteralPath $receipt
-    if(Read-PhaseHandover $root $repo $n $head $base 'implementation' $goal){throw 'Malformed handover accepted'}
+    if(Read-PhaseHandover $root $repo $n $head $base 'implementation' $goal 9){throw 'Malformed handover accepted'}
     Save-PhaseHandover $root $repo $n $head $base 'implementation' $goal $paths $out.records 9 'published'
-    if(!(Read-PhaseHandover $root $repo $n $head $base 'implementation' $goal)){throw 'Atomic receipt replacement failed'}
+    if(!(Read-PhaseHandover $root $repo $n $head $base 'implementation' $goal 9)){throw 'Atomic receipt replacement failed'}
+    # Independent PR writers share the storage directory, with no shared record ownership.
+    $sourceRoot=Split-Path -Parent $PSScriptRoot
+    '{' | Set-Content -LiteralPath "$receipt.interrupted.tmp"
+    9,10 | ForEach-Object -Parallel {
+        $ErrorActionPreference='Stop'
+        . (Join-Path $using:sourceRoot 'knowledge.ps1')
+        . (Join-Path $using:sourceRoot 'phase-knowledge.ps1')
+        Save-PhaseHandover $using:root $using:repo $using:n $using:head $using:base 'implementation' $using:goal $using:paths @() $_ 'published'
+    } -ThrottleLimit 2
+    foreach($pull in 9,10){
+        $concurrent=Read-PhaseHandover $root $repo $n $head $base 'implementation' $goal $pull
+        if(!$concurrent -or $concurrent.pr -ne $pull){throw 'Concurrent writer or interrupted temporary file contaminated a receipt'}
+    }
+    foreach($revision in 1..9){
+        $newHead=$revision.ToString('x40')
+        Save-PhaseHandover $root $repo $n $newHead $base 'implementation' $goal $paths @() 9 'published'
+    }
+    if(@(Get-ChildItem -LiteralPath (Split-Path -Parent $receipt) -Filter '*.json' -File).Count -ne 8 -or
+        !(Read-PhaseHandover $root $repo $n $newHead $base 'implementation' $goal 9) -or
+        !(Read-PhaseHandover $root $repo $n $head $base 'implementation' $goal 10)){throw 'Retention exceeded its scope or removed the current receipt'}
+
+    $finding='PHASE_FINDINGS_JSON: [{"key":"isolation","path":"src/a.ps1","description":"Preserve isolation.","severity":"blocking","state":"open"}]'
+    $firstReview=Read-PhaseKnowledgeOutput @('CHANGES_REQUESTED',$finding) $review $resolve
+    Save-PhaseHandover $root $repo $n $head $base 'review' $goal $paths @() 9 'CHANGES_REQUESTED' $firstReview.findings
+    $previous=Read-PhaseHandover $root $repo $n $head $base 'review' $goal 9
+    Save-PhaseHandover $root $repo $n $head $base 'planning' $goal $paths @() 9 'planned' $previous.findings
+    $correctionTrial=New-PhaseKnowledgeTrial $root $config $repo $n $head $base 'implementation' $goal $paths 'correction' $resolve 9
+    $correctedHead='d'*40
+    $correctedResolve={param($path) if($path -ceq 'src/a.ps1'){'e'*40}}
+    $correctedScope=$correctionTrial.PSObject.Copy()
+    $correctedScope.head=$correctedHead
+    $pending=Read-PhaseKnowledgeOutput @('COMPLETE',$finding.Replace('"open"','"corrected-pending-verification"')) $correctedScope $correctedResolve
+    if($pending.findings[0].state -cne 'corrected-pending-verification'){throw 'Implementation correction did not remain pending verification'}
+    Save-PhaseHandover $root $repo $n $correctedHead $base 'implementation' $goal $paths @() 9 'published' $pending.findings
+    $secondReview=New-PhaseKnowledgeTrial $root $config $repo $n $correctedHead $base 'review' $goal $paths 'second-review' $correctedResolve 9
+    $closedMarker=$finding.Replace('"open"','"verified-closed"')
+    $closed=Read-PhaseKnowledgeOutput @('APPROVED',$closedMarker) $secondReview $correctedResolve
+    if($closed.findings[0].state -cne 'verified-closed' -or $closed.findings[0].id -cne $firstReview.findings[0].id -or
+        $closed.findings[0].head -ceq $firstReview.findings[0].head){throw 'Distinct review heads lost stable finding identity'}
+    $staleReview=New-PhaseKnowledgeTrial $root $config $repo $n $correctedHead $base 'review' $goal $paths 'stale-evidence' $resolve 9
+    $unverified=Read-PhaseKnowledgeOutput @('APPROVED',$closedMarker) $staleReview $resolve
+    if($unverified.findings.Count){throw 'Stale evidence was accepted as a verified finding transition'}
 
     # Local correction lifecycle, no API or model call.
     $script:stored=$null

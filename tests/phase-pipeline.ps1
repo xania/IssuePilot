@@ -58,7 +58,13 @@ try {
     & $dispatcher -Mode Review -ConfigPath "$dir/config.json" -Repo fixture/project -IssueNumber 45
     if($LASTEXITCODE){throw 'Second exact-head review failed'}
     $kb=Join-Path $dir 'appdata/IssuePilot/knowledge-v1'
-    $records=@(Get-ChildItem (Join-Path $kb 'phase-handovers') -File -Filter '*.json' |ForEach-Object {Get-Content $_.FullName -Raw|ConvertFrom-Json}|Where-Object issue -eq 45)
+    $records=@(Get-ChildItem (Join-Path $kb 'phase-handovers') -Recurse -File -Filter '*.json' |ForEach-Object {Get-Content $_.FullName -Raw|ConvertFrom-Json}|Where-Object issue -eq 45)
+    $plans=@($records|Where-Object phase -eq 'planning')
+    $implementations=@($records|Where-Object phase -eq 'implementation')
+    if($plans.Count -ne 2 -or $implementations.Count -ne 2 -or @($implementations|Where-Object {
+        $_.version -ne 2 -or $_.pr -le 0 -or !$_.evidence.comparison -or $_.verification -eq 'unavailable' -or
+        $_.agentSummary.contractImpact -cne 'Preserve fixture isolation.'
+    }).Count){throw 'Ordinary plan or exact candidate evidence missing'}
     $open=@($records|Where-Object phase -eq 'review'|ForEach-Object {$_.findings}|Where-Object state -eq 'open')
     $closed=@($records|Where-Object phase -eq 'review'|ForEach-Object {$_.findings}|Where-Object state -eq 'verified-closed')
     if($open.Count -ne 1 -or $closed.Count -ne 1 -or $open[0].id -cne $closed[0].id -or $open[0].head -ceq $closed[0].head){throw 'Stable finding evidence across distinct heads missing'}
@@ -73,7 +79,7 @@ try {
     & $dispatcher -Mode Implement -ConfigPath "$dir/config.json" -Repo fixture/project -IssueNumber 46
     if($LASTEXITCODE -or (Get-Content "$dir/46") -cne 'agent-review'){throw 'Failed attempt handover retry failed'}
     $attemptFiles=@(Get-ChildItem (Join-Path $kb 'implementation-attempts') -Recurse -File -Filter '*.json' | Where-Object Name -ne 'latest.json' |ForEach-Object {Get-Content $_.FullName -Raw|ConvertFrom-Json}|Where-Object issue -eq 46)
-    if($attemptFiles.Count -ne 2 -or @($attemptFiles|Where-Object state -eq 'incomplete').Count -ne 1 -or @($attemptFiles|Where-Object state -eq 'published').Count -ne 1){throw 'Attempt outcomes not preserved independently'}
+    if(@($attemptFiles|Sort-Object id -Unique).Count -ne 2 -or @($attemptFiles|Where-Object state -eq 'incomplete').Count -ne 1 -or !@($attemptFiles|Where-Object {$_.state -eq 'published' -and $_.pr -eq 46}).Count){throw 'Attempt outcomes not preserved independently'}
     'PASS: real dispatcher ordinary phase handover and exact-head review correction without extra model calls'
 
 } finally { Pop-Location }

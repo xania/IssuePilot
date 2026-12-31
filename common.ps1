@@ -414,7 +414,7 @@ function Get-TrackedPR($Name,$Number) {
     $record = Join-Path $locks "$(Get-Key $Name $Number).pr"
     if (Test-Path -LiteralPath $record) {
         $id = [int](Get-Content -LiteralPath $record -Raw)
-        $tracked = Invoke-Checked gh @('pr','view',"$id",'-R',$Name,'--json','number,url,state,headRefOid') | ConvertFrom-Json
+        $tracked = Invoke-Checked gh @('pr','view',"$id",'-R',$Name,'--json','number,url,state,headRefOid,baseRefOid') | ConvertFrom-Json
         if ($tracked.state -ne 'OPEN') {
             # A replacement may have been opened since the previous scan.
             $replacement = Get-OpenPR $Name $Number
@@ -567,8 +567,7 @@ function Get-JobKind($Item,$Name) {
             return 'review'
         }
         if ($pr -and $names -contains $labels.approved) {
-            $record = Join-Path $locks "$key.approved"
-            if (!(Test-Path $record) -or (Get-Content $record -Raw).Trim() -ne "$($pr.number):$($pr.headRefOid)") { return 'review' }
+            if (!(Test-CiReviewApproval (Read-CiReviewApproval $key) $pr)) { return 'review' }
         }
     }
 }

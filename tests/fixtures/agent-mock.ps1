@@ -50,9 +50,10 @@ if ($id -eq '46') {
 if ($id -eq '45') {
     if($prompt -notmatch 'KNOWLEDGE_OBSERVATIONS_JSON'){throw 'Normal phase did not request advisory observations.'}
     $observation='KNOWLEDGE_OBSERVATIONS_JSON: [{"kind":"observation","context":"Preserve fixture isolation.","approach":"Inspect source","outcome":"Observed","alternative":"","paths":["src/a.ps1"]}]'
+    $summary='PHASE_SUMMARY_JSON: {"approach":"Update the isolated fixture.","decisions":"Keep the fixture local.","contractImpact":"Preserve fixture isolation.","openQuestions":""}'
     if($args -contains 'read-only'){
         'review'|Add-Content "$env:FIXTURE/codex45"
-        if($prompt -notmatch 'Prior implementation attempt'){throw 'Missing implementation receipt in reviewer'}
+        if($prompt -match 'Prior implementation attempt' -or $prompt -notmatch 'Update the isolated fixture'){throw 'Reviewer did not receive only the exact phase summary'}
         if($prompt -notmatch 'Preserve fixture isolation'){throw 'Implementation handover not received in review'}
         if(Test-Path "$env:FIXTURE/correct45"){
             if($prompt -notmatch 'corrected-pending-verification'){throw 'Stable corrected finding missing from next review'}
@@ -67,10 +68,10 @@ if ($id -eq '45') {
         if(Test-Path "$env:FIXTURE/correct45"){
             if($prompt -notmatch 'Local correction' -or $prompt -notmatch 'Fix private fixture contract'){throw 'Local correction handover missing'}
             'corrected'|Set-Content 'src/a.ps1'
-            'COMPLETE',$observation,'PHASE_FINDINGS_JSON: [{"key":"fixture-isolation","path":"src/a.ps1","description":"Fix private fixture contract.","severity":"blocking","state":"corrected-pending-verification"}]'|Set-Content $file
+            'COMPLETE',$summary,$observation,'PHASE_FINDINGS_JSON: [{"key":"fixture-isolation","path":"src/a.ps1","description":"Fix private fixture contract.","severity":"blocking","state":"corrected-pending-verification"}]'|Set-Content $file
         }else{
             'first'|Set-Content 'src/a.ps1'
-            'COMPLETE',$observation|Set-Content $file
+            'COMPLETE',$summary,$observation|Set-Content $file
         }
     }
     '{"type":"turn.completed","usage":{"input_tokens":200,"cached_input_tokens":50,"output_tokens":30}}'

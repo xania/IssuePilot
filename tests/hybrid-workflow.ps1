@@ -15,6 +15,7 @@ foreach ($status in 'REVIEW','NEEDS_CLOUD','COMPLETE','CHANGES_REQUESTED','HUMAN
 . (Join-Path $PSScriptRoot '../cloud-fallback.ps1')
 . (Join-Path $PSScriptRoot '../native.ps1')
 . (Join-Path $PSScriptRoot '../hybrid-review.ps1')
+. (Join-Path $PSScriptRoot '../phase-knowledge.ps1')
 # Load only read-only approval helpers; common.ps1 otherwise initializes live state.
 $commonAst=[Management.Automation.Language.Parser]::ParseFile((Join-Path $PSScriptRoot '../common.ps1'),[ref]$null,[ref]$null)
 foreach($name in 'Read-CiReviewApproval','Test-CiReviewApproval','Move-StateFileWithRetry'){
@@ -25,7 +26,7 @@ foreach($name in 'Read-CiReviewApproval','Test-CiReviewApproval','Move-StateFile
 . (Join-Path $PSScriptRoot '../error-triage.ps1')
 $temp=[IO.Path]::GetFullPath([IO.Path]::GetTempPath()).TrimEnd([IO.Path]::DirectorySeparatorChar)+[IO.Path]::DirectorySeparatorChar
 $root=(New-Item -ItemType Directory -Path (Join-Path $temp ('issuepilot-hybrid-test-'+[guid]::NewGuid().ToString('N')))).FullName
-$locks=$root
+$locks=(New-Item -ItemType Directory (Join-Path $root 'locks')).FullName
 $local=$root
 $repo='fixture/project'
 $n=36
@@ -88,10 +89,14 @@ function Invoke-Checked($File,$Arguments) {
         return @{sha=$sha;statuses=@()}|ConvertTo-Json -Compress
     }
     if ($File -eq 'git' -and '--name-status' -in $Arguments) { return 'M src/File.cs' }
+    if ($File -eq 'git' -and '--name-only' -in $Arguments) { return 'src/File.cs' }
     if ($File -ne 'gh') { throw 'Unexpected mock command' }
     switch ($Arguments[1]) {
         'view' { return @{number=44;url=$pr.url;headRefOid=$script:head;baseRefOid='base';baseRefName='main';headRefName=$branch;state=$script:prState;isDraft=$script:draft;isCrossRepository=$false;mergeable='MERGEABLE';mergeStateStatus='CLEAN';reviewDecision='APPROVED'}|ConvertTo-Json -Compress }
-        'comment' { $script:comment=Get-Content -LiteralPath $Arguments[-1] -Raw; return }
+        'comment' {
+            $script:comment=if('--body-file' -in $Arguments){Get-Content -LiteralPath $Arguments[-1] -Raw}else{$Arguments[-1]}
+            return
+        }
         'ready' { $script:draft=$false;return }
         'merge' {
             if ('--admin' -in $Arguments -or '--match-head-commit' -notin $Arguments -or $Arguments[-1] -ne 'head' -or $script:checks -ne 'passed') { throw 'Unsafe merge arguments/evidence' }
@@ -380,6 +385,24 @@ try {
     if ((Get-LocalCorrectionPrompt (Get-LocalCorrectionHandoff)) -notmatch 'BEGIN FINDINGS') {throw 'Correction findings missing'}
     $calls=@();Invoke-HybridReview ("Review this fixture." + [Environment]::NewLine + (Get-CodingStandards)) 'head' 'base'
     if($calls.Count -or $disposition -ne 'human-review'){throw 'Unchanged correction caused another model call'}
+    & {
+        $locks=(New-Item -ItemType Directory (Join-Path $root 'phase-locks')).FullName
+        $cfg=[pscustomobject]@{codex=$cfg.codex;knowledgePilot='retrieve'}
+        $worktree=$root
+        Reset-Test 'phase-correction-limit'
+        Write-HybridRecord 'correction' @{pr=44;sha='previous-head';base='base';round=2}
+        $script:paidReview='CHANGES_REQUESTED'
+        $script:diagnostic="Fix fixture source.`nPHASE_SUMMARY_JSON: {""approach"":""private fixture detail""}"
+        Invoke-HybridReview ("Review fixture." + [Environment]::NewLine + (Get-CodingStandards)) 'head' 'base' -CloudOnly
+        if($disposition -cne 'human-review' -or $comment -notmatch 'Fix fixture source' -or $comment -match 'private fixture detail|PHASE_SUMMARY_JSON'){
+            throw 'Correction-limit escalation did not preserve only the public findings'
+        }
+        Reset-Test 'phase-multiline-private'
+        $script:paidReview='HUMAN_REVIEW'
+        $script:diagnostic="Fix fixture source.`nPHASE_SUMMARY_JSON: {`n""approach"":""private fixture detail""`n}"
+        Invoke-HybridReview ("Review fixture." + [Environment]::NewLine + (Get-CodingStandards)) 'head' 'base' -CloudOnly
+        if($disposition -cne 'human-review' -or $comment -or $reason -match 'private fixture detail'){throw 'Hybrid review published an ambiguous report'}
+    }
     foreach($cloud in $false,$true) {
         Reset-Test "launch-infrastructure-$cloud"
         $held=& {
