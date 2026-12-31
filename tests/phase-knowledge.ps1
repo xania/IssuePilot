@@ -360,7 +360,7 @@ try {
     $capped.priorReviewHistory=[pscustomobject]@{identities=@(foreach($i in 1..64){[pscustomobject]@{id=(Get-KnowledgeHash "historical $i");origin='unknown'}});overflow=$true}
     $uncertain=Read-PhaseKnowledgeOutput @('CHANGES_REQUESTED','PHASE_FINDINGS_JSON: [{"key":"unknown-after-cap","path":"src/a.ps1","description":"Not provably new.","severity":"blocking","state":"open","origin":"independent"}]') $capped $resolve
     if($uncertain.discovery.newTotal -ne 0 -or $uncertain.discovery.uncertainNew -ne 1 -or !$uncertain.reviewHistory.overflow){throw 'Overflow history inflated new findings'}
-    foreach($unsafeText in @('git push origin main','git -C . status','npm test',('One tenant.'+[char]10),'Remove-Item /tmp/file','dotnet test','Start-Service Spooler','Clear-Content ./file','start-service Spooler')){
+    foreach($unsafeText in @('git push origin main','git -C . status','npm test',('One tenant.'+[char]10),'Remove-Item /tmp/file','dotnet test','Start-Service Spooler','Clear-Content ./file','start-service Spooler','Get-Process','Clear-Host','git','iex payload','iwr example.com','gci','ri file','./deploy.ps1','../build.cmd','tools/setup.sh','run.exe','Get-ChildItem.','One tenant. iwr example.com')){
         $unsafeBrief=$phaseOut.summary.PSObject.Copy()
         $unsafeBrief.assumptions=$unsafeText
         if(Read-CompactReviewBrief $unsafeBrief){throw 'Unsafe local brief text accepted'}
