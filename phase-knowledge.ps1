@@ -25,7 +25,7 @@ function Read-PhaseKnowledgeOutput([string[]]$Lines,$Trial,[scriptblock]$Resolve
     $markers=@($Lines | Where-Object {$_ -cmatch '^PHASE_SUMMARY_JSON: '})
     if($markers.Count -eq 1 -and $markers[0] -cmatch '^PHASE_SUMMARY_JSON: (.{1,1200})$'){
         try {
-            $candidate=$Matches[1] | ConvertFrom-Json -NoEnumerate -ErrorAction Stop
+            $candidate=ConvertFrom-UniquePhaseJson $Matches[1]
             if(Test-LegacyPhaseSummary $candidate){$summary=$candidate}
         } catch {}
     }
@@ -39,8 +39,8 @@ function Read-ImplementationHandoverEnvelope([string[]]$Lines) {
     $markers=@($Lines|Where-Object {$_.TrimStart() -match '^IMPLEMENTATION_HANDOVER_JSON'})
     if($markers.Count -ne 1 -or $markers[0] -cnotmatch '^IMPLEMENTATION_HANDOVER_JSON: (.{1,1800})$'){return}
     try {
-        $data=$Matches[1]|ConvertFrom-Json -NoEnumerate -ErrorAction Stop
-        if($data -isnot [pscustomobject]){return}
+        $data=ConvertFrom-UniquePhaseJson $Matches[1]
+        if($data -is [array] -or $data -isnot [pscustomobject]){return}
         $names=@($data.PSObject.Properties.Name)
         if($names.Count -notin 2,3 -or 'summary' -cnotin $names -or 'next' -cnotin $names -or
             ($names.Count -eq 3 -and 'review' -cnotin $names) -or
@@ -55,7 +55,7 @@ function Read-ImplementationHandoverEnvelope([string[]]$Lines) {
     }catch{}
 }
 function Read-CompactReviewBrief($Brief) {
-    if(!$Brief -or $Brief -isnot [pscustomobject]){return}
+    if(!$Brief -or $Brief -is [array] -or $Brief -isnot [pscustomobject]){return}
     $names=@('assumptions','decisions','changes','verification','failedAttempts','risks')
     if(@($Brief.PSObject.Properties).Count -ne $names.Count){return}
     $safe=[ordered]@{}
@@ -70,7 +70,7 @@ function Test-PhaseSummary($Summary) {
     Test-LegacyPhaseSummary $Summary
 }
 function Test-LegacyPhaseSummary($Summary) {
-    if(!$Summary -or @($Summary.PSObject.Properties).Count -ne 4){return $false}
+    if(!$Summary -or $Summary -is [array] -or $Summary -isnot [pscustomobject] -or @($Summary.PSObject.Properties).Count -ne 4){return $false}
     foreach($name in 'approach','decisions','contractImpact','openQuestions'){
         if(!$Summary.PSObject.Properties[$name] -or $Summary.$name -isnot [string] -or !(Test-ImplementationReceiptText $Summary.$name)){return $false}
     }
@@ -144,8 +144,8 @@ function Read-PhaseHandover([string]$Root,[string]$Repository,[int]$Issue,[strin
         if($GoalHash -cnotmatch '\A[a-f0-9]{64}\z'){return}
         $path=Get-PhaseHandoverPath $Root $Repository $Issue $Head $Base $Phase $Pull
         if(!(Test-Path -LiteralPath $path) -or (Get-Item -LiteralPath $path).Length -gt 16384){return}
-        $r=Get-Content -LiteralPath $path -Raw|ConvertFrom-Json -NoEnumerate -ErrorAction Stop
-        if($r -isnot [pscustomobject]){return}
+        $r=ConvertFrom-UniquePhaseJson (Get-Content -LiteralPath $path -Raw)
+        if($r -is [array] -or $r -isnot [pscustomobject]){return}
         foreach($name in 'id','repository','head','base','phase','goalHash','verification','outcome'){
             if($r.$name -isnot [string]){return}
         }
@@ -158,6 +158,13 @@ function Read-PhaseHandover([string]$Root,[string]$Repository,[int]$Issue,[strin
             ((Read-CompactReviewBrief $r.agentSummary) -and $r.verification -cnotin 'clean-candidate','passed','audit-pending'))){return}
         $links=Get-PhaseEvidenceLinks $Repository $Issue $Pull $Head $Base
         $facts=Get-PhaseDispatcherFacts $Phase
+        if($r.evidence -is [array] -or $r.evidence -isnot [pscustomobject] -or
+            $r.dispatcherFacts -is [array] -or $r.dispatcherFacts -isnot [pscustomobject]){return}
+        foreach($name in $links.Keys){
+            if($null -eq $links[$name]){if($null -ne $r.evidence.$name){return}}
+            elseif($r.evidence.$name -isnot [string]){return}
+        }
+        foreach($name in $facts.Keys){if($r.dispatcherFacts.$name -isnot [string]){return}}
         if($r.version -ne 2 -or $r.id -cne [IO.Path]::GetFileNameWithoutExtension($path) -or $r.repository -ine $Repository -or $r.issue -ne $Issue -or $r.pr -ne $Pull -or
             $r.head -cne $Head -or $r.base -cne $Base -or $r.phase -cne $Phase -or $r.goalHash -cne $GoalHash -or
             $r.verification -cnotin 'unavailable','clean-candidate','passed','audit-pending','pending','failed','stale','unverified' -or
@@ -170,6 +177,10 @@ function Read-PhaseHandover([string]$Root,[string]$Repository,[int]$Issue,[strin
         if($r.PSObject.Properties['findings']){
             if(@($r.findings).Count -gt 5){return}
             foreach($f in @($r.findings)){
+                if($f -is [array] -or $f -isnot [pscustomobject]){return}
+                foreach($name in 'id','key','path','description','severity','state','head','blob'){
+                    if($f.$name -isnot [string]){return}
+                }
                 $null=Get-PhasePathSignature $f.path
                 if($f.key -cnotmatch '^[a-z0-9][a-z0-9_-]{0,47}$' -or $f.description -match '(?i)ghp_|github_pat_|sk-[a-z0-9]{12,}|bearer[ ]+[a-z0-9_-]{16,}|[a-z0-9_-]{48,}'){return}
                 if($f.id -cne (Get-KnowledgeHash "$($Repository.ToLowerInvariant())|$($f.path)|$($f.key)") -or $f.head -cne $Head -or
@@ -278,7 +289,7 @@ function Add-PhaseKnowledgePrompt([string]$Prompt,$Trial) {
     if($Trial.phase -ceq 'review'){
         $additional += [Environment]::NewLine+'Always include PHASE_FINDINGS_JSON for review as an object with findings (array of at most five) and omitted (nonnegative integer count of additional findings not listed; zero when complete). Report every blocker in public prose even if omitted from private telemetry. An empty review uses {"findings":[],"omitted":0}. For each new finding add origin: brief (from the six-field brief), independent (additional from diff/dependency review), both, or unknown. Preserve prior IDs; attribution is self-reported and does not affect verdict or gates.'
     }
-    $additional += [Environment]::NewLine+'Put each private marker on one line with valid compact JSON after all public prose and before any public machine markers.'
+    $additional += [Environment]::NewLine+'Put each private marker on one line with valid compact JSON after all public prose and before any public machine markers. NEVER spell or quote private marker names in public prose, including inline code, blockquotes, headings or examples. Refer to the corresponding parser/function or say private evidence marker instead. Never include private JSON or raw examples in public prose.'
     $Trial.contextBytes=[Text.Encoding]::UTF8.GetByteCount($additional)
     $Trial.estimatedContextTokens=[int][Math]::Ceiling($additional.Length/4.0)
     $Prompt+$additional
@@ -317,7 +328,7 @@ function Read-PhaseFindings([string[]]$Lines,$Trial,[string]$Verdict,[scriptbloc
     }
     if($markers.Count -eq 1 -and $markers[0] -cmatch '^PHASE_FINDINGS_JSON: (.{1,3000})$'){
         try{
-            $parsed=$Matches[1]|ConvertFrom-Json -NoEnumerate -ErrorAction Stop
+            $parsed=ConvertFrom-UniquePhaseJson $Matches[1]
             $reportedOmitted=$null
             if($Trial.phase -ceq 'review' -and $parsed -isnot [array] -and $parsed -is [pscustomobject]){
                 $names=@($parsed.PSObject.Properties.Name)
@@ -430,11 +441,20 @@ function Save-ImplementationReceipt($Trial,[string]$Goal,[string]$AttemptId,[str
     Write-PhaseHandoverAtomic (Join-Path $folder 'latest.json') $receipt
 }
 function Get-ImplementationReceiptHint($Trial,[string]$Goal) {
-    if(!$Trial){return ''}
+    if(!$Trial -or $Goal -cnotmatch '\A[a-f0-9]{64}\z'){return ''}
     try{
         $file=Join-Path (Get-ImplementationReceiptFolder $Trial.root $Trial.repository $Trial.issue $Trial.pr) 'latest.json'
         if(!(Test-Path -LiteralPath $file) -or (Get-Item -LiteralPath $file).Length -gt 4096){return ''}
-        $r=Get-Content -LiteralPath $file -Raw|ConvertFrom-Json -ErrorAction Stop
+        $r=ConvertFrom-UniquePhaseJson (Get-Content -LiteralPath $file -Raw)
+        if($r -is [array] -or $r -isnot [pscustomobject]){return ''}
+        foreach($name in 'repository','id','head','base','goalHash','state','reported','summary','next'){
+            if($r.$name -isnot [string]){return ''}
+        }
+        foreach($name in 'version','issue','pr'){
+            if($r.$name -isnot [int] -and $r.$name -isnot [long]){return ''}
+        }
+        if($r.head -cnotmatch '\A(?:[a-f0-9]{40}|[a-f0-9]{64})\z' -or $r.base -cnotmatch '\A(?:[a-f0-9]{40}|[a-f0-9]{64})\z' -or
+            $r.id -cnotmatch '\A[a-f0-9]{64}\z' -or $r.goalHash -cnotmatch '\A[a-f0-9]{64}\z'){return ''}
         if($r.version -ne 2 -or $r.repository -ine $Trial.repository -or $r.issue -ne $Trial.issue -or $r.pr -ne $Trial.pr -or $r.id -cnotmatch '^[a-f0-9]{64}$' -or
             $r.head -cnotmatch '^[a-f0-9]{40,64}$' -or $r.base -cnotmatch '^[a-f0-9]{40,64}$' -or $r.goalHash -cnotmatch '^[a-f0-9]{64}$' -or
             $r.state -cnotin 'started','returned','failed','paused','cancelled','published','incomplete','human-review' -or

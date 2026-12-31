@@ -296,7 +296,38 @@ try {
     $after=@(Get-KnowledgePilotReport $root|Where-Object {$_.phase -ceq 'review' -and $_.mode -ceq 'observe'})
     if($after.Count -ne 1 -or $after[0].reviewRounds -ne $stats[0].reviewRounds -or $after[0].reviewDiscoveryMissing -ne $stats[0].reviewDiscoveryMissing){throw 'Preliminary review inflated discovery sample population'}
     $mention='Legacy '+[char]96+'PHASE_SUMMARY_JSON'+[char]96+' marker is not valid here.'
-    if(@(Get-PublicPhaseReport @('CHANGES_REQUESTED',$mention,'PHASE_FINDINGS_JSON: []') -Review)[1] -cne $mention){throw 'Literal marker citation rejected'}
+    # The public channel is deliberately fail-closed. A citation of marker
+    # names is ambiguous even before arbitrary Markdown continuation.
+    foreach($lines in @(
+        ,@('CHANGES_REQUESTED',$mention,'PHASE_FINDINGS_JSON: []')
+        ,@('CHANGES_REQUESTED',('The '+[char]96+'PHASE_SUMMARY_JSON'+[char]96+' payload follows'),'> {"summary":"private payload"}')
+        ,@('CHANGES_REQUESTED',('The '+[char]96+'PHASE_SUMMARY_JSON'+[char]96+' is discussed.'),'Ordinary-looking intervening prose.','> {"summary":"private payload"}')
+    )){
+        $rejected=$false
+        try{$null=@(Get-PublicPhaseReport $lines -Review)}catch{$rejected=$true}
+        if(!$rejected){throw 'Ambiguous marker citation entered public report'}
+    }
+    $duplicate=$sixMarker.Replace('"assumptions":"One tenant."','"assumptions":"Different tenant.","assumptions":"One tenant."')
+    if((Read-PhaseKnowledgeOutput @('COMPLETE',$duplicate) $observed $resolve).summary -or (Read-ImplementationHandoverEnvelope @('COMPLETE',$duplicate))){throw 'Duplicate brief properties accepted'}
+    $duplicatePublicRejected=$false
+    try{$null=@(Get-PublicPhaseReport @('COMPLETE',$duplicate))}catch{$duplicatePublicRejected=$true}
+    if(!$duplicatePublicRejected){throw 'Duplicate machine-only JSON accepted by public guard'}
+    $caseDuplicate=$sixMarker.Replace('"assumptions":"One tenant."','"Assumptions":"Different tenant.","assumptions":"One tenant."')
+    if(Read-ImplementationHandoverEnvelope @('COMPLETE',$caseDuplicate)){throw 'Case-colliding brief properties accepted'}
+    $retryReport=Join-Path $root 'retry-brief-test.txt'
+    'COMPLETE',$sixMarker|Set-Content -LiteralPath $retryReport
+    $retryId=Get-KnowledgeHash 'retry identity regression'
+    Save-ImplementationReceipt $observed $goal $retryId 'returned' $retryReport
+    $retryPath=Join-Path (Get-ImplementationReceiptFolder $observed.root $observed.repository $observed.issue $observed.pr) 'latest.json'
+    $validRetry=Get-Content -LiteralPath $retryPath -Raw
+    if((Get-ImplementationReceiptHint $observed $goal) -notmatch 'Concurrency untested'){throw 'Valid retry brief not delivered'}
+    foreach($fields in @(@{issue=@();pr=@();goalHash=@($goal)},@{goalHash=@($goal)},@{issue=[string]$observed.issue},@{head=@($observed.head)},@{id=@()})){
+        $badRetry=$validRetry|ConvertFrom-Json -AsHashtable
+        foreach($name in $fields.Keys){$badRetry[$name]=$fields[$name]}
+        ConvertTo-Json -InputObject $badRetry -Depth 10|Set-Content -LiteralPath $retryPath
+        if(Get-ImplementationReceiptHint $observed $goal){throw 'Malformed retry identity delivered a hint'}
+    }
+    Set-Content -LiteralPath $retryPath -Value $validRetry
     # Mandatory six-field delivery must still fit the three-ID feedback contract
     # when stale predecessor observations force an otherwise full fact lookup.
     $changedResolve={param($path) if($path -ceq 'src/a.ps1'){'d'*40}elseif($path -ceq 'src/b.ps1'){'e'*40}else{throw 'Unknown path'}}
