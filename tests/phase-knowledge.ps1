@@ -13,11 +13,16 @@ try {
     $resolve={param($path) if($path -ceq 'src/a.ps1'){$blob}else{throw 'Unknown path'}}
     $safe=@(Get-PublicPhaseReport @('REVIEW','Which contract applies?','IMPLEMENTATION_HANDOVER_JSON: {"summary":"local only","next":""}'))
     if(($safe -join '|') -cne 'REVIEW|Which contract applies?'){throw 'Valid private suffix was exposed'}
+    $inlineHandover='`IMPLEMENTATION_HANDOVER_JSON`'
     $ambiguous=@(
         ,@('REVIEW','IMPLEMENTATION_HANDOVER_JSON: {','"summary":"private payload"}')
         ,@('REVIEW','IMPLEMENTATION_HANDOVER_JSON: {}','private continuation')
         ,@('REVIEW','IMPLEMENTATION_HANDOVER_JSON: {}','IMPLEMENTATION_HANDOVER_JSON: {}')
         ,@('REVIEW','```PHASE_SUMMARY_JSON: {}')
+        ,@('REVIEW',"$inlineHandover = "+'{"summary":"private payload"}')
+        ,@('REVIEW',$inlineHandover,'','{"summary":"private payload"}')
+        ,@('REVIEW',($inlineHandover+' example'),([char]96+[string][char]96+[string][char]96+'json'),'{"summary":"private payload"}')
+        ,@('REVIEW',($inlineHandover+' metadata {"summary":"private payload"}'))
     )
     foreach($lines in $ambiguous){
         $rejected=$false
@@ -220,6 +225,31 @@ try {
     if((Add-PhaseKnowledgePrompt 'Review' $replacement) -match 'Concurrency untested'){throw 'Brief crossed PR identity'}
     $wrongBase=New-PhaseKnowledgeTrial $root $config $repo $n $head ('d'*40) 'review' $goal $paths 'wrong-base' $resolve 9
     if((Add-PhaseKnowledgePrompt 'Review' $wrongBase) -match 'Concurrency untested'){throw 'Brief crossed base identity'}
+    $changedGoal=Get-KnowledgeHash 'Changed requirements'
+    if(Read-PhaseHandover $root $repo $n $head $base 'implementation' $changedGoal 9){throw 'Brief crossed goal identity'}
+    $validReceipt=Get-Content -LiteralPath $receipt -Raw
+    $invalidFields=@(
+        @{goalHash=@();requestGoal=$changedGoal}
+        @{goalHash=@($goal)}
+        @{head=@($head)}
+        @{issue=[string]$n}
+        @{pr=@()}
+        @{outcome='planned'}
+        @{verification='stale'}
+        @{verification='unverified'}
+    )
+    foreach($fields in $invalidFields){
+        $invalidReceipt=$validReceipt | ConvertFrom-Json -AsHashtable
+        foreach($name in $fields.Keys){
+            if($name -cne 'requestGoal'){$invalidReceipt[$name]=$fields[$name]}
+        }
+        $requestedGoal=if($fields.ContainsKey('requestGoal')){$fields.requestGoal}else{$goal}
+        ConvertTo-Json -InputObject $invalidReceipt -Depth 10 | Set-Content -LiteralPath $receipt
+        if(Read-PhaseHandover $root $repo $n $head $base 'implementation' $requestedGoal 9){throw 'Invalid candidate receipt accepted'}
+        $invalidTrial=New-PhaseKnowledgeTrial $root $config $repo $n $head $base 'review' $requestedGoal $paths 'invalid-brief' $resolve 9
+        if((Add-PhaseKnowledgePrompt 'Review' $invalidTrial) -match 'Concurrency untested'){throw 'Invalid candidate brief delivered'}
+    }
+    Set-Content -LiteralPath $receipt -Value $validReceipt
     $marker='PHASE_FINDINGS_JSON: [{"key":"one","path":"src/a.ps1","description":"From brief.","severity":"blocking","state":"open","origin":"brief"},{"key":"two","path":"src/a.ps1","description":"Additional issue.","severity":"nonblocking","state":"open","origin":"independent"},{"key":"three","path":"src/a.ps1","description":"Both routes.","severity":"blocking","state":"open","origin":"both"},{"key":"four","path":"src/a.ps1","description":"Uncertain origin.","severity":"nonblocking","state":"open","origin":"unknown"}]'
     $reviewOutput=Read-PhaseKnowledgeOutput @('CHANGES_REQUESTED',$marker) $briefTrial $resolve
     if(!$reviewOutput.discovery -or $reviewOutput.discovery.newTotal -ne 4 -or $reviewOutput.discovery.briefOnly -ne 1 -or $reviewOutput.discovery.independentOnly -ne 1 -or $reviewOutput.discovery.both -ne 1 -or $reviewOutput.discovery.unknown -ne 1 -or $reviewOutput.discovery.blocking -ne 2){throw 'Invalid new finding origin telemetry'}
@@ -275,7 +305,7 @@ try {
         $freshFact=New-KnowledgeRecord $repo 'CODE_CONTEXT' (Get-PhaseEnvironment) $head 98 'observation' "Fresh fact $i." @(@{path='src/b.ps1';blob='e'*40})
         Save-PhaseObservations $root @($freshFact)
     }
-    Save-PhaseHandover $root $repo 98 $head $base 'implementation' $goal @('src/b.ps1') @($staleFact) 98 'published' -Summary $phaseOut.summary
+    Save-PhaseHandover $root $repo 98 $head $base 'implementation' $goal @('src/b.ps1') @($staleFact) 98 'published' -Summary $phaseOut.summary -Verification 'clean-candidate'
     $full=New-PhaseKnowledgeTrial $root $config $repo 98 $head $base 'review' $goal @('src/b.ps1') 'full-brief-feedback' $changedResolve 98
     if($full.loaded.Count -ne 3 -or $full.reviewBriefId -cnotin $full.loaded){throw 'Mandatory brief exceeded feedback ID bound'}
     $fullFeedback=@($full.loaded|ForEach-Object {@{id=$_;used=$true;effect='helped'}})

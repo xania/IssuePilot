@@ -141,9 +141,21 @@ function Save-PhaseHandover([string]$Root,[string]$Repository,[int]$Issue,[strin
 }
 function Read-PhaseHandover([string]$Root,[string]$Repository,[int]$Issue,[string]$Head,[string]$Base,[string]$Phase,[string]$GoalHash,[int]$Pull) {
     try {
+        if($GoalHash -cnotmatch '\A[a-f0-9]{64}\z'){return}
         $path=Get-PhaseHandoverPath $Root $Repository $Issue $Head $Base $Phase $Pull
         if(!(Test-Path -LiteralPath $path) -or (Get-Item -LiteralPath $path).Length -gt 16384){return}
-        $r=Get-Content -LiteralPath $path -Raw|ConvertFrom-Json -ErrorAction Stop
+        $r=Get-Content -LiteralPath $path -Raw|ConvertFrom-Json -NoEnumerate -ErrorAction Stop
+        if($r -isnot [pscustomobject]){return}
+        foreach($name in 'id','repository','head','base','phase','goalHash','verification','outcome'){
+            if($r.$name -isnot [string]){return}
+        }
+        foreach($name in 'version','issue','pr'){
+            if($r.$name -isnot [int] -and $r.$name -isnot [long]){return}
+        }
+        if($r.id -cnotmatch '\A[a-f0-9]{64}\z' -or $r.goalHash -cnotmatch '\A[a-f0-9]{64}\z' -or
+            $r.head -cnotmatch '\A(?:[a-f0-9]{40}|[a-f0-9]{64})\z' -or $r.base -cnotmatch '\A(?:[a-f0-9]{40}|[a-f0-9]{64})\z'){return}
+        if($Phase -ceq 'implementation' -and ($r.outcome -cne 'published' -or
+            ((Read-CompactReviewBrief $r.agentSummary) -and $r.verification -cnotin 'clean-candidate','passed','audit-pending'))){return}
         $links=Get-PhaseEvidenceLinks $Repository $Issue $Pull $Head $Base
         $facts=Get-PhaseDispatcherFacts $Phase
         if($r.version -ne 2 -or $r.id -cne [IO.Path]::GetFileNameWithoutExtension($path) -or $r.repository -ine $Repository -or $r.issue -ne $Issue -or $r.pr -ne $Pull -or
@@ -191,12 +203,9 @@ function New-PhaseKnowledgeTrial([string]$Root,$Config,[string]$Repository,[int]
         }
     })
     $reviewBrief=$null;$reviewBriefId=$null
-    if($Phase -ceq 'review'){
-        $exact=if($prior){$prior}else{Read-PhaseHandover $Root $Repository $Issue $Head $Base 'implementation' $GoalHash $Pull}
-        if($exact -and $exact.agentSummary){
-            $reviewBrief=Read-CompactReviewBrief $exact.agentSummary
-            if($reviewBrief){$reviewBriefId=$exact.id}
-        }
+    if($Phase -ceq 'review' -and $prior){
+        $reviewBrief=Read-CompactReviewBrief $prior.agentSummary
+        if($reviewBrief){$reviewBriefId=$prior.id}
     }
     if($prior){
         try{
