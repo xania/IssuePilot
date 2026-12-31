@@ -1,3 +1,4 @@
+. "$PSScriptRoot/ci-labels.ps1"
 # Hybrid review runs two independent read-only model sessions. All decisions and
 # merge gates are controlled by the worker; model-generated text is only task data.
 function Get-HybridRecordPath([string] $Suffix) { return Join-Path $locks "$key.$Suffix.json" }
@@ -102,7 +103,7 @@ function Get-ExactCommitCiState([string]$Repository,[string]$Sha,[string[]]$Expe
 }
 
 function Get-HybridPR {
-    return Invoke-Checked gh @('pr','view',$pr.url,'--json','number,url,headRefOid,baseRefOid,baseRefName,headRefName,state,isDraft,isCrossRepository,mergeable,mergeStateStatus,reviewDecision') | ConvertFrom-Json
+    return Invoke-Checked gh @('pr','view',$pr.url,'--json','number,url,headRefOid,baseRefOid,baseRefName,headRefName,state,isDraft,isCrossRepository,mergeable,mergeStateStatus,reviewDecision,labels') | ConvertFrom-Json
 }
 function Test-HybridPR($Current,[string]$Sha,[string]$BaseSha) {
     if ($Current.state -ne 'OPEN' -or $Current.number -ne $pr.number -or $Current.url -ne $pr.url -or
@@ -144,6 +145,17 @@ function Get-ExactReviewChecks([string]$Sha,[string]$BaseSha) {
     }
     $current=Get-HybridPR
     if(!(Test-HybridPR $current $Sha $BaseSha)){$state='stale'}
+    if ($state -cne 'stale' -and $repo -ceq 'xania/IssuePilot' -and 'Plan CI' -cin $all.Names) {
+        $expansion=Read-HybridRecord 'ci-expansion'
+        if($expansion){
+            $progress=Advance-CiExpansion $expansion $current $Sha $BaseSha
+            if($progress -ceq 'pending'){$state='pending'}
+            elseif($progress -ceq 'unverified'){$state='unverified'}
+        }
+    }
+    if ($state -ceq 'passed' -and $repo -ceq 'xania/IssuePilot' -and 'Plan CI' -cin $all.Names) {
+        if (!$current.PSObject.Properties['labels']) {$state='unverified'} else {$state=Get-CiSelectionFreshness $repo $current.number $Sha @($current.labels | ForEach-Object {$_.name}) $all.Names}
+    }
     if ($state -ceq 'passed' -and $ciEvidence -and @($ciEvidence.runs | Where-Object { $_.PSObject.Properties['annotationCount'] -and $_.annotationCount -gt 0 }).Count) { Publish-RepositoryCiWarnings $repo $ciEvidence $Sha $locks $labels.implement }
     return [pscustomobject]@{Current=$current;State=$state;Required=$required.State;All=$all.State}
 }
@@ -333,6 +345,7 @@ function Invoke-HybridReview($ReviewPrompt,[string]$Sha,[string]$MergeBase,[swit
         $task=$ReviewPrompt+[Environment]::NewLine+'Independently assess the exact PR diff and verified evidence. Do not edit code or invoke builds/restores in this read-only review. Return CHANGES_REQUESTED for ordinary actionable defects; HUMAN_REVIEW for confirmed hard-rule violations, unapproved exceptions, missing runtime verification or human decisions; APPROVED for code quality when every hard rule and implementation requirement is satisfied based on available evidence. Pending or not-yet-reported GitHub CI alone is not a code finding or a human decision; the dispatcher independently gates merge on required and all exact-head CI. Do not falsely claim tests passed.'+[Environment]::NewLine+"CI required checks: $required. All checks: $all. Exact commit verification: $($checks.State). Exact head: $Sha. Base: $MergeBase. CI: $($pr.url)/checks."
     }
     $task+=[Environment]::NewLine+(Get-ReviewFollowupInstructions)
+    if ($repo -ceq 'xania/IssuePilot') { $task += [Environment]::NewLine + 'If you approve code quality but require wider CI, include one separate CI_GROUPS_JSON: line containing a JSON array of requested group names from integration, implementation-base, merge-conflict, parallel-review, remaining or full-regression, before any final FOLLOW_UPS_JSON. The trusted dispatcher can add labels and rerun; do not edit GitHub yourself.' }
     try { $file=Invoke-PaidAgent $cfg.codex.review $task 'read-only' 'cloud-review' 'review cloud validation' }
     catch { Test-Cancellation; if(Test-SubmoduleInfrastructureError $_){throw}; Add-Content -LiteralPath $script:LogFile -Value "Codex validation incomplete: $_"; Request-Human "Codex validation could not complete. Existing draft $($pr.url) is preserved."; return }
     $verdict=if(Test-Path -LiteralPath $file){Get-Content -LiteralPath $file -TotalCount 1}
@@ -352,6 +365,12 @@ function Invoke-HybridReview($ReviewPrompt,[string]$Sha,[string]$MergeBase,[swit
     $null=Invoke-Checked gh @('pr','comment',$pr.url,'--body-file',$file)
     switch ($verdict) {
         'APPROVED' {
+            if($repo -ceq 'xania/IssuePilot'){
+                try {
+                    $groups=@(Read-CiGroupRequest (Get-Content -LiteralPath $file -Raw))
+                    if($groups.Count){Request-CiExpansion $groups $Sha $MergeBase}
+                } catch {Request-Human 'CI expansion could not be verified; no merge requested.';return}
+            }
             Save-CiReviewApproval $Sha $MergeBase
             if ($AllowAutoMerge) { Invoke-HybridAutoMerge $Sha $MergeBase }
             else {
