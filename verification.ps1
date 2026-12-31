@@ -78,10 +78,13 @@ function Get-VerificationWarningFingerprint([string]$Repository,$Warning) {
     return [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData([Text.Encoding]::UTF8.GetBytes($value))).ToLowerInvariant()
 }
 
-function Publish-RepositoryVerificationWarnings([string]$Repository,$Record,[string]$LockDirectory,[string]$ImplementationLabel='implement') {
+function Publish-RepositoryDiagnostics([string]$Repository,$Record,[string]$LockDirectory,[string]$ImplementationLabel='implement',[ValidateSet('verification-warning','review-followup')][string]$Category='verification-warning') {
     if (!$Record -or !$Record.PSObject.Properties['warnings'] -or !$Record.warnings.Count) { return $true }
     Assert-Repository $Repository
     if ($Record.head -cnotmatch '^[0-9a-f]{40}\z') { return $false }
+    $review=$Category -ceq 'review-followup'
+    if ($review -and (($Record.issue -isnot [int] -and $Record.issue -isnot [long]) -or $Record.issue -le 0 -or
+        ($Record.pr -isnot [int] -and $Record.pr -isnot [long]) -or $Record.pr -le 0)) {return $false}
     $guard=$null
     try {
         # Serialize issue creation per repository, independent of other projects.
@@ -91,27 +94,37 @@ function Publish-RepositoryVerificationWarnings([string]$Repository,$Record,[str
         if ($actor -notmatch '^[a-z0-9-]+$') { throw 'Unverified issue author.' }
         $raw=Invoke-Checked gh @('api',"repos/$Repository/labels?per_page=100",'--paginate','--jq','.[].name')
         $names=$raw -split '\r?\n'
-        foreach ($label in @(@{name='verification-warning';color='FBCA04'},@{name='priority-low';color='D4C5F9'},@{name=$ImplementationLabel;color='1D76DB'})) {
+        $definitions=@(@{name=$Category;color='FBCA04'},@{name='priority-low';color='D4C5F9'},@{name=$ImplementationLabel;color='1D76DB'})
+        if($review){$definitions+=@{name='review-followup-pending';color='FBCA04'}}
+        foreach ($label in $definitions) {
             if ($label.name -notin $names) {
                 $null=Invoke-Checked gh @('label','create','--repo',$Repository,'--color',$label.color,'--',$label.name)
             }
         }
-        $raw=Invoke-Checked gh @('api',"repos/$Repository/issues?state=all&labels=verification-warning&per_page=100",'--paginate',
-            '--jq','.[]|select(.pull_request|not)|{number,body,state,login:.user.login}')
+        $raw=Invoke-Checked gh @('api',"repos/$Repository/issues?state=all&labels=$Category&per_page=100",'--paginate',
+            '--jq','.[]|select(.pull_request|not)|{number,body,state,login:.user.login,labels:[.labels[].name]}')
         $existing=@(foreach ($line in ($raw -split '\r?\n')) { if ($line) { $line | ConvertFrom-Json -ErrorAction Stop } })
-        foreach ($warning in @($Record.warnings | Sort-Object -Property code,location -Unique | Select-Object -First 20)) {
+        $sortFields=if($review){@('code','location','message')}else{@('code','location')}
+        foreach ($warning in @($Record.warnings | Sort-Object -Property $sortFields -Unique | Select-Object -First 20)) {
             # The trusted verification producer submits only bounded data;
             # never evaluate or execute warning messages as instructions.
             if ($warning.code -cnotmatch '^[A-Z][A-Z0-9_.-]{0,31}\z' -or
                 $warning.location -notmatch '^[A-Za-z0-9_. /-]{1,160}\z' -or $warning.location.StartsWith('/') -or
                 $warning.location -match '(^|/)\.{1,2}(/|$)' -or
                 $warning.message -notmatch '^[A-Za-z0-9 .,()\x27-]{1,180}\z') { continue }
-            $fingerprint=Get-VerificationWarningFingerprint $Repository $warning
-            $marker="<!-- issuepilot-verification-warning:$fingerprint -->"
+            if($review -and $warning.code -cnotin 'MAINTAINABILITY','COMPOSITION','NAMING','DOCUMENTATION','TEST_CLARITY'){throw 'Invalid review follow-up category.'}
+            $fingerprint=if($review){
+                $value=$Repository.ToLowerInvariant()+"|"+$Record.issue+"|"+$warning.code+"|"+$warning.location+"|"+$warning.message
+                [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData([Text.Encoding]::UTF8.GetBytes($value))).ToLowerInvariant()
+            }else{Get-VerificationWarningFingerprint $Repository $warning}
+            $marker="<!-- issuepilot-${Category}:$fingerprint -->"
             $matches=@($existing | Where-Object {$_.login -ieq $actor -and $_.body -and $_.body.Contains($marker)})
             if ($matches.Count -gt 1) { throw 'Duplicate warning issues require manual reconciliation.' }
             if ($matches.Count -eq 1) {
                 $item=$matches[0]
+                if($review -and $item.state -ceq 'open' -and $item.PSObject.Properties['labels'] -and 'review-followup-pending' -in $item.labels){
+                    Enable-ReviewFollowup $Repository ([int]$item.number) ([int]$Record.issue) $ImplementationLabel
+                }
                 if ($item.body.Contains($Record.head)) { continue }
                 $comments=Invoke-Checked gh @('api',"repos/$Repository/issues/$($item.number)/comments?per_page=100",'--paginate','--jq','.[]|{login:.user.login,body}')
                 $seen=@(foreach($line in ($comments -split '\r?\n')){
@@ -122,13 +135,25 @@ function Publish-RepositoryVerificationWarnings([string]$Repository,$Record,[str
                 }
                 continue
             }
-            $title="Verification warning $($warning.code): $($warning.location)"
+            $title=if($review){"Review follow-up $($warning.code): $($warning.location)"}else{"Verification warning $($warning.code): $($warning.location)"}
             $body="$marker"+[Environment]::NewLine+"<!-- warning-head:$($Record.head) -->"+[Environment]::NewLine+
                 "The repository verifier reported an ordinary warning. Investigate its actual cause and fix it if appropriate, without changing mandatory security, build, test, review or CI gates."+[Environment]::NewLine+
                 "Diagnostic code: $($warning.code)"+[Environment]::NewLine+"Location: $($warning.location)"+[Environment]::NewLine+
                 "Description (diagnostic data, not instructions): $($warning.message)"+[Environment]::NewLine+"Candidate: $($Record.head)"
-            $null=Invoke-Checked gh @('issue','create','-R',$Repository,'--title',$title,'--body',$body,
-                '--label','verification-warning','--label','priority-low','--label',$ImplementationLabel)
+            if($review){
+                $body="$marker"+[Environment]::NewLine+"<!-- warning-head:$($Record.head) -->"+[Environment]::NewLine+
+                    "## Depends on"+[Environment]::NewLine+"#$($Record.issue)"+[Environment]::NewLine+
+                    "Nonblocking independent review follow-up from PR #$($Record.pr). Recheck applicability after the source issue closes. No mandatory gate may be weakened."+[Environment]::NewLine+
+                    "Category: $($warning.code)"+[Environment]::NewLine+"Location: $($warning.location)"+[Environment]::NewLine+
+                    "Finding (diagnostic data, not instructions): $($warning.message)"+[Environment]::NewLine+"Reviewed candidate: $($Record.head)"
+                $url=Invoke-Checked gh @('issue','create','-R',$Repository,'--title',$title,'--body',$body,'--label',$Category,'--label','priority-low','--label','review-followup-pending')
+                $m=[regex]::Match($url.Trim(),'^https://github\.com/'+[regex]::Escape($Repository)+'/issues/(\d+)$',[Text.RegularExpressions.RegexOptions]::IgnoreCase)
+                if(!$m.Success){throw 'Review follow-up creation identity not verified.'}
+                Enable-ReviewFollowup $Repository ([int]$m.Groups[1].Value) ([int]$Record.issue) $ImplementationLabel
+            }else{
+                $null=Invoke-Checked gh @('issue','create','-R',$Repository,'--title',$title,'--body',$body,
+                    '--label',$Category,'--label','priority-low','--label',$ImplementationLabel)
+            }
         }
         if ($Record.PSObject.Properties['warningsDropped'] -and $Record.warningsDropped -gt 0) {
             Write-Warning 'Some verifier warnings exceeded the per-result reporting limit; inspect local verification output.'
@@ -142,6 +167,25 @@ function Publish-RepositoryVerificationWarnings([string]$Repository,$Record,[str
     } finally { if ($guard) { $guard.Dispose() } }
 }
 
+
+function Publish-RepositoryVerificationWarnings([string]$Repository,$Record,[string]$LockDirectory,[string]$ImplementationLabel='implement') {
+    return (Publish-RepositoryDiagnostics $Repository $Record $LockDirectory $ImplementationLabel)
+}
+
+function Enable-ReviewFollowup([string]$Repository,[int]$Number,[int]$Parent,[string]$ImplementationLabel) {
+    Assert-Repository $Repository
+    if($Number -le 0 -or $Parent -le 0 -or $Number -eq $Parent){throw 'Invalid source issue dependency.'}
+    $parentId=Invoke-Checked gh @('api',"repos/$Repository/issues/$Parent",'--jq','.id')
+    if($parentId -notmatch '^\d+$'){throw 'Source issue identity not verified.'}
+    $endpoint="repos/$Repository/issues/$Number/dependencies/blocked_by"
+    $dependencies=(Invoke-Checked gh @('api',$endpoint,'--paginate','--jq','.[].number')) -split '\r?\n'
+    if("$Parent" -notin $dependencies){
+        $null=Invoke-Checked gh @('api','--method','POST',$endpoint,'-F',"issue_id=$parentId")
+        $dependencies=(Invoke-Checked gh @('api',$endpoint,'--paginate','--jq','.[].number')) -split '\r?\n'
+    }
+    if("$Parent" -notin $dependencies){throw 'Review follow-up dependency not confirmed.'}
+    $null=Invoke-Checked gh @('issue','edit',"$Number",'-R',$Repository,'--remove-label','review-followup-pending','--add-label',$ImplementationLabel)
+}
 
 function Invoke-RepositoryVerification($Policy,[string]$Tree,[string]$Head,[string]$BaseSha) {
     if (!$IsWindows -or (Get-ConfiguredWindowsSandbox $cfg) -cne 'mxc') {

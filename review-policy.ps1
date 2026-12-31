@@ -91,3 +91,45 @@ function Resolve-LocalReviewVerdict([AllowNull()][AllowEmptyString()][string]$Ve
         default { return 'INVALID' }
     }
 }
+
+# A machine-readable optional follow-up section never changes the independent
+# reviewer's blocking verdict. Ordinary correction prose excludes this data.
+function Get-ReviewFollowupInstructions {
+@'
+Blocking: actual functional defects, security/privacy risks, critical findings, failed acceptance, hard-rule violations or missing required evidence must still use CHANGES_REQUESTED or HUMAN_REVIEW as appropriate. APPROVED is permitted only when those are absent. Optional concrete maintainability, composition, naming, documentation or test-clarity improvements that do not affect correctness or safety are nonblocking. Pure suggestions need no issue.
+Keep nonblocking findings out of the blocking correction prose. Optionally append one final line FOLLOW_UPS_JSON: followed by a JSON array (at most 10 objects), each with exactly code, location and message string fields. Allowed codes: MAINTAINABILITY, COMPOSITION, NAMING, DOCUMENTATION, TEST_CLARITY. Location is a repository-relative source path, and message is a short public-safe description (max 180 ASCII characters, no code, credentials, private data, URLs or commands). Do not include blocking findings in this array; use the appropriate blocking verdict and explanation instead. The dispatcher may create separate low-priority follow-ups; no agent may create them directly.
+'@
+}
+function ConvertFrom-IndependentReviewReport([string]$Text) {
+    if (!$Text -or $Text.Length -gt 24000) { throw 'Invalid independent review report size.' }
+    $lines=@($Text -split '\r?\n')
+    $verdict=$lines[0]
+    if ($verdict -cnotin 'APPROVED','CHANGES_REQUESTED','HUMAN_REVIEW') { throw 'Invalid independent review verdict.' }
+    $markers=@(for($i=1;$i -lt $lines.Count;$i++){if($lines[$i].TrimStart() -cmatch '^FOLLOW_UPS_JSON'){ $i }})
+    $warnings=@()
+    if ($markers.Count) {
+        if ($markers.Count -ne 1) { throw 'Malformed independent review follow-up section.' }
+        $match=[regex]::Match($lines[$markers[0]],'^FOLLOW_UPS_JSON: (.+)$')
+        if (!$match.Success -or @($lines | Select-Object -Skip ($markers[0]+1) | Where-Object {$_.Trim()}).Count) { throw 'Malformed independent review follow-up section.' }
+        $payload=$match.Groups[1].Value
+        if ($payload.Length -gt 5000) {throw 'Review follow-up section exceeds bound.'}
+        $document=[System.Text.Json.JsonDocument]::Parse($payload)
+        try {
+            $root=$document.RootElement
+            if ($root.ValueKind -ne 'Array' -or $root.GetArrayLength() -gt 10) {throw 'Review follow-ups must be a bounded array.'}
+            $warnings=@(foreach($entry in $root.EnumerateArray()){
+                if($entry.ValueKind -ne 'Object' -or @($entry.EnumerateObject()).Count -ne 3){throw 'Invalid follow-up shape.'}
+                $code=$entry.GetProperty('code').GetString();$location=$entry.GetProperty('location').GetString();$message=$entry.GetProperty('message').GetString()
+                if($code -cnotin 'MAINTAINABILITY','COMPOSITION','NAMING','DOCUMENTATION','TEST_CLARITY' -or
+                    $location -cnotmatch '^[A-Za-z0-9_. /-]{1,160}\z' -or $location.StartsWith('/') -or $location -match '(^|/)\.{1,2}(/|$)' -or
+                    $location -match '(^|/)\.git(/|$)' -or $message -cnotmatch '^[A-Za-z0-9 .,()\x27-]{1,180}\z' -or !$message.Trim()){
+                    throw 'Unsafe or blocking follow-up category.'
+                }
+                [pscustomobject]@{code=$code;location=$location;message=$message}
+            })
+        } finally {$document.Dispose()}
+        $lines=@($lines | Select-Object -First $markers[0])
+    }
+    $body=($lines | Select-Object -Skip 1) -join [Environment]::NewLine
+    return [pscustomobject]@{verdict=$verdict;body=$body.Trim();warnings=$warnings}
+}

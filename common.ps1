@@ -473,7 +473,7 @@ function Test-CiReviewApproval($Record,$Pull) {
         $Record.url -ceq $Pull.url -and $Record.sha -ceq $Pull.headRefOid -and $Record.base -ceq $Pull.baseRefOid)
 }
 function Get-JobPriority([string]$Kind,[string[]]$IssueLabels=@()) {
-    if ($Kind -eq 'implement' -and 'priority-low' -in $IssueLabels -and 'verification-warning' -in $IssueLabels) { return 2 }
+    if ($Kind -eq 'implement' -and 'priority-low' -in $IssueLabels -and ('verification-warning' -in $IssueLabels -or 'review-followup' -in $IssueLabels)) { return 2 }
     switch ($Kind) { 'triage' { return -3 }; 'repair' { return -2 }; 'repair-recover' { return -2 }; 'merge-conflict' { return -1.5 }; 'cloud-review' {return -1}; 'ci-gate' {return -0.5}; 'review' {return 0}; default { return 1 } }
 }
 function Test-JobMode([string] $Kind,[string] $Mode) {

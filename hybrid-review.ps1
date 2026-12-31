@@ -329,6 +329,7 @@ function Invoke-HybridReview($ReviewPrompt,[string]$Sha,[string]$MergeBase,[swit
     if ($CloudOnly) {
         $task=$ReviewPrompt+[Environment]::NewLine+'Independently assess the exact PR diff and verified evidence. Do not edit code or invoke builds/restores in this read-only review. Return CHANGES_REQUESTED for ordinary actionable defects; HUMAN_REVIEW for confirmed hard-rule violations, unapproved exceptions, missing runtime verification or human decisions; APPROVED for code quality when every hard rule and implementation requirement is satisfied based on available evidence. Pending or not-yet-reported GitHub CI alone is not a code finding or a human decision; the dispatcher independently gates merge on required and all exact-head CI. Do not falsely claim tests passed.'+[Environment]::NewLine+"CI required checks: $required. All checks: $all. Exact commit verification: $($checks.State). Exact head: $Sha. Base: $MergeBase. CI: $($pr.url)/checks."
     }
+    $task+=[Environment]::NewLine+(Get-ReviewFollowupInstructions)
     try { $file=Invoke-PaidAgent $cfg.codex.review $task 'read-only' 'cloud-review' 'review cloud validation' }
     catch { Test-Cancellation; if(Test-SubmoduleInfrastructureError $_){throw}; Add-Content -LiteralPath $script:LogFile -Value "Codex validation incomplete: $_"; Request-Human "Codex validation could not complete. Existing draft $($pr.url) is preserved."; return }
     $verdict=if(Test-Path -LiteralPath $file){Get-Content -LiteralPath $file -TotalCount 1}
@@ -336,7 +337,13 @@ function Invoke-HybridReview($ReviewPrompt,[string]$Sha,[string]$MergeBase,[swit
     if ($current.state -ne 'OPEN') { Set-ClosedPRStatus $current; return }
     if(!(Test-HybridPR $current $Sha $MergeBase)){Requeue-StaleReview $current $Sha $MergeBase;return}
     if ($verdict -cnotin 'APPROVED','CHANGES_REQUESTED','HUMAN_REVIEW') { Request-Human "Codex validation returned no valid verdict for $($pr.url)."; return }
-    $body=Get-Content -LiteralPath $file -Raw
+    try {$reviewResult=ConvertFrom-IndependentReviewReport (Get-Content -LiteralPath $file -Raw -ErrorAction Stop)}
+    catch { Request-Human "Independent review returned malformed finding evidence for $($pr.url).";return }
+    $verdict=$reviewResult.verdict
+    $body=$reviewResult.body
+    if($reviewResult.warnings.Count){
+        Record-IndependentReviewFollowups $reviewResult $repo $n $pr.number $Sha $locks $labels.implement
+    }
     $reviewNote=if($CloudOnly){"Independently reviewed commit: $Sha, base: $MergeBase. CI reported at review start: required=$required, all=$all; exact verification=$($checks.State); separate merge gate."}else{"Preliminary local verdict: $($cached.verdict). Independently reviewed commit: $Sha, base: $MergeBase. CI reported at review start: required=$required, all=$all; exact verification=$($checks.State); separate merge gate."}
     Add-Content -LiteralPath $file -Value $reviewNote
     $null=Invoke-Checked gh @('pr','comment',$pr.url,'--body-file',$file)
@@ -359,7 +366,7 @@ function Invoke-HybridReview($ReviewPrompt,[string]$Sha,[string]$MergeBase,[swit
                 Request-Human "Correction limit reached or PR head unchanged after correction. See $($pr.url)."
                 return
             }
-            $findings=(($body -split '\r?\n' | Select-Object -Skip 1) -join [Environment]::NewLine).Trim()
+            $findings=$body.Trim()
             if (!$findings -or $findings.Length -gt 12000) { Request-Human 'Codex requested changes without a bounded actionable handoff.'; return }
             $commentId=Publish-AgentHandoff 'review-correction' $Sha $pr.number ($round+1) $findings
             Write-HybridRecord 'correction' @{pr=$pr.number;sha=$Sha;round=$round+1;commentId=$commentId}
