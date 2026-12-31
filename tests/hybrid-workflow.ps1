@@ -4,7 +4,7 @@ Set-StrictMode -Version Latest
 . (Join-Path $PSScriptRoot '../review-policy.ps1')
 $codingStandards=Get-CodingStandards
 # This is a workflow behavior test, separate from generic schema validation.
-$compositionRule = @(Read-CodingStandards | Where-Object { $_.id -ceq 'function-composition' })
+$compositionRule = @((Read-CodingStandards) | Where-Object { $_.id -ceq 'function-composition' })
 if ($compositionRule.Count -ne 1 -or $compositionRule[0].level -cne 'hard') {
     throw 'Composition must retain its stable hard-rule ID'
 }
