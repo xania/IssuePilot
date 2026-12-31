@@ -17,7 +17,7 @@ function Get-PhaseEnvironment {
     "$([Environment]::OSVersion.Platform)-$([Environment]::OSVersion.Version)-pwsh$($PSVersionTable.PSVersion)"
 }
 function Read-PhaseKnowledgeOutput([string[]]$Lines,$Trial,[scriptblock]$ResolveBlob) {
-    if(!$Trial){return [pscustomobject]@{lines=$Lines;feedback=@();records=@()}}
+    if(!$Trial){return [pscustomobject]@{lines=$Lines;feedback=@();records=@();findings=@();summary=$null;discovery=$null}}
     $feedback=Read-KnowledgeFeedback $Lines @($Trial.loaded)
     $observation=Read-KnowledgeObservations $feedback.lines $Trial $ResolveBlob
     $finding=Read-PhaseFindings $observation.lines $Trial ([string]$Lines[0]) $ResolveBlob
@@ -30,19 +30,29 @@ function Read-PhaseKnowledgeOutput([string[]]$Lines,$Trial,[scriptblock]$Resolve
         } catch {}
     }
     if($Trial.phase -ceq 'implementation'){
-        $receiptMarker=@($Lines|Where-Object {$_ -cmatch '^IMPLEMENTATION_HANDOVER_JSON: '})
-        if($receiptMarker.Count -eq 1 -and $receiptMarker[0] -cmatch '^IMPLEMENTATION_HANDOVER_JSON: (.{1,1800})$'){
-            try{
-                $data=$Matches[1]|ConvertFrom-Json -NoEnumerate -ErrorAction Stop
-                if($data.PSObject.Properties['review']){
-                    $six=Read-CompactReviewBrief $data.review
-                    if($six){$summary=$six}
-                }
-            }catch{}
-        }
+        $receipt=Read-ImplementationHandoverEnvelope $Lines
+        if($receipt -and $receipt.reviewBrief){$summary=$receipt.reviewBrief}
     }
-    if($Trial.phase -ceq 'review'){$Trial|Add-Member NoteProperty reviewDiscovery $finding.discovery -Force}
-    [pscustomobject]@{lines=$finding.lines;feedback=$feedback.feedback;records=$observation.records;findings=$finding.findings;summary=$summary}
+    [pscustomobject]@{lines=$finding.lines;feedback=$feedback.feedback;records=$observation.records;findings=$finding.findings;summary=$summary;discovery=$finding.discovery}
+}
+function Read-ImplementationHandoverEnvelope([string[]]$Lines) {
+    $markers=@($Lines|Where-Object {$_.TrimStart() -match '^IMPLEMENTATION_HANDOVER_JSON'})
+    if($markers.Count -ne 1 -or $markers[0] -cnotmatch '^IMPLEMENTATION_HANDOVER_JSON: (.{1,1800})$'){return}
+    try {
+        $data=$Matches[1]|ConvertFrom-Json -NoEnumerate -ErrorAction Stop
+        if($data -isnot [pscustomobject]){return}
+        $names=@($data.PSObject.Properties.Name)
+        if($names.Count -notin 2,3 -or 'summary' -cnotin $names -or 'next' -cnotin $names -or
+            ($names.Count -eq 3 -and 'review' -cnotin $names) -or
+            $data.summary -isnot [string] -or $data.next -isnot [string] -or
+            !(Test-ImplementationReceiptText $data.summary) -or !(Test-ImplementationReceiptText $data.next)){return}
+        $brief=$null
+        if('review' -cin $names){
+            $brief=Read-CompactReviewBrief $data.review
+            if(!$brief){return}
+        }
+        [pscustomobject]@{summary=$data.summary;next=$data.next;reviewBrief=$brief}
+    }catch{}
 }
 function Read-CompactReviewBrief($Brief) {
     if(!$Brief -or $Brief -isnot [pscustomobject]){return}
@@ -312,10 +322,12 @@ function Read-PhaseFindings([string[]]$Lines,$Trial,[string]$Verdict,[scriptbloc
                 $new
             })
             if(@($accepted|Sort-Object id -Unique).Count -ne $accepted.Count){throw 'Duplicate findings'}
-            $findings=@($findings|Where-Object {$_.id -cnotin @(($accepted|ForEach-Object {$_.id}))})+$accepted
+            $carried=@($findings|Where-Object {$_.id -cnotin @(($accepted|ForEach-Object {$_.id}))})
+            # Give newly reported findings room before the carried lifecycle; flag any omitted entries.
+            $findings=$accepted+$carried
             if($Trial.phase -ceq 'review'){
                 $fresh=@($accepted|Where-Object {$_.id -cnotin @($prior|ForEach-Object {$_.id}) -and $_.state -ceq 'open'})
-                $discovery=[pscustomobject]@{briefAvailable=([bool]($Trial.PSObject.Properties['exactReviewBriefDelivered'] -and $Trial.exactReviewBriefDelivered));newTotal=$fresh.Count;briefOnly=@($fresh|Where-Object origin -ceq 'brief').Count;independentOnly=@($fresh|Where-Object origin -ceq 'independent').Count;both=@($fresh|Where-Object origin -ceq 'both').Count;unknown=@($fresh|Where-Object origin -ceq 'unknown').Count;blocking=@($fresh|Where-Object severity -ceq 'blocking').Count;capReached=($accepted.Count -eq 5)}
+                $discovery=[pscustomobject]@{briefAvailable=([bool]($Trial.PSObject.Properties['exactReviewBriefDelivered'] -and $Trial.exactReviewBriefDelivered));newTotal=$fresh.Count;briefOnly=@($fresh|Where-Object origin -ceq 'brief').Count;independentOnly=@($fresh|Where-Object origin -ceq 'independent').Count;both=@($fresh|Where-Object origin -ceq 'both').Count;unknown=@($fresh|Where-Object origin -ceq 'unknown').Count;blocking=@($fresh|Where-Object severity -ceq 'blocking').Count;capReached=($accepted.Count -eq 5 -or $findings.Count -gt 5)}
             }
         }catch{}
     }
@@ -390,17 +402,8 @@ function Save-ImplementationReceipt($Trial,[string]$Goal,[string]$AttemptId,[str
     if($Report -and (Test-Path -LiteralPath $Report) -and (Get-Item -LiteralPath $Report).Length -le 131072){
         $lines=@(Get-Content -LiteralPath $Report)
         if($lines.Count -and $lines[0] -cin @('COMPLETE','REVIEW','NEEDS_CLOUD','CODE_FAILURE','INFRASTRUCTURE','BLOCKED')){$reported=$lines[0]}
-        $markers=@($lines|Where-Object {$_.TrimStart() -match '^IMPLEMENTATION_HANDOVER_JSON'})
-        if($markers.Count -eq 1 -and $markers[0] -cmatch '^IMPLEMENTATION_HANDOVER_JSON: (.{1,1800})$'){
-            try{
-                $data=$Matches[1]|ConvertFrom-Json -ErrorAction Stop
-                if(@($data.PSObject.Properties).Count -in 2,3 -and $data.summary -is [string] -and $data.next -is [string] -and
-                    (Test-ImplementationReceiptText $data.summary) -and (Test-ImplementationReceiptText $data.next)){
-                    $summary=$data.summary;$next=$data.next
-                    if($data.PSObject.Properties['review']){$brief=Read-CompactReviewBrief $data.review}
-                }
-            }catch{}
-        }
+        $envelope=Read-ImplementationHandoverEnvelope $lines
+        if($envelope){$summary=$envelope.summary;$next=$envelope.next;$brief=$envelope.reviewBrief}
     }
     $receipt=[ordered]@{version=2;id=$AttemptId;repository=$Trial.repository.ToLowerInvariant();issue=$Trial.issue;pr=$Trial.pr;head=$Trial.head;base=$Trial.base;goalHash=$Goal;state=$State;reported=$reported;summary=$summary;next=$next;reviewBrief=$brief;createdAt=[datetime]::UtcNow.ToString('o')}
     Write-PhaseHandoverAtomic (Join-Path $folder "$AttemptId.json") $receipt

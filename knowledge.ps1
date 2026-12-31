@@ -167,7 +167,7 @@ function Get-KnowledgeUsage([string]$AgentOutputFile) {
     if($totals.turns){$totals.uncached=$totals.input-$totals.cached;return $totals}
     return $null
 }
-function Complete-KnowledgeTrial($Trial,$Feedback,[string]$Verdict,[string]$OutputFile) {
+function Complete-KnowledgeTrial($Trial,$Feedback,[string]$Verdict,[string]$OutputFile,$ReviewDiscovery=$null) {
     if(!$Trial){return}
     $Trial.timer.Stop()
     $events=@(foreach($id in $Trial.returned){
@@ -183,7 +183,7 @@ function Complete-KnowledgeTrial($Trial,$Feedback,[string]$Verdict,[string]$Outp
         $record['phase']=$Trial.phase;$record['base']=$Trial.base;$record['pr']=$Trial.pr
         $record['contextBytes']=$Trial.contextBytes
     }
-    if($Trial.PSObject.Properties['reviewDiscovery'] -and $Trial.reviewDiscovery -and $Trial.deliveryConfirmed){$record['reviewDiscovery']=$Trial.reviewDiscovery}
+    if($ReviewDiscovery -and $Trial.deliveryConfirmed){$record['reviewDiscovery']=$ReviewDiscovery}
     Write-KnowledgeJsonOnce (Join-Path (Join-Path $Trial.root 'trials') "$($Trial.id).json") $record
 }
 

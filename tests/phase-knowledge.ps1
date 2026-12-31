@@ -221,21 +221,34 @@ try {
     $wrongBase=New-PhaseKnowledgeTrial $root $config $repo $n $head ('d'*40) 'review' $goal $paths 'wrong-base' $resolve 9
     if((Add-PhaseKnowledgePrompt 'Review' $wrongBase) -match 'Concurrency untested'){throw 'Brief crossed base identity'}
     $marker='PHASE_FINDINGS_JSON: [{"key":"one","path":"src/a.ps1","description":"From brief.","severity":"blocking","state":"open","origin":"brief"},{"key":"two","path":"src/a.ps1","description":"Additional issue.","severity":"nonblocking","state":"open","origin":"independent"},{"key":"three","path":"src/a.ps1","description":"Both routes.","severity":"blocking","state":"open","origin":"both"},{"key":"four","path":"src/a.ps1","description":"Uncertain origin.","severity":"nonblocking","state":"open","origin":"unknown"}]'
-    $null=Read-PhaseKnowledgeOutput @('CHANGES_REQUESTED',$marker) $briefTrial $resolve
-    if(!$briefTrial.reviewDiscovery -or $briefTrial.reviewDiscovery.newTotal -ne 4 -or $briefTrial.reviewDiscovery.briefOnly -ne 1 -or $briefTrial.reviewDiscovery.independentOnly -ne 1 -or $briefTrial.reviewDiscovery.both -ne 1 -or $briefTrial.reviewDiscovery.unknown -ne 1 -or $briefTrial.reviewDiscovery.blocking -ne 2){throw 'Invalid new finding origin telemetry'}
+    $reviewOutput=Read-PhaseKnowledgeOutput @('CHANGES_REQUESTED',$marker) $briefTrial $resolve
+    if(!$reviewOutput.discovery -or $reviewOutput.discovery.newTotal -ne 4 -or $reviewOutput.discovery.briefOnly -ne 1 -or $reviewOutput.discovery.independentOnly -ne 1 -or $reviewOutput.discovery.both -ne 1 -or $reviewOutput.discovery.unknown -ne 1 -or $reviewOutput.discovery.blocking -ne 2){throw 'Invalid new finding origin telemetry'}
     $briefTrial.deliveryConfirmed=$true
-    Complete-KnowledgeTrial $briefTrial @() 'CHANGES_REQUESTED' ''
+    Complete-KnowledgeTrial $briefTrial @() 'CHANGES_REQUESTED' '' -ReviewDiscovery $reviewOutput.discovery
     $stats=@(Get-KnowledgePilotReport $root|Where-Object {$_.phase -ceq 'review' -and $_.mode -ceq 'observe'})
     if($stats.Count -ne 1 -or $stats[0].reviewFindingsIndependentAdditional -ne 1 -or $stats[0].reviewFindingsFromBrief -ne 1 -or $stats[0].reviewDiscoverySamples -ne 1){throw 'Review attribution aggregation failed'}
     $noBrief=$briefTrial.PSObject.Copy();$noBrief.exactReviewBriefDelivered=$false
-    $null=Read-PhaseKnowledgeOutput @('CHANGES_REQUESTED',$marker) $noBrief $resolve
-    if($noBrief.reviewDiscovery.briefOnly -ne 0 -or $noBrief.reviewDiscovery.unknown -ne 3){throw 'Unsupported brief attribution accepted'}
+    $noBriefOutput=Read-PhaseKnowledgeOutput @('CHANGES_REQUESTED',$marker) $noBrief $resolve
+    if($noBriefOutput.discovery.briefOnly -ne 0 -or $noBriefOutput.discovery.unknown -ne 3){throw 'Unsupported brief attribution accepted'}
     $none=Read-PhaseFindings @('APPROVED','PHASE_FINDINGS_JSON: []') $briefTrial 'APPROVED' $resolve
     $missing=Read-PhaseFindings @('APPROVED') $briefTrial 'APPROVED' $resolve
     if(!$none.discovery -or $none.discovery.newTotal -ne 0 -or $missing.discovery){throw 'Zero and missing review measurements conflated'}
     $unsafe=$sixMarker.Replace('One tenant.','password abc')
     $unsafeOut=Read-PhaseKnowledgeOutput @('COMPLETE',$unsafe) $observed $resolve
     if($unsafeOut.summary){throw 'Unsafe brief retained'}
+    if($briefTrial.PSObject.Properties['reviewDiscovery']){throw 'Review parser mutated the trial'}
+    foreach($bad in @(
+        ('IMPLEMENTATION_HANDOVER_JSON: '+(ConvertTo-Json @{review=$phaseOut.summary} -Depth 5 -Compress)),
+        $sixMarker.Replace('Fixture change.','password abc'),
+        $sixMarker.Replace('"next":"Independent review."','"bad":"Independent review."')
+    )){
+        $invalid=Read-PhaseKnowledgeOutput @('COMPLETE',$bad) $observed $resolve
+        if($invalid.summary -or (Read-ImplementationHandoverEnvelope @('COMPLETE',$bad))){throw 'Malformed receipt accepted'}
+    }
+    $mixed=$briefTrial.PSObject.Copy()
+    $mixed.priorFindings=@(foreach($i in 1..5){New-PhaseFinding $repo $head "previous-$i" 'src/a.ps1' "Prior issue $i." 'blocking' 'open' $resolve})
+    $overflow=Read-PhaseFindings @('CHANGES_REQUESTED','PHASE_FINDINGS_JSON: [{"key":"new-blocker","path":"src/a.ps1","description":"New blocker.","severity":"blocking","state":"open","origin":"independent"}]') $mixed 'CHANGES_REQUESTED' $resolve
+    if($overflow.findings.Count -ne 5 -or 'new-blocker' -cnotin @($overflow.findings.key) -or !$overflow.discovery.capReached -or $overflow.discovery.independentOnly -ne 1){throw 'Mixed finding overflow lost independent blocker or attribution'}
     # Mandatory six-field delivery must still fit the three-ID feedback contract
     # when stale predecessor observations force an otherwise full fact lookup.
     $changedResolve={param($path) if($path -ceq 'src/a.ps1'){'d'*40}elseif($path -ceq 'src/b.ps1'){'e'*40}else{throw 'Unknown path'}}
