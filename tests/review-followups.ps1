@@ -45,6 +45,14 @@ $script:failMove=$false
 $script:comments=0
 function Assert-Repository([string]$Name){if($Name -cne 'fixture/project'){throw 'Unexpected fixture repo'}}
 function Get-Key($Name,$Number){$Name.ToLowerInvariant().Replace('/','!')+"!$Number"}
+$script:initialWriteFailures=0
+function Set-Content([string]$LiteralPath,$Value,$ErrorAction){
+    if($script:initialWriteFailures -gt 0 -and $LiteralPath -match '\.recovery\.'){
+        $script:initialWriteFailures--
+        throw [IO.IOException]::new('Simulated transient staging write failure.')
+    }
+    Microsoft.PowerShell.Management\Set-Content -LiteralPath $LiteralPath -Value $Value -ErrorAction $ErrorAction
+}
 function Move-StateFileWithRetry($From,$To){if($script:failMove){$script:failMove=$false;throw 'Simulated local promotion failure'};[IO.File]::Move($From,$To,$true)}
 function Invoke-Checked($File,$Arguments){
     if($File -cne 'gh'){throw 'Unexpected command'}
@@ -99,8 +107,10 @@ try {
     Publish-ReviewFollowupRecord $race 'fixture/project' $fixture 'implement'
     Assert-True ((Get-Content $race -Raw|ConvertFrom-Json).state -ceq 'superseded') 'Superseded report not marked.'
     $script:actualHead=$head;$script:advanceOnList=$false
+    $script:initialWriteFailures=1
     $script:failMove=$true
     $path=Save-IndependentReviewFollowups 'fixture/project' 1 2 $head $good.warnings $fixture
+    Assert-True ($script:initialWriteFailures -eq 0) 'Initial staging failure was not retried.'
     Assert-True ($path -match '\.recovery\.' -and (Test-Path -LiteralPath $path)) 'Atomic promotion failure lost recoverable record.'
     Publish-ReviewFollowupRecord $path 'fixture/project' $fixture 'implement'
     Assert-True ($script:issues.Count -eq 1 -and 'implement' -notin $script:issues[0].labels -and (Get-Content $path -Raw|ConvertFrom-Json).state -eq 'pending') 'Failed dependency did not preserve pending record or blocked label.'

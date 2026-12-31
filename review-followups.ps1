@@ -5,7 +5,11 @@ function Write-ReviewFollowupRecord([string]$Path,$Record,[switch]$RecoverInitia
     $temp="$Path.$suffix.$PID.$([guid]::NewGuid().ToString('N')).json"
     $written=$false;$preserve=$false
     try {
-        $Record | ConvertTo-Json -Depth 5 -Compress | Set-Content -LiteralPath $temp -ErrorAction Stop
+        $json=ConvertTo-Json -InputObject $Record -Depth 5 -Compress
+        for($attempt=0;$attempt -lt 3;$attempt++){
+            try {Set-Content -LiteralPath $temp -Value $json -ErrorAction Stop;break}
+            catch {if($attempt -eq 2){throw};Start-Sleep -Milliseconds 50}
+        }
         $written=$true
         Move-StateFileWithRetry $temp $Path
         return $Path
