@@ -188,6 +188,14 @@ route is deliberately held for human review for opted-in self-maintenance
 until it has equivalent isolation; ordinary repository conflict handling
 remains unchanged.
 
+### Error-triggered local knowledge pilot
+
+The optional local configuration property `"knowledgePilot": "experiment"` selects a deterministic observe/retrieve cohort for each eligible error triage. `off` (default) disables it; `observe` records matching candidates without loading them, while `retrieve` supplies at most three matching advisory records. No normal successful task preloads the knowledge base. Known error signatures index repository/environment-scoped JSON, and code observations require source commit and matching blob hashes; stale evidence is excluded on the inspected commit.
+
+The agent may return optional bounded local observation/feedback JSON. The dispatcher strips those sections from public handoffs, records found, loaded, used, helpful, harmful, unused and unknown separately, estimates added prompt tokens, captures the actual model turn usage when available, and records elapsed time and triage verdict. A triage verdict is not proof of a completed repair; recovery remains unknown until a matching trusted handoff response can be correlated. The report can also correlate existing repair-attempt token metrics, without treating a completed handoff as a merged PR. Repeatedly harmful records are deprioritized or omitted. All observations and feedback are advisory and cannot weaken security, testing, or review gates. No extra paid calls collect telemetry.
+
+For the local JSON report, run `. ./knowledge.ps1; Get-KnowledgePilotReport (Join-Path $env:LOCALAPPDATA 'IssuePilot/knowledge-v1') (Join-Path $PWD '.readypilot/runs') | ConvertTo-Json -Depth 5`. Compare like error signatures/environments across observe/retrieve cohorts, including usage sample counts and missing measurements; do not infer causal savings without evidence.
+
 ### PR-driven CI selection (opt-in)
 
 Full regression remains the default. Add `ci:targeted` (minimum required groups), `ci:integration`, `ci:implementation-base`, `ci:merge-conflict`, `ci:parallel-review`, `ci:remaining`, or `ci:full-regression` to the pull request, not the issue. The planner reads live PR labels and exact head/base, uses the trusted base's conservative changed-path mapping, and unions requested groups with the minimum. Unknown/shared/security/workflow changes, missing planner, foreign PRs or full-regression requests run all five groups. A documentation-only targeted PR runs the lightweight syntax job. The existing `build` check always requires the selected groups to succeed and rechecks PR identity and labels.
