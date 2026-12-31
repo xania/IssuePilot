@@ -383,7 +383,9 @@ function Read-PhaseFindings([string[]]$Lines,$Trial,[string]$Verdict,[scriptbloc
                 $known=@($prior|Where-Object id -ceq $new.id)
                 if($f.state -ceq 'corrected-pending-verification' -and ($Trial.phase -cne 'implementation' -or !$known.Count -or $Verdict -cne 'COMPLETE')){throw 'Unsubstantiated corrected state'}
                 if($f.state -ceq 'verified-closed' -and ($Trial.phase -cne 'review' -or !$known.Count -or $Verdict -cne 'APPROVED')){throw 'Unsubstantiated verified state'}
-                if($Trial.phase -ceq 'review'){
+                if($Trial.phase -ceq 'implementation' -and $origins.ContainsKey($new.id)){
+                    $new|Add-Member NoteProperty origin $origins[$new.id]
+                } elseif($Trial.phase -ceq 'review'){
                     $origin=if($f.PSObject.Properties['origin'] -and $f.origin -cin 'brief','independent','both','unknown'){$f.origin}else{'unknown'}
                     if($origins.ContainsKey($new.id)){$origin=$origins[$new.id]}
                     elseif($origin -cin 'brief','both' -and (!$Trial.PSObject.Properties['exactReviewBriefDelivered'] -or !$Trial.exactReviewBriefDelivered)){$origin='unknown'}
@@ -474,7 +476,7 @@ function Get-ImplementationReceiptFolder([string]$Root,[string]$Repository,[int]
 function Test-ImplementationReceiptText([string]$Text) {
     $Text.Length -le 240 -and $Text -cmatch '\A[A-Za-z0-9 .,()''_/-]*\z' -and
         # Keep prose about verification, not runnable shell invocations.
-        $Text -notmatch '(?i)\b(?:git|gh|dotnet|pwsh|powershell|cmd|bash|sh|curl|wget|sudo|ssh|scp|rm|del|mv|chmod|chown|docker|kubectl|npm|pnpm|yarn|pip|python|node|terraform|az|rg|grep|echo|cat|ls|cd|mkdir|touch)(?:\.exe)?[ ]+\S|\b(?:Invoke-Expression|Invoke-Command|Invoke-WebRequest|Start-Process|Remove-Item|Set-Content|Get-Content|Add-Content|Copy-Item|Move-Item|New-Item|Stop-Process)\b' -and
+        $Text -notmatch '(?i)\b(?:git|gh|dotnet|pwsh|powershell|cmd|bash|sh|curl|wget|sudo|ssh|scp|rm|del|mv|chmod|chown|docker|kubectl|npm|pnpm|yarn|pip|python|node|terraform|az|rg|grep|echo|cat|ls|cd|mkdir|touch)(?:\.exe)?[ ]+\S|\b(?:Invoke-Expression|Invoke-Command|Invoke-WebRequest|Start-Process|Remove-Item|Set-Content|Get-Content|Add-Content|Copy-Item|Move-Item|New-Item|Stop-Process)\b|\b(?:Add|Approve|Assert|Backup|Block|Build|Clear|Close|Compare|Complete|Compress|Confirm|Connect|Convert|Copy|Debug|Deny|Disable|Disconnect|Dismount|Edit|Enable|Enter|Exit|Expand|Export|Find|Format|Get|Grant|Group|Hide|Import|Initialize|Install|Invoke|Join|Limit|Lock|Measure|Merge|Mount|Move|New|Open|Optimize|Out|Protect|Publish|Push|Read|Receive|Redo|Register|Remove|Rename|Repair|Reset|Resize|Resolve|Restart|Restore|Resume|Revoke|Save|Search|Select|Send|Set|Show|Skip|Sort|Split|Start|Stop|Submit|Suspend|Switch|Sync|Test|Trace|Unblock|Undo|Uninstall|Unlock|Unprotect|Unpublish|Unregister|Update|Use|Wait|Watch|Write)-(?!only\b|driven\b|before\b|after\b|time\b)[A-Za-z][A-Za-z0-9-]*[ ]+\S' -and
         $Text -notmatch '(?i)ghp_|github_pat_|sk-[a-z0-9]{12,}|bearer[ ]+[a-z0-9_-]{16,}|[a-z0-9_-]{40,}|password|secret|api.key|token[ ]'
 }
 function Save-ImplementationReceipt($Trial,[string]$Goal,[string]$AttemptId,[string]$State,[string]$Report='') {

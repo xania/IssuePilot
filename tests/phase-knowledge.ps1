@@ -294,6 +294,9 @@ try {
     $preliminaryTrial=New-PhaseKnowledgeTrial $root ([pscustomobject]@{knowledgePilot='observe'}) $repo $n $head $base 'review' $goal $paths 'preliminary-only-fixture' $resolve 9
     $preliminary=New-PhaseInvocation $preliminaryTrial 'Codex' 'fixture-model' 'preliminary-review'
     $preliminary.launched=$true;Save-PhaseInvocation $root $preliminary;Complete-PhaseInvocation $root $preliminary 'returned' ''
+    $prelaunchTrial=New-PhaseKnowledgeTrial $root ([pscustomobject]@{knowledgePilot='observe'}) $repo $n $head $base 'review' $goal $paths 'prelaunch-paused' $resolve 9
+    $prelaunch=New-PhaseInvocation $prelaunchTrial 'Codex' 'fixture-model' 'independent-review'
+    $prelaunch.launched=$false;Save-PhaseInvocation $root $prelaunch;Complete-PhaseInvocation $root $prelaunch 'paused' ''
     $after=@(Get-KnowledgePilotReport $root|Where-Object {$_.phase -ceq 'review' -and $_.mode -ceq 'observe'})
     if($after.Count -ne 1 -or $after[0].reviewRounds -ne $stats[0].reviewRounds -or $after[0].reviewDiscoveryMissing -ne $stats[0].reviewDiscoveryMissing){throw 'Preliminary review inflated discovery sample population'}
     $mention='Legacy '+[char]96+'PHASE_SUMMARY_JSON'+[char]96+' marker is not valid here.'
@@ -357,7 +360,7 @@ try {
     $capped.priorReviewHistory=[pscustomobject]@{identities=@(foreach($i in 1..64){[pscustomobject]@{id=(Get-KnowledgeHash "historical $i");origin='unknown'}});overflow=$true}
     $uncertain=Read-PhaseKnowledgeOutput @('CHANGES_REQUESTED','PHASE_FINDINGS_JSON: [{"key":"unknown-after-cap","path":"src/a.ps1","description":"Not provably new.","severity":"blocking","state":"open","origin":"independent"}]') $capped $resolve
     if($uncertain.discovery.newTotal -ne 0 -or $uncertain.discovery.uncertainNew -ne 1 -or !$uncertain.reviewHistory.overflow){throw 'Overflow history inflated new findings'}
-    foreach($unsafeText in @('git push origin main','git -C . status','npm test',('One tenant.'+[char]10),'Remove-Item /tmp/file','dotnet test')){
+    foreach($unsafeText in @('git push origin main','git -C . status','npm test',('One tenant.'+[char]10),'Remove-Item /tmp/file','dotnet test','Start-Service Spooler','Clear-Content ./file','start-service Spooler')){
         $unsafeBrief=$phaseOut.summary.PSObject.Copy()
         $unsafeBrief.assumptions=$unsafeText
         if(Read-CompactReviewBrief $unsafeBrief){throw 'Unsafe local brief text accepted'}
