@@ -19,6 +19,8 @@ Assert-True ((ConvertFrom-IndependentReviewReport ("HUMAN_REVIEW
 Hard rule violation.
 "+$line)).verdict -ceq 'HUMAN_REVIEW') 'Hard-rule verdict changed.'
 Assert-Rejected {ConvertFrom-IndependentReviewReport ("APPROVED
+"+($line.Replace('FOLLOW_UPS_JSON','follow_ups_json').Replace('COMPOSITION','CRITICAL')))}
+Assert-Rejected {ConvertFrom-IndependentReviewReport ("APPROVED
 "+($line.Replace('COMPOSITION','CRITICAL')))}
 Assert-Rejected {ConvertFrom-IndependentReviewReport ("APPROVED
 "+($line.Replace('src/File.cs','../secrets.txt')))}
@@ -35,12 +37,15 @@ $fixture=[IO.Directory]::CreateTempSubdirectory('issuepilot-review-followup-fixt
 $head='a'*40
 $script:actualHead=$head
 $script:issues=@()
-$script:dependencies=@()
+$script:dependencies=@('999')
 $script:failDependency=$true
+$script:advanceOnList=$false
+$script:advanceOnCreate=$false
+$script:failMove=$false
 $script:comments=0
 function Assert-Repository([string]$Name){if($Name -cne 'fixture/project'){throw 'Unexpected fixture repo'}}
 function Get-Key($Name,$Number){$Name.ToLowerInvariant().Replace('/','!')+"!$Number"}
-function Move-StateFileWithRetry($From,$To){[IO.File]::Move($From,$To,$true)}
+function Move-StateFileWithRetry($From,$To){if($script:failMove){$script:failMove=$false;throw 'Simulated local promotion failure'};[IO.File]::Move($From,$To,$true)}
 function Invoke-Checked($File,$Arguments){
     if($File -cne 'gh'){throw 'Unexpected command'}
     if($Arguments[0] -ceq 'pr' -and $Arguments[1] -ceq 'view'){
@@ -53,7 +58,7 @@ function Invoke-Checked($File,$Arguments){
 review-followup-pending
 priority-low
 implement"}
-            'repos/fixture/project/issues[?]*' {return (@($script:issues|ForEach-Object {$_|ConvertTo-Json -Compress}) -join "
+            'repos/fixture/project/issues[?]*' {if($script:advanceOnList){$script:actualHead='c'*40};return (@($script:issues|ForEach-Object {$_|ConvertTo-Json -Compress}) -join "
 ")}
             'repos/fixture/project/issues/1' {return '123'}
             'repos/fixture/project/issues/42/dependencies/blocked_by' {return ($script:dependencies -join "
@@ -62,7 +67,7 @@ implement"}
             '--method' {
                 Assert-True ($Arguments[2] -ceq 'POST' -and $Arguments[3] -ceq 'repos/fixture/project/issues/42/dependencies/blocked_by' -and 'issue_id=123' -in $Arguments) 'Wrong dependency.'
                 if($script:failDependency){throw 'Simulated transient API failure'}
-                $script:dependencies=@('1');return '{}'
+                $script:dependencies=@('999','123');return '{}'
             }
         }
     }
@@ -73,10 +78,11 @@ implement"}
                 $body=$Arguments[[Array]::IndexOf($Arguments,'--body')+1]
                 Assert-True ($body -match 'PR #2' -and $body -match 'Depends on\r?\n#1' -and $body.Contains($head)) 'Source identity missing.'
                 $script:issues+= [pscustomobject]@{number=42;body=$body;state='open';login='fixture';labels=@('review-followup','priority-low','review-followup-pending')}
+                if($script:advanceOnCreate){$script:actualHead='e'*40}
                 return 'https://github.com/fixture/project/issues/42'
             }
             'edit' {
-                Assert-True ('1' -in $script:dependencies -and '--remove-label' -in $Arguments -and 'review-followup-pending' -in $Arguments -and 'implement' -in $Arguments) 'Enabled before actual dependency.'
+                Assert-True ('123' -in $script:dependencies -and '--remove-label' -in $Arguments -and 'review-followup-pending' -in $Arguments -and 'implement' -in $Arguments) 'Enabled before actual dependency.'
                 $script:issues[0].labels=@('review-followup','priority-low','implement')
                 return
             }
@@ -86,7 +92,16 @@ implement"}
     throw "Unexpected fixture operation: $($Arguments -join ' ')"
 }
 try {
+    $script:advanceOnList=$true
+    $race=Save-IndependentReviewFollowups 'fixture/project' 1 2 $head $good.warnings $fixture
+    Publish-ReviewFollowupRecord $race 'fixture/project' $fixture 'implement'
+    Assert-True ($script:issues.Count -eq 0) 'Head advanced inside publisher but created a stale follow-up.'
+    Publish-ReviewFollowupRecord $race 'fixture/project' $fixture 'implement'
+    Assert-True ((Get-Content $race -Raw|ConvertFrom-Json).state -ceq 'superseded') 'Superseded report not marked.'
+    $script:actualHead=$head;$script:advanceOnList=$false
+    $script:failMove=$true
     $path=Save-IndependentReviewFollowups 'fixture/project' 1 2 $head $good.warnings $fixture
+    Assert-True ($path -match '\.recovery\.' -and (Test-Path -LiteralPath $path)) 'Atomic promotion failure lost recoverable record.'
     Publish-ReviewFollowupRecord $path 'fixture/project' $fixture 'implement'
     Assert-True ($script:issues.Count -eq 1 -and 'implement' -notin $script:issues[0].labels -and (Get-Content $path -Raw|ConvertFrom-Json).state -eq 'pending') 'Failed dependency did not preserve pending record or blocked label.'
     $script:failDependency=$false
@@ -97,6 +112,12 @@ try {
     $stale=Save-IndependentReviewFollowups 'fixture/project' 1 2 ('b'*40) $good.warnings $fixture
     Publish-ReviewFollowupRecord $stale 'fixture/project' $fixture 'implement'
     Assert-True ((Get-Content $stale -Raw|ConvertFrom-Json).state -eq 'superseded' -and $script:issues.Count -eq 1) 'Stale review published a follow-up.'
+    $script:issues=@();$script:dependencies=@('999');$head='d'*40;$script:actualHead=$head;$script:advanceOnCreate=$true
+    $releaseRace=Save-IndependentReviewFollowups 'fixture/project' 1 2 $head $good.warnings $fixture
+    Publish-ReviewFollowupRecord $releaseRace 'fixture/project' $fixture 'implement'
+    Assert-True ($script:issues.Count -eq 1 -and 'implement' -notin $script:issues[0].labels) 'A concurrent head change released a stale follow-up.'
+    Publish-ReviewFollowupRecord $releaseRace 'fixture/project' $fixture 'implement'
+    Assert-True ((Get-Content $releaseRace -Raw|ConvertFrom-Json).state -ceq 'superseded') 'Release race did not retain superseded evidence.'
     $ast=[Management.Automation.Language.Parser]::ParseFile("$PSScriptRoot/../common.ps1",[ref]$null,[ref]$null)
     $definition=$ast.Find({param($node) $node -is [Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -eq 'Get-JobPriority'},$true)
     . ([scriptblock]::Create($definition.Extent.Text))

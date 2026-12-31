@@ -105,7 +105,7 @@ function ConvertFrom-IndependentReviewReport([string]$Text) {
     $lines=@($Text -split '\r?\n')
     $verdict=$lines[0]
     if ($verdict -cnotin 'APPROVED','CHANGES_REQUESTED','HUMAN_REVIEW') { throw 'Invalid independent review verdict.' }
-    $markers=@(for($i=1;$i -lt $lines.Count;$i++){if($lines[$i].TrimStart() -cmatch '^FOLLOW_UPS_JSON'){ $i }})
+    $markers=@(for($i=1;$i -lt $lines.Count;$i++){if($lines[$i].TrimStart() -match '^FOLLOW_UPS_JSON'){ $i }})
     $warnings=@()
     if ($markers.Count) {
         if ($markers.Count -ne 1) { throw 'Malformed independent review follow-up section.' }
