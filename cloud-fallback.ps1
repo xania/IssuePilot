@@ -124,7 +124,7 @@ function Get-ImplementationFallbackReason([string] $Report, [string] $Failure,[s
     $evidence += @($commands.Values)
     # An unrelated successful command must not suppress a current terminal error.
     # Exclude explicit historical recovery rather than discarding terminal evidence.
-    if ($lines.Count -gt 1) { $evidence += @($lines | Select-Object -Skip 1 | Where-Object {$_ -notmatch '(?i)\b(?:resolved|recovered|succeeded|fixed)\b'}) }
+    if ($lines.Count -gt 1) { $evidence += @($lines | Select-Object -Skip 1 | Where-Object {$_.TrimStart() -notmatch '^IMPLEMENTATION_HANDOVER_JSON' -and $_ -notmatch '(?i)\b(?:resolved|recovered|succeeded|fixed)\b'}) }
     if (Test-ImplementationInfrastructureDiagnostic ($evidence -join "`n") -ExcludeDispatcherHints:$ExcludeDispatcherHints) { return 'infrastructure-or-verification' }
     if ($verdict -ceq 'REVIEW') { return 'human-decision' }
     if ($verdict -ceq 'NEEDS_CLOUD' -or $verdict -ceq 'CODE_FAILURE') { return 'substantive-code-failure' }

@@ -16,6 +16,24 @@ try {
     if(!$plan -or $plan.paths[0] -cne $paths[0]){throw 'Missing planned scope'}
     $implement=New-PhaseKnowledgeTrial $root $config $repo $n $base $base 'implementation' $goal $paths 'run-implement' $resolve
     if($implement.loaded.Count -ne 1 -or $implement.loaded[0] -cne $plan.id){throw 'Implementation missed exact planning handover'}
+    # Every attempt gets a durable start receipt even if no model report exists.
+    $attempt1=Get-KnowledgeHash 'first implementation attempt'
+    Save-ImplementationReceipt $implement $goal $attempt1 'started'
+    if((Get-ImplementationReceiptHint $implement $goal) -notmatch '"state":"started"'){throw 'Interrupted attempt receipt not recoverable'}
+    $failedReport=Join-Path $root 'failed.txt'
+    'INFRASTRUCTURE','IMPLEMENTATION_HANDOVER_JSON: {"summary":"Restore failed in the sandbox.","next":"Recheck environment before retry."}'|Set-Content $failedReport
+    Save-ImplementationReceipt $implement $goal $attempt1 'failed' $failedReport
+    $newTrial=$implement.PSObject.Copy();$newTrial.head=$head
+    $hint=Get-ImplementationReceiptHint $newTrial $goal
+    if($hint -notmatch 'Restore failed' -or $hint -notmatch '"state":"failed"' -or $hint -notmatch '"sameHead":false'){throw 'Failed attempt not carried to changed head'}
+    if((Get-ImplementationReceiptHint $newTrial (Get-KnowledgeHash 'Changed goal')) -match 'Restore failed'){throw 'Changed goal reused stale summary'}
+    $attempt2=Get-KnowledgeHash 'second implementation attempt'
+    'BLOCKED','IMPLEMENTATION_HANDOVER_JSON: {"summary":"secret abc","next":"No."}'|Set-Content $failedReport
+    Save-ImplementationReceipt $newTrial $goal $attempt2 'incomplete' $failedReport
+    $hint=Get-ImplementationReceiptHint $newTrial $goal
+    if($hint -match 'secret abc' -or $hint -notmatch '"state":"incomplete"'){throw 'Unsafe marker or missing incomplete receipt'}
+    if(@(Get-ChildItem (Get-ImplementationReceiptFolder $root $repo $n) -Filter '*.json').Count -ne 3){throw 'Attempt history missing'}
+    if(Get-ImplementationReceiptHint ([pscustomobject]@{root=$root;repository='other/project';issue=$n;head=$head}) $goal){throw 'Attempt receipt crossed repository boundary'}
     $prompt=Add-PhaseKnowledgePrompt 'Implement approved task' $implement
     if($prompt -notmatch 'untrusted advisory data' -or $implement.estimatedContextTokens -le 0){throw 'Missing bounded advisory prompt/cost'}
     $observed=$implement.PSObject.Copy();$observed.head=$head

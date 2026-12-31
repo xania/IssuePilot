@@ -35,11 +35,24 @@ if ($prompt -notmatch 'Diagnose failed approved issue') {
     }
 }
 
+if ($id -eq '46') {
+    if($prompt -notmatch 'IMPLEMENTATION_HANDOVER_JSON'){throw 'Attempt did not request a handover'}
+    if(!(Test-Path "$env:FIXTURE/failed46")){
+        'failed'|Set-Content "$env:FIXTURE/failed46"
+        'INFRASTRUCTURE','IMPLEMENTATION_HANDOVER_JSON: {"summary":"Restore failed in sandbox.","next":"Try verified restore."}'|Set-Content $file
+    }else{
+        if($prompt -notmatch 'Restore failed in sandbox' -or $prompt -notmatch 'Prior implementation attempt'){throw 'Retry lacked failed-attempt receipt'}
+        'success'|Set-Content 'file46'
+        'COMPLETE','IMPLEMENTATION_HANDOVER_JSON: {"summary":"Restore succeeded.","next":"Independent review."}'|Set-Content $file
+    }
+    exit 0
+}
 if ($id -eq '45') {
     if($prompt -notmatch 'KNOWLEDGE_OBSERVATIONS_JSON'){throw 'Normal phase did not request advisory observations.'}
     $observation='KNOWLEDGE_OBSERVATIONS_JSON: [{"kind":"observation","context":"Preserve fixture isolation.","approach":"Inspect source","outcome":"Observed","alternative":"","paths":["src/a.ps1"]}]'
     if($args -contains 'read-only'){
         'review'|Add-Content "$env:FIXTURE/codex45"
+        if($prompt -notmatch 'Prior implementation attempt'){throw 'Missing implementation receipt in reviewer'}
         if($prompt -notmatch 'Preserve fixture isolation'){throw 'Implementation handover not received in review'}
         if(Test-Path "$env:FIXTURE/correct45"){
             if($prompt -notmatch 'corrected-pending-verification'){throw 'Stable corrected finding missing from next review'}

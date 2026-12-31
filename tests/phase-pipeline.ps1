@@ -65,6 +65,15 @@ try {
     if(@(Get-Content "$dir/codex45").Count -ne 4 -or @(Get-Content "$dir/public-review45").Count -ne 2){throw 'Unexpected extra model or public review calls'}
     $trials=@(Get-ChildItem (Join-Path $kb 'trials') -File -Filter '*.json'|ForEach-Object {Get-Content $_.FullName -Raw|ConvertFrom-Json}|Where-Object issue -eq 45)
     if($trials.Count -ne 4 -or @($trials|Where-Object {$_.actualModelUsage.input -ne 200}).Count){throw 'Ordinary usage samples missing'}
+    # Exercise a real failed dispatcher attempt and a fresh retry for that issue.
+    'implement'|Set-Content "$dir/46"
+    & $dispatcher -Mode Implement -ConfigPath "$dir/config.json" -Repo fixture/project -IssueNumber 46
+    if((Get-Content "$dir/46") -cne 'error'){throw 'Expected first implementation failure'}
+    'implement'|Set-Content "$dir/46"
+    & $dispatcher -Mode Implement -ConfigPath "$dir/config.json" -Repo fixture/project -IssueNumber 46
+    if($LASTEXITCODE -or (Get-Content "$dir/46") -cne 'agent-review'){throw 'Failed attempt handover retry failed'}
+    $attemptFiles=@(Get-ChildItem (Join-Path $kb 'implementation-attempts') -Recurse -File -Filter '*.json' | Where-Object Name -ne 'latest.json' |ForEach-Object {Get-Content $_.FullName -Raw|ConvertFrom-Json}|Where-Object issue -eq 46)
+    if($attemptFiles.Count -ne 2 -or @($attemptFiles|Where-Object state -eq 'incomplete').Count -ne 1 -or @($attemptFiles|Where-Object state -eq 'published').Count -ne 1){throw 'Attempt outcomes not preserved independently'}
     'PASS: real dispatcher ordinary phase handover and exact-head review correction without extra model calls'
 
 } finally { Pop-Location }

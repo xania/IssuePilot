@@ -31,11 +31,27 @@ $workflowSlot=$null
 $selfMaintenanceRoot=$null
 $implementationPhaseTrial=$null
 $implementationPhaseFinished=$false
+$script:latestImplementationReceipt=$null
 
 function Test-Cancellation {
     if (Test-Path -LiteralPath $cancel) { throw 'Cancellation requested.' }
 }
 function Invoke-Codex($Settings,$PromptText,$Sandbox,$OutputFile) {
+    $trial=Get-Variable -Name implementationPhaseTrial -ValueOnly -ErrorAction SilentlyContinue
+    $attemptId=$null
+    if($trial -and $Sandbox -ceq 'workspace-write' -and $stage -cin 'implementation','implementation cloud fallback'){
+        $attemptId=Get-KnowledgeHash "$($trial.id)|$([guid]::NewGuid().ToString('N'))"
+        $script:latestImplementationReceipt=@{trial=$trial;goal=$phaseGoal;id=$attemptId;report=$OutputFile}
+        try{
+            $hint=Get-ImplementationReceiptHint $trial $phaseGoal
+            if($hint){Register-ImplementationReceiptHint $trial $hint; $PromptText += [Environment]::NewLine+$hint+[Environment]::NewLine+'Optionally report KNOWLEDGE_FEEDBACK_JSON for the prior attempt receipt ID, used and effect.'; $trial.estimatedContextTokens += [int][Math]::Ceiling(($hint.Length+95)/4.0)}
+            $PromptText += [Environment]::NewLine+'For EVERY outcome, including failure or REVIEW, append exactly one IMPLEMENTATION_HANDOVER_JSON: object with summary and next (short ASCII descriptions, no secrets, commands or raw logs). Keep the status first. This local-only marker is advisory and must not be included in public clarification text.'
+            Save-ImplementationReceipt $trial $phaseGoal $attemptId 'started'
+        }catch{Write-Warning 'Could not persist implementation attempt start.'}
+    }
+    $receiptState='failed'
+    try {
+
     Test-Cancellation
     $authorization=Get-Variable -Name agentCheckoutAuthorization -ValueOnly -ErrorAction SilentlyContinue
     $protected=($Sandbox -eq 'workspace-write' -and $selfMaintenanceRoot)
@@ -64,6 +80,19 @@ function Invoke-Codex($Settings,$PromptText,$Sandbox,$OutputFile) {
         if ($worktree) {Assert-AgentWorktreeSubmodules $worktree $cfg $authorization}
         if (!$prelaunchQuotaPause) {
             Assert-SelfMaintenanceAttemptResult $selfMaintenanceRoot $Sandbox $OutputFile $failureDiagnostic
+        }
+    }
+
+        $receiptState='returned'
+    }catch{
+        if($attemptId){
+            if(Test-UsagePauseError $_){$receiptState='paused'}
+            elseif(Test-Path -LiteralPath $cancel){$receiptState='cancelled'}
+        }
+        throw
+    }finally{
+        if($attemptId){
+            try{Save-ImplementationReceipt $trial $phaseGoal $attemptId $receiptState $OutputFile}catch{Write-Warning 'Could not persist implementation attempt result.'}
         }
     }
 }
@@ -528,7 +557,7 @@ try {
         Test-Cancellation
         if ($outcome -eq 'REVIEW') {
             $questionLines=@(Get-Content -LiteralPath $report | Select-Object -Skip 1)
-            if($implementationPhaseTrial){$questionLines=@($questionLines|Where-Object {$_.TrimStart() -notmatch '^(KNOWLEDGE_(FEEDBACK|OBSERVATIONS)_JSON|PHASE_FINDINGS_JSON)'})}
+            if($implementationPhaseTrial){$questionLines=@($questionLines|Where-Object {$_.TrimStart() -notmatch '^(KNOWLEDGE_(FEEDBACK|OBSERVATIONS)_JSON|PHASE_FINDINGS_JSON|IMPLEMENTATION_HANDOVER_JSON)'})}
             $question = $questionLines -join [Environment]::NewLine
             if (!$question.Trim()) { $question = 'Human clarification needed. Please check the issue specification.' }
             Complete-AgentHandoffs 'blocked'
@@ -765,6 +794,13 @@ try {
             Write-LocalCleanupWarning "Could not clear the issue marker: $_"
         }
     } finally {
+        if($script:latestImplementationReceipt){
+            try{
+                $r=$script:latestImplementationReceipt
+                $receiptState=if($implementationFinalized){'published'}elseif($stage -ceq 'paused'){'paused'}elseif(Test-Path -LiteralPath $cancel){'cancelled'}elseif($outcome -ceq 'REVIEW'){'human-review'}else{'incomplete'}
+                Save-ImplementationReceipt $r.trial $r.goal $r.id $receiptState $r.report
+            }catch{Write-Warning 'Could not persist final implementation receipt.'}
+        }
         if($implementationPhaseTrial -and !$implementationPhaseFinished){
             try {
                 $phaseReport=Get-Variable -Name report -ValueOnly -ErrorAction SilentlyContinue
