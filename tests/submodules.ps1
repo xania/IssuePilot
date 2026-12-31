@@ -71,6 +71,22 @@ try {
     $null=G @('-C',$source,'worktree','add','--detach',$tree,$old)
     $null=G @('-C',$source,'config','--remove-section','submodule.modules/vendor')
 
+    # Windows PowerShell background jobs supply a remoting stdin pipe. The
+    # production ls-files runner must close it and preserve NUL-separated pins.
+    if($IsWindows){
+        $job=Start-Job -ScriptBlock {
+            param($scriptRoot,$target,$logPath)
+            $ErrorActionPreference='Stop'
+            $script:LogFile=$logPath
+            . (Join-Path $scriptRoot 'submodules.ps1')
+            Get-SubmodulePins @('-C',$target)
+        } -ArgumentList (Split-Path -Parent $PSScriptRoot),$tree,(Join-Path $root 'background-index.log')
+        try {
+            if(!(Wait-Job -Job $job -Timeout 100)){Stop-Job -Job $job;throw 'Background gitlink inspection timed out'}
+            $pins=@(Receive-Job -Job $job -ErrorAction Stop)
+            if($job.State -ne 'Completed' -or $pins.Count -ne 1 -or $pins[0].Commit -cne $oldPin -or $pins[0].Path -cne 'modules/vendor'){throw 'Background Git index lost its pin'}
+        } finally {Remove-Job -Job $job -Force}
+    }
     $sources=@($module,$leaf)
     $configPolicy=[pscustomobject]@{fixtureUrls=$sources}
     $config=Get-Content (Join-Path $source '.git/config') -Raw
