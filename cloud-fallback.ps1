@@ -150,12 +150,45 @@ function Test-SelfMaintenanceSuccessfulCommandDiagnostic([string]$Output) {
     }
     return $false
 }
+# Only explicitly recognized read-only searches may prove a transcript line
+# is a source citation. Never trust a substring or command-supplied file data.
+function Get-SelfMaintenanceNumberedSearchPaths([string]$Command) {
+    $scriptText=$Command
+    if($Command -match '\A\s*"[^"\r\n]*[\\/]pwsh\.exe"\s+-Command\s+"([^"\r\n]+)"\s*\z'){$scriptText=$Matches[1]}
+    $paths=@()
+    foreach($part in $scriptText.Split(';')){
+        $part=$part.Trim()
+        if($part -cmatch '\Arg -n ''[^''\r\n;]+'' ([A-Za-z0-9_./-]+(?: [A-Za-z0-9_./-]+)*)\z'){
+            $files=$Matches[1].Split(' ')
+            if(@($files|Where-Object {$_ -match '(^|/)\.{1,2}(/|$)|^[-/]' }).Count){return}
+            $paths+=@($files)
+        } elseif($part -cnotin 'git rev-parse --show-toplevel','Get-ChildItem -Path skills -Name'){return}
+    }
+    $paths
+}
+function Test-TrustedFixtureCitation([string]$Line,[string[]]$SearchPaths,[string]$Installation) {
+    if($Line -cnotmatch '\A(tests/[A-Za-z0-9_-]+\.ps1):([1-9][0-9]{0,4}):(.*)\z'){return $false}
+    $relative=$Matches[1];$number=[int]$Matches[2];$source=$Matches[3]
+    if($relative -cnotin $SearchPaths -or $number -gt 10000){return $false}
+    try {
+        # Read the trusted installed source, not the agent's mutable worktree.
+        # A changed or nonexistent candidate fixture cannot excuse a denial.
+        $dir=Get-Item -LiteralPath (Join-Path $Installation 'tests') -Force -ErrorAction Stop
+        $file=Get-Item -LiteralPath (Join-Path $Installation $relative) -Force -ErrorAction Stop
+        foreach($entry in @($dir,$file)){
+            if($entry.LinkType -or ($entry.Attributes -band [IO.FileAttributes]::ReparsePoint)){return $false}
+        }
+        if(!$dir.PSIsContainer -or $file.PSIsContainer -or $file.Length -gt 1048576){return $false}
+        $lines=@(Get-Content -LiteralPath $file.FullName -TotalCount $number -ErrorAction Stop)
+        $lines.Count -eq $number -and $lines[-1] -ceq $source
+    } catch {return $false}
+}
 function Test-SelfMaintenanceEvidence([string]$Report,[string]$Failure) {
     if (Test-SelfMaintenanceDenial $Failure) {return $true}
     # A line emitted by a successful numbered source search can be repeated on
     # the CLI transcript stream. Only defer exact fixture-source citations;
     # standalone stderr denials, report denials and failed commands stay hard.
-    $fixtureCitation='^tests/[A-Za-z0-9_. /-]+\.ps1:[1-9][0-9]*:\s+.+$'
+    $fixtureCitation='^tests/[A-Za-z0-9_-]+\.ps1:[1-9][0-9]{0,4}:\s+.+$'
     $stderrCitations=[Collections.Generic.List[string]]::new()
     $matchedSource=[Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
     foreach ($path in @($Report,"$Report.stderr")) {
@@ -234,9 +267,12 @@ function Test-SelfMaintenanceEvidence([string]$Report,[string]$Failure) {
             # Only a diagnostic in native error-record format, not mere
             # mention of an error/exception in source, counts on this route.
             if (Test-SelfMaintenanceSuccessfulCommandDiagnostic $item.aggregated_output) {return $true}
-            if($item.command -match '\brg\s+-n\b'){
+            $searchPaths=@(Get-SelfMaintenanceNumberedSearchPaths $item.command)
+            if($searchPaths.Count){
                 foreach($sourceLine in ($item.aggregated_output -split '\r?\n')){
-                    if($sourceLine -cmatch $fixtureCitation -and $sourceLine -notmatch '(^|/)\.\.(?:/|:)'){$null=$matchedSource.Add($sourceLine)}
+                    if($sourceLine -cmatch $fixtureCitation -and (Test-TrustedFixtureCitation $sourceLine $searchPaths $PSScriptRoot)){
+                        $null=$matchedSource.Add($sourceLine)
+                    }
                 }
             }
         }
