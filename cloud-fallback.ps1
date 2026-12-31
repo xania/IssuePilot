@@ -152,12 +152,21 @@ function Test-SelfMaintenanceSuccessfulCommandDiagnostic([string]$Output) {
 }
 function Test-SelfMaintenanceEvidence([string]$Report,[string]$Failure) {
     if (Test-SelfMaintenanceDenial $Failure) {return $true}
+    # A line emitted by a successful numbered source search can be repeated on
+    # the CLI transcript stream. Only defer exact fixture-source citations;
+    # standalone stderr denials, report denials and failed commands stay hard.
+    $fixtureCitation='^tests/[A-Za-z0-9_. /-]+\.ps1:[1-9][0-9]*:\s+.+$'
+    $stderrCitations=[Collections.Generic.List[string]]::new()
+    $matchedSource=[Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
     foreach ($path in @($Report,"$Report.stderr")) {
         if ($path -and (Test-Path -LiteralPath $path)) {
             $lines=@(Get-Content -LiteralPath $path -ErrorAction Stop)
             if($path -ceq $Report){$lines=@(Get-PublicPhaseReport $lines -Review)}
             foreach ($line in $lines) {
-                if ((Test-SelfMaintenanceDenial $line) -or $line -ceq 'INFRASTRUCTURE') {return $true}
+                if ((Test-SelfMaintenanceDenial $line) -or $line -ceq 'INFRASTRUCTURE') {
+                    if($path -ceq "$Report.stderr" -and $line -cmatch $fixtureCitation -and $line -notmatch '(^|/)\.\.(?:/|:)'){$stderrCitations.Add($line);continue}
+                    return $true
+                }
             }
         }
     }
@@ -225,10 +234,16 @@ function Test-SelfMaintenanceEvidence([string]$Report,[string]$Failure) {
             # Only a diagnostic in native error-record format, not mere
             # mention of an error/exception in source, counts on this route.
             if (Test-SelfMaintenanceSuccessfulCommandDiagnostic $item.aggregated_output) {return $true}
+            if($item.command -match '\brg\s+-n\b'){
+                foreach($sourceLine in ($item.aggregated_output -split '\r?\n')){
+                    if($sourceLine -cmatch $fixtureCitation -and $sourceLine -notmatch '(^|/)\.\.(?:/|:)'){$null=$matchedSource.Add($sourceLine)}
+                }
+            }
         }
     }
     if (!$seenEvent -or $pending.Count -or ($Failure -and $turnState -ceq 'none')) {throw 'Empty evidence, unstarted attempt or unmatched command start'}
     if (!$Failure -and $turnState -cne 'completed') {throw 'Agent returned without a completed turn'}
+    foreach($citation in $stderrCitations){if(!$matchedSource.Contains($citation)){return $true}}
     return $false
 }
 function Assert-SelfMaintenanceAttemptResult([string]$VerifiedRoot,[string]$Sandbox,[string]$Report,[string]$Failure='') {

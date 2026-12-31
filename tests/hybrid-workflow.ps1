@@ -391,6 +391,24 @@ try {
     'NU1301'|Set-Content "$report.stderr"
     if(!(Test-ImplementationVerificationBlocked $report) -or !(Test-SelfMaintenanceEvidence $report '')){throw 'Real stderr diagnostic was suppressed'}
     Remove-Item -LiteralPath "$report.stderr"
+    # A successful rg -n source citation is duplicated in CLI stderr; the
+    # actual reported denial fixture is not a runtime denial.
+    $citation="tests/hybrid-workflow.ps1:154:    Fixture says MXC denied the worker write."
+    $startItem=@{type='command_execution';id='rg-fixture';command='rg -n MXC tests'}
+    $completeItem=@{type='command_execution';id='rg-fixture';command='rg -n MXC tests';exit_code=0;aggregated_output=$citation}
+    $events=@(@{type='turn.started'},@{type='item.started';item=$startItem},@{type='item.completed';item=$completeItem},@{type='turn.completed'})
+    @($events|ForEach-Object {ConvertTo-Json -InputObject $_ -Depth 5 -Compress})|Set-Content "$report.jsonl"
+    $citation,$citation|Set-Content "$report.stderr"
+    if(Test-SelfMaintenanceEvidence $report ''){throw 'Correlated successful fixture-source citation incorrectly blocked self-maintenance'}
+    ($citation+' different')|Set-Content "$report.stderr"
+    if(!(Test-SelfMaintenanceEvidence $report '')){throw 'Unmatched stderr citation was suppressed'}
+    $citation,'Access is denied.'|Set-Content "$report.stderr"
+    if(!(Test-SelfMaintenanceEvidence $report '')){throw 'Real stderr denial was suppressed by a correlated citation'}
+    $citation|Set-Content "$report.stderr"
+    $completeItem.exit_code=1
+    @($events|ForEach-Object {ConvertTo-Json -InputObject $_ -Depth 5 -Compress})|Set-Content "$report.jsonl"
+    if(!(Test-SelfMaintenanceEvidence $report '')){throw 'Failed command incorrectly excused stderr denial'}
+    Remove-Item -LiteralPath "$report.stderr"
     $cfg.codex.fallback.model=$null
     Reset-Test 'recover';'pending' | Set-Content $cloudFallbackMarker; . $implementation
     if (($calls -join ',') -ne 'Codex/workspace-write') {throw 'Recovered fallback repeated local model'}
