@@ -17,7 +17,7 @@ function Get-PhaseEnvironment {
     "$([Environment]::OSVersion.Platform)-$([Environment]::OSVersion.Version)-pwsh$($PSVersionTable.PSVersion)"
 }
 function Read-PhaseKnowledgeOutput([string[]]$Lines,$Trial,[scriptblock]$ResolveBlob) {
-    if(!$Trial){return [pscustomobject]@{lines=$Lines;feedback=@();records=@();findings=@();summary=$null;discovery=$null}}
+    if(!$Trial){return [pscustomobject]@{lines=$Lines;feedback=@();records=@();findings=@();summary=$null;discovery=$null;reviewHistory=$null}}
     $feedback=Read-KnowledgeFeedback $Lines @($Trial.loaded)
     $observation=Read-KnowledgeObservations $feedback.lines $Trial $ResolveBlob
     $finding=Read-PhaseFindings $observation.lines $Trial ([string]$Lines[0]) $ResolveBlob
@@ -33,7 +33,7 @@ function Read-PhaseKnowledgeOutput([string[]]$Lines,$Trial,[scriptblock]$Resolve
         $receipt=Read-ImplementationHandoverEnvelope $Lines
         if($receipt -and $receipt.reviewBrief){$summary=$receipt.reviewBrief}
     }
-    [pscustomobject]@{lines=$finding.lines;feedback=$feedback.feedback;records=$observation.records;findings=$finding.findings;summary=$summary;discovery=$finding.discovery}
+    [pscustomobject]@{lines=$finding.lines;feedback=$feedback.feedback;records=$observation.records;findings=$finding.findings;summary=$summary;discovery=$finding.discovery;reviewHistory=$finding.reviewHistory}
 }
 function Read-ImplementationHandoverEnvelope([string[]]$Lines) {
     $markers=@($Lines|Where-Object {$_.TrimStart() -match '^IMPLEMENTATION_HANDOVER_JSON'})
@@ -109,7 +109,7 @@ function Save-PhaseObservations([string]$Root,$Records) {
         }
     }
 }
-function Save-PhaseHandover([string]$Root,[string]$Repository,[int]$Issue,[string]$Head,[string]$Base,[string]$Phase,[string]$GoalHash,[string[]]$Paths,$Records,[int]$Pull,[string]$Outcome,$Findings=@(),$Summary=$null,[string]$Verification='unavailable') {
+function Save-PhaseHandover([string]$Root,[string]$Repository,[int]$Issue,[string]$Head,[string]$Base,[string]$Phase,[string]$GoalHash,[string[]]$Paths,$Records,[int]$Pull,[string]$Outcome,$Findings=@(),$Summary=$null,[string]$Verification='unavailable',$ReviewHistory=$null) {
     $path=Get-PhaseHandoverPath $Root $Repository $Issue $Head $Base $Phase $Pull
     if($GoalHash -cnotmatch '^[a-f0-9]{64}$' -or $Pull -lt 0 -or $Outcome -cnotin 'planned','published','APPROVED','CHANGES_REQUESTED','HUMAN_REVIEW'){throw 'Invalid phase handover metadata'}
     $safePaths=@(foreach($p in @($Paths|Sort-Object -CaseSensitive -Unique|Select-Object -First 30)){
@@ -129,6 +129,10 @@ function Save-PhaseHandover([string]$Root,[string]$Repository,[int]$Issue,[strin
         observations=$safeRecords;findings=@($Findings|Select-Object -First 5)
         agentSummary=if(Test-PhaseSummary $Summary){$Summary}else{$null}
     }
+    if($Phase -ceq 'review' -and $ReviewHistory){
+        if(!(Test-PhaseReviewHistory $ReviewHistory)){throw 'Invalid review identity history'}
+        $record['reviewHistory']=$ReviewHistory
+    }
     Write-PhaseHandoverAtomic $path $record
     # The trusted worker owns this issue. Prune only completed receipts in
     # this PR and phase; the current write remains available through retries.
@@ -139,11 +143,24 @@ function Save-PhaseHandover([string]$Root,[string]$Repository,[int]$Issue,[strin
         Select-Object -Skip 7
     foreach($old in $older){Remove-Item -LiteralPath $old.FullName -ErrorAction SilentlyContinue}
 }
+function Test-PhaseReviewHistory($History) {
+    if(!$History -or $History -is [array] -or $History -isnot [pscustomobject] -or
+        @($History.PSObject.Properties).Count -ne 2 -or !$History.PSObject.Properties['identities'] -or !$History.PSObject.Properties['overflow'] -or
+        $History.identities -isnot [array] -or $History.identities.Count -gt 64 -or $History.overflow -isnot [bool]){return $false}
+    $seen=[Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
+    foreach($entry in $History.identities){
+        if(!$entry -or $entry -is [array] -or $entry -isnot [pscustomobject] -or @($entry.PSObject.Properties).Count -ne 2 -or
+            !$entry.PSObject.Properties['id'] -or !$entry.PSObject.Properties['origin'] -or $entry.id -isnot [string] -or
+            $entry.id -cnotmatch '\A[a-f0-9]{64}\z' -or $entry.origin -isnot [string] -or
+            $entry.origin -cnotin 'brief','independent','both','unknown' -or !$seen.Add($entry.id)){return $false}
+    }
+    return $true
+}
 function Read-PhaseHandover([string]$Root,[string]$Repository,[int]$Issue,[string]$Head,[string]$Base,[string]$Phase,[string]$GoalHash,[int]$Pull) {
     try {
         if($GoalHash -cnotmatch '\A[a-f0-9]{64}\z'){return}
         $path=Get-PhaseHandoverPath $Root $Repository $Issue $Head $Base $Phase $Pull
-        if(!(Test-Path -LiteralPath $path) -or (Get-Item -LiteralPath $path).Length -gt 16384){return}
+        if(!(Test-Path -LiteralPath $path) -or (Get-Item -LiteralPath $path).Length -gt 32768){return}
         $r=ConvertFrom-UniquePhaseJson (Get-Content -LiteralPath $path -Raw)
         if($r -is [array] -or $r -isnot [pscustomobject]){return}
         foreach($name in 'id','repository','head','base','phase','goalHash','verification','outcome'){
@@ -193,6 +210,7 @@ function Read-PhaseHandover([string]$Root,[string]$Repository,[int]$Issue,[strin
             $check=New-KnowledgeRecord $o.repository $o.signature $o.environment $o.sourceCommit $o.sourceIssue $o.kind $o.context @($o.paths) $o.approach $o.outcome $o.alternative
             if($check.id -cne $o.id){return}
         }
+        if($r.PSObject.Properties['reviewHistory'] -and ($Phase -cne 'review' -or !(Test-PhaseReviewHistory $r.reviewHistory))){return}
         $r
     } catch {return}
 }
@@ -210,6 +228,7 @@ function New-PhaseKnowledgeTrial([string]$Root,$Config,[string]$Repository,[int]
     # A repeated review of the same exact candidate must not rediscover a
     # finding already reported in its preceding independent review.
     $priorReview=if($Phase -ceq 'review'){Read-PhaseHandover $Root $Repository $Issue $Head $Base 'review' $GoalHash $Pull}
+    $priorReviewHistory=if($priorReview -and $priorReview.PSObject.Properties['reviewHistory']){$priorReview.reviewHistory}
     $knownIds=[Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
     # Prefer the most recent current-candidate review lifecycle over the
     # implementation predecessor, but preserve validated identities from both.
@@ -271,7 +290,7 @@ function New-PhaseKnowledgeTrial([string]$Root,$Config,[string]$Repository,[int]
     if($reviewBriefId){if($reviewBriefId -cnotin $ids){$ids=@($reviewBriefId)+$ids};if($reviewBriefId -cnotin $selected){$selected=@($reviewBriefId)+$selected}}
     $clock.Stop()
     $json=if($hints.Count){ConvertTo-Json -InputObject @($hints) -Depth 7 -Compress}else{''}
-    [pscustomobject]@{root=$Root;repository=$Repository;issue=$Issue;pr=$Pull;head=$Head;base=$Base;phase=$Phase;goalHash=$GoalHash;signature='CODE_CONTEXT';environment=$environment;id=(Get-KnowledgeHash "$RunId|$Repository|$Issue|$Pull|$Head|$Base|$Phase");mode=$mode;deliveryConfirmed=$false;priorFindings=$priorFindings;runId=(Split-Path $RunId -Leaf);recoveryQueued=$false;handoffCommentId=0;returned=$ids;loaded=$selected;hints=$json;reviewBrief=$reviewBrief;reviewBriefId=$reviewBriefId;exactReviewBriefDelivered=$false;contextBytes=0;estimatedContextTokens=0;lookupMs=$clock.ElapsedMilliseconds;timer=[Diagnostics.Stopwatch]::StartNew()}
+    [pscustomobject]@{root=$Root;repository=$Repository;issue=$Issue;pr=$Pull;head=$Head;base=$Base;phase=$Phase;goalHash=$GoalHash;signature='CODE_CONTEXT';environment=$environment;id=(Get-KnowledgeHash "$RunId|$Repository|$Issue|$Pull|$Head|$Base|$Phase");mode=$mode;deliveryConfirmed=$false;priorFindings=$priorFindings;priorReviewHistory=$priorReviewHistory;runId=(Split-Path $RunId -Leaf);recoveryQueued=$false;handoffCommentId=0;returned=$ids;loaded=$selected;hints=$json;reviewBrief=$reviewBrief;reviewBriefId=$reviewBriefId;exactReviewBriefDelivered=$false;contextBytes=0;estimatedContextTokens=0;lookupMs=$clock.ElapsedMilliseconds;timer=[Diagnostics.Stopwatch]::StartNew()}
 }
 function Add-PhaseKnowledgePrompt([string]$Prompt,$Trial) {
     if(!$Trial){return $Prompt}
@@ -322,14 +341,27 @@ function Read-PhaseFindings([string[]]$Lines,$Trial,[string]$Verdict,[scriptbloc
     $markers=@($Lines|Where-Object {$_.TrimStart() -match '^PHASE_FINDINGS_JSON'})
     $body=@($Lines|Where-Object {$_.TrimStart() -notmatch '^PHASE_FINDINGS_JSON'})
     $prior=if($Trial.PSObject.Properties['priorFindings']){@($Trial.priorFindings)}else{@()}
-    $findings=@();$discovery=$null
+    $findings=@();$discovery=$null;$history=$null
+    $origins=[Collections.Generic.Dictionary[string,string]]::new([StringComparer]::Ordinal)
+    $previousHistory=if($Trial.PSObject.Properties['priorReviewHistory']){$Trial.priorReviewHistory}
+    $previousOverflow=[bool]($previousHistory -and $previousHistory.overflow)
+    if($previousHistory -and (Test-PhaseReviewHistory $previousHistory)){
+        foreach($identity in $previousHistory.identities){$origins.Add($identity.id,$identity.origin)}
+    }
     foreach($p in $prior){
         # Prior verification is not approval of a new head. Keep the identity,
         # but reopen the finding until the current reviewer verifies it.
         try{
             $state=if($p.state -ceq 'verified-closed' -and $p.head -ceq $Trial.head){'verified-closed'}else{'open'}
             $finding=New-PhaseFinding $Trial.repository $Trial.head $p.key $p.path $p.description $p.severity $state $ResolveBlob
-            if($finding.id -ceq $p.id){$findings+=@($finding)}
+            if($finding.id -ceq $p.id){
+                $origin=if($origins.ContainsKey($finding.id)){$origins[$finding.id]}
+                    elseif($p.PSObject.Properties['origin'] -and $p.origin -cin 'brief','independent','both','unknown'){$p.origin}
+                    else{'unknown'}
+                if(!$origins.ContainsKey($finding.id)){$origins.Add($finding.id,$origin)}
+                if($Trial.phase -ceq 'review' -or $p.PSObject.Properties['origin']){$finding|Add-Member NoteProperty origin $origin}
+                $findings+=@($finding)
+            }
         }catch{}
     }
     if($markers.Count -eq 1 -and $markers[0] -cmatch '^PHASE_FINDINGS_JSON: (.{1,3000})$'){
@@ -353,7 +385,8 @@ function Read-PhaseFindings([string[]]$Lines,$Trial,[string]$Verdict,[scriptbloc
                 if($f.state -ceq 'verified-closed' -and ($Trial.phase -cne 'review' -or !$known.Count -or $Verdict -cne 'APPROVED')){throw 'Unsubstantiated verified state'}
                 if($Trial.phase -ceq 'review'){
                     $origin=if($f.PSObject.Properties['origin'] -and $f.origin -cin 'brief','independent','both','unknown'){$f.origin}else{'unknown'}
-                    if($origin -cin 'brief','both' -and (!$Trial.PSObject.Properties['exactReviewBriefDelivered'] -or !$Trial.exactReviewBriefDelivered)){$origin='unknown'}
+                    if($origins.ContainsKey($new.id)){$origin=$origins[$new.id]}
+                    elseif($origin -cin 'brief','both' -and (!$Trial.PSObject.Properties['exactReviewBriefDelivered'] -or !$Trial.exactReviewBriefDelivered)){$origin='unknown'}
                     $new|Add-Member NoteProperty origin $origin
                 }
                 $new
@@ -363,12 +396,23 @@ function Read-PhaseFindings([string[]]$Lines,$Trial,[string]$Verdict,[scriptbloc
             # Give newly reported findings room before the carried lifecycle; flag any omitted entries.
             $findings=$accepted+$carried
             if($Trial.phase -ceq 'review'){
-                $fresh=@($accepted|Where-Object {$_.id -cnotin @($prior|ForEach-Object {$_.id}) -and $_.state -ceq 'open'})
-                $discovery=[pscustomobject]@{briefAvailable=([bool]($Trial.PSObject.Properties['exactReviewBriefDelivered'] -and $Trial.exactReviewBriefDelivered));newTotal=$fresh.Count;briefOnly=@($fresh|Where-Object origin -ceq 'brief').Count;independentOnly=@($fresh|Where-Object origin -ceq 'independent').Count;both=@($fresh|Where-Object origin -ceq 'both').Count;unknown=@($fresh|Where-Object origin -ceq 'unknown').Count;blocking=@($fresh|Where-Object severity -ceq 'blocking').Count;reportedOmitted=$reportedOmitted;retentionOverflow=[Math]::Max(0,$findings.Count-5);capReached=($reportedOmitted -gt 0 -or $findings.Count -gt 5)}
+                $unseen=@($accepted|Where-Object {!$origins.ContainsKey($_.id) -and $_.state -ceq 'open'})
+                $fresh=@(if(!$previousOverflow){$unseen})
+                foreach($candidate in $unseen){$origins.Add($candidate.id,$candidate.origin)}
+                # Retain identities independently from the five displayed
+                # lifecycle findings. At the history cap, report uncertain
+                # new identities rather than counting possible duplicates.
+                $identityOverflow=$previousOverflow -or $origins.Count -gt 64
+                $identities=@(foreach($id in @($origins.Keys|Sort-Object -CaseSensitive|Select-Object -First 64)){
+                    [pscustomobject]@{id=$id;origin=$origins[$id]}
+                })
+                $history=[pscustomobject]@{identities=$identities;overflow=$identityOverflow}
+                $discovery=[pscustomobject]@{briefAvailable=([bool]($Trial.PSObject.Properties['exactReviewBriefDelivered'] -and $Trial.exactReviewBriefDelivered));newTotal=$fresh.Count;briefOnly=@($fresh|Where-Object origin -ceq 'brief').Count;independentOnly=@($fresh|Where-Object origin -ceq 'independent').Count;both=@($fresh|Where-Object origin -ceq 'both').Count;unknown=@($fresh|Where-Object origin -ceq 'unknown').Count;blocking=@($fresh|Where-Object severity -ceq 'blocking').Count;reportedOmitted=$reportedOmitted;retentionOverflow=[Math]::Max(0,$findings.Count-5);capReached=($reportedOmitted -gt 0 -or $findings.Count -gt 5);identityOverflow=$identityOverflow;uncertainNew=if($previousOverflow){$unseen.Count}else{0}}
             }
         }catch{}
     }
-    [pscustomobject]@{lines=$body;findings=@($findings|Select-Object -First 5);discovery=$discovery}
+    if($Trial.phase -ceq 'review' -and !$history -and $previousHistory){$history=$previousHistory}
+    [pscustomobject]@{lines=$body;findings=@($findings|Select-Object -First 5);discovery=$discovery;reviewHistory=$history}
 }
 
 
@@ -430,7 +474,7 @@ function Get-ImplementationReceiptFolder([string]$Root,[string]$Repository,[int]
 function Test-ImplementationReceiptText([string]$Text) {
     $Text.Length -le 240 -and $Text -cmatch '\A[A-Za-z0-9 .,()''_/-]*\z' -and
         # Keep prose about verification, not runnable shell invocations.
-        $Text -notmatch '(?i)\b(?:git|gh)\s+(?:push|pull|fetch|clone|checkout|switch|reset|rebase|merge|commit|add|clean|rm|status|diff|log|show|api|pr|issue|auth|repo)\b|\bdotnet\s+(?:restore|build|test|run|publish|pack|tool|add|remove)\b|\b(?:pwsh|powershell|cmd|bash|sh|curl|wget|sudo|ssh|scp|rm|del|mv|chmod|chown|docker|kubectl|npm|pnpm|yarn|pip|python|node|terraform|az|rg|grep)(?:\.exe)?\s+(?:[-/][A-Za-z]|[A-Za-z0-9_.-]+\.(?:ps1|sh|py|js|exe)|(?:install|run|exec|apply|delete|set|create|remove|update|login)\b)|\b(?:Invoke-Expression|Invoke-Command|Invoke-WebRequest|Start-Process|Remove-Item|Set-Content|Get-Content|Add-Content|Copy-Item|Move-Item|New-Item|Stop-Process)\b' -and
+        $Text -notmatch '(?i)\b(?:git|gh|dotnet|pwsh|powershell|cmd|bash|sh|curl|wget|sudo|ssh|scp|rm|del|mv|chmod|chown|docker|kubectl|npm|pnpm|yarn|pip|python|node|terraform|az|rg|grep|echo|cat|ls|cd|mkdir|touch)(?:\.exe)?[ ]+\S|\b(?:Invoke-Expression|Invoke-Command|Invoke-WebRequest|Start-Process|Remove-Item|Set-Content|Get-Content|Add-Content|Copy-Item|Move-Item|New-Item|Stop-Process)\b' -and
         $Text -notmatch '(?i)ghp_|github_pat_|sk-[a-z0-9]{12,}|bearer[ ]+[a-z0-9_-]{16,}|[a-z0-9_-]{40,}|password|secret|api.key|token[ ]'
 }
 function Save-ImplementationReceipt($Trial,[string]$Goal,[string]$AttemptId,[string]$State,[string]$Report='') {

@@ -401,7 +401,7 @@ function Invoke-HybridReview($ReviewPrompt,[string]$Sha,[string]$MergeBase,[swit
             $reviewPhaseTrial.deliveryConfirmed=$true
             Complete-KnowledgeTrial $reviewPhaseTrial $phaseOutput.feedback $verdict $file -ReviewDiscovery $phaseOutput.discovery
             Save-PhaseObservations $phaseRoot $phaseOutput.records
-            Save-PhaseHandover $phaseRoot $repo $n $Sha $MergeBase 'review' $phaseGoal $phasePaths $phaseOutput.records $pr.number $verdict $phaseOutput.findings -Verification $checks.State
+            Save-PhaseHandover $phaseRoot $repo $n $Sha $MergeBase 'review' $phaseGoal $phasePaths $phaseOutput.records $pr.number $verdict $phaseOutput.findings -Verification $checks.State -ReviewHistory $phaseOutput.reviewHistory
         } catch {Write-Warning 'Optional review telemetry could not be persisted.'}
     }
     $body=$reviewResult.body

@@ -365,7 +365,7 @@ function Get-KnowledgePilotReport([string]$Root,[string]$RunsRoot,[switch]$ByIss
             reviewDiscoverySamples=$discovery.Count
             reviewDiscoveryMissing=$reviewCount-$discovery.Count
             reviewsWithBrief=@($discovery|Where-Object briefAvailable).Count
-            reviewZeroNewFindings=@($discovery|Where-Object {$_.newTotal -eq 0 -and (!$_.PSObject.Properties['reportedOmitted'] -or !$_.reportedOmitted)}).Count
+            reviewZeroNewFindings=@($discovery|Where-Object {$_.newTotal -eq 0 -and (!$_.PSObject.Properties['reportedOmitted'] -or !$_.reportedOmitted) -and (!$_.PSObject.Properties['uncertainNew'] -or !$_.uncertainNew)}).Count
             reviewFindingsFromBrief=Get-KnowledgeSum $discovery briefOnly
             reviewFindingsIndependentAdditional=Get-KnowledgeSum $discovery independentOnly
             reviewFindingsBoth=Get-KnowledgeSum $discovery both
@@ -376,6 +376,8 @@ function Get-KnowledgePilotReport([string]$Root,[string]$RunsRoot,[switch]$ByIss
             reviewFindingOmissionSamples=@($discovery|Where-Object {$_.PSObject.Properties['reportedOmitted'] -and $null -ne $_.reportedOmitted}).Count
             reviewFindingsReportedOmitted=Get-KnowledgeSum $discovery reportedOmitted
             reviewFindingRetentionOverflow=Get-KnowledgeSum $discovery retentionOverflow
+            reviewDiscoveryHistoryOverflow=@($discovery|Where-Object {$_.PSObject.Properties['identityOverflow'] -and $_.identityOverflow}).Count
+            reviewDiscoveryUncertainNew=Get-KnowledgeSum $discovery uncertainNew
             elapsedMs=Get-KnowledgeSum $items elapsedMs
             lookupMs=Get-KnowledgeSum $items lookupMs
             repairProposed=@($items|Where-Object triageVerdict -eq 'REPAIR').Count

@@ -336,11 +336,28 @@ try {
     $repeatFinding='PHASE_FINDINGS_JSON: [{"key":"repeat-blocker","path":"src/a.ps1","description":"Recheck this.","severity":"blocking","state":"open","origin":"independent"}]'
     $firstResult=Read-PhaseKnowledgeOutput @('CHANGES_REQUESTED',$repeatFinding) $repeatFirst $resolve
     if($firstResult.discovery.newTotal -ne 1){throw 'First review lost a new finding'}
-    Save-PhaseHandover $root $repo $repeatIssue $head $base 'review' $goal $paths @() 103 'CHANGES_REQUESTED' $firstResult.findings -Verification 'passed'
+    Save-PhaseHandover $root $repo $repeatIssue $head $base 'review' $goal $paths @() 103 'CHANGES_REQUESTED' $firstResult.findings -Verification 'passed' -ReviewHistory $firstResult.reviewHistory
     $repeatSecond=New-PhaseKnowledgeTrial $root $config $repo $repeatIssue $head $base 'review' $goal $paths 'repeat-second' $resolve 103
     $secondResult=Read-PhaseKnowledgeOutput @('CHANGES_REQUESTED',$repeatFinding) $repeatSecond $resolve
     if($secondResult.discovery.newTotal -ne 0 -or $secondResult.discovery.independentOnly -ne 0 -or $secondResult.discovery.blocking -ne 0){throw 'Repeated review inflated discovery'}
-    foreach($unsafeText in @('git push origin main',('One tenant.'+[char]10),'Remove-Item /tmp/file','dotnet test')){
+    $repeatNoOrigin=$repeatFinding.Replace(',"origin":"independent"','')
+    $repeatNoOriginResult=Read-PhaseKnowledgeOutput @('CHANGES_REQUESTED',$repeatNoOrigin) $repeatSecond $resolve
+    if($repeatNoOriginResult.findings[0].origin -cne 'independent' -or $repeatNoOriginResult.discovery.newTotal -ne 0){throw 'Repeated review erased original origin'}
+    # Displace five displayed findings with five further findings, then report
+    # an earlier no-longer-displayed identity. History must still deduplicate.
+    $replacementItems=@(foreach($i in 1..5){@{key="replacement-$i";path='src/a.ps1';description="Replacement finding $i.";severity='blocking';state='open';origin='independent'}})
+    $replacementMarker='PHASE_FINDINGS_JSON: '+(ConvertTo-Json @{findings=$replacementItems;omitted=0} -Depth 5 -Compress)
+    $replacementReview=Read-PhaseKnowledgeOutput @('CHANGES_REQUESTED',$replacementMarker) $repeatSecond $resolve
+    if($replacementReview.findings.Count -ne 5 -or 'repeat-blocker' -cin @($replacementReview.findings.key) -or $replacementReview.reviewHistory.identities.Count -lt 6){throw 'History did not retain displaced identity'}
+    Save-PhaseHandover $root $repo $repeatIssue $head $base 'review' $goal $paths @() 103 'CHANGES_REQUESTED' $replacementReview.findings -Verification 'passed' -ReviewHistory $replacementReview.reviewHistory
+    $repeatThird=New-PhaseKnowledgeTrial $root $config $repo $repeatIssue $head $base 'review' $goal $paths 'repeat-third' $resolve 103
+    $displacedAgain=Read-PhaseKnowledgeOutput @('CHANGES_REQUESTED',$repeatNoOrigin) $repeatThird $resolve
+    if($displacedAgain.discovery.newTotal -ne 0 -or $displacedAgain.findings[0].origin -cne 'independent'){throw 'Displaced identity rediscovered or lost attribution'}
+    $capped=$repeatThird.PSObject.Copy()
+    $capped.priorReviewHistory=[pscustomobject]@{identities=@(foreach($i in 1..64){[pscustomobject]@{id=(Get-KnowledgeHash "historical $i");origin='unknown'}});overflow=$true}
+    $uncertain=Read-PhaseKnowledgeOutput @('CHANGES_REQUESTED','PHASE_FINDINGS_JSON: [{"key":"unknown-after-cap","path":"src/a.ps1","description":"Not provably new.","severity":"blocking","state":"open","origin":"independent"}]') $capped $resolve
+    if($uncertain.discovery.newTotal -ne 0 -or $uncertain.discovery.uncertainNew -ne 1 -or !$uncertain.reviewHistory.overflow){throw 'Overflow history inflated new findings'}
+    foreach($unsafeText in @('git push origin main','git -C . status','npm test',('One tenant.'+[char]10),'Remove-Item /tmp/file','dotnet test')){
         $unsafeBrief=$phaseOut.summary.PSObject.Copy()
         $unsafeBrief.assumptions=$unsafeText
         if(Read-CompactReviewBrief $unsafeBrief){throw 'Unsafe local brief text accepted'}

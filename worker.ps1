@@ -388,7 +388,7 @@ Follow with a concise public Markdown review including evidence, file locations 
                 $reviewPhaseTrial.deliveryConfirmed=$true
                 Complete-KnowledgeTrial $reviewPhaseTrial $phaseOutput.feedback $verdict $file -ReviewDiscovery $phaseOutput.discovery
                 Save-PhaseObservations $phaseRoot $phaseOutput.records
-                Save-PhaseHandover $phaseRoot $repo $n $sha $reviewBase 'review' $phaseGoal $phasePaths $phaseOutput.records $pr.number $verdict $phaseOutput.findings -Verification $checks.State
+                Save-PhaseHandover $phaseRoot $repo $n $sha $reviewBase 'review' $phaseGoal $phasePaths $phaseOutput.records $pr.number $verdict $phaseOutput.findings -Verification $checks.State -ReviewHistory $phaseOutput.reviewHistory
             }catch{Write-Warning 'Optional direct review telemetry could not be persisted.'}
         }
         if($reviewResult.warnings.Count){
