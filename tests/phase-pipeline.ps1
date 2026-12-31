@@ -69,6 +69,8 @@ try {
     $closed=@($records|Where-Object phase -eq 'review'|ForEach-Object {$_.findings}|Where-Object state -eq 'verified-closed')
     if($open.Count -ne 1 -or $closed.Count -ne 1 -or $open[0].id -cne $closed[0].id -or $open[0].head -ceq $closed[0].head){throw 'Stable finding evidence across distinct heads missing'}
     $corrected=@($implementations|ForEach-Object {$_.findings}|Where-Object state -eq 'corrected-pending-verification')
+    $historyReceipts=@($implementations|Where-Object {$_.PSObject.Properties['reviewHistory'] -and $_.reviewHistory.identities.Count -gt 0})
+    if($historyReceipts.Count -ne 1 -or $historyReceipts[0].reviewHistory.identities[0].origin -cne 'independent'){throw 'Dispatcher lost review discovery history across correction'}
     if($open[0].origin -cne 'independent' -or $closed[0].origin -cne 'independent' -or $corrected.Count -ne 1 -or $corrected[0].origin -cne 'independent'){throw 'Finding origin disappeared during correction or closure'}
     if(@(Get-Content "$dir/codex45").Count -ne 4 -or @(Get-Content "$dir/public-review45").Count -ne 2){throw 'Unexpected extra model or public review calls'}
     $trials=@(Get-ChildItem (Join-Path $kb 'trials') -File -Filter '*.json'|ForEach-Object {Get-Content $_.FullName -Raw|ConvertFrom-Json}|Where-Object issue -eq 45)

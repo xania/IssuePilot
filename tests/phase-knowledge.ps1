@@ -356,11 +356,24 @@ try {
     $repeatThird=New-PhaseKnowledgeTrial $root $config $repo $repeatIssue $head $base 'review' $goal $paths 'repeat-third' $resolve 103
     $displacedAgain=Read-PhaseKnowledgeOutput @('CHANGES_REQUESTED',$repeatNoOrigin) $repeatThird $resolve
     if($displacedAgain.discovery.newTotal -ne 0 -or $displacedAgain.findings[0].origin -cne 'independent'){throw 'Displaced identity rediscovered or lost attribution'}
+    # History follows the actual correction handoff, not only same-head reviews.
+    $correctionHead='7'*40
+    Save-PhaseHandover $root $repo $repeatIssue $head $base 'planning' $goal $paths @() 103 'planned' $replacementReview.findings -ReviewHistory $replacementReview.reviewHistory
+    $correctionTrial=New-PhaseKnowledgeTrial $root $config $repo $repeatIssue $head $base 'implementation' $goal $paths 'cross-head-correction' $resolve 103
+    if($correctionTrial.priorReviewHistory.identities.Count -ne $replacementReview.reviewHistory.identities.Count){throw 'Implementation missed full review history'}
+    Save-PhaseHandover $root $repo $repeatIssue $correctionHead $base 'implementation' $goal $paths @() 103 'published' -Summary $phaseOut.summary -Verification 'clean-candidate' -ReviewHistory $correctionTrial.priorReviewHistory
+    $correctedReview=New-PhaseKnowledgeTrial $root $config $repo $repeatIssue $correctionHead $base 'review' $goal $paths 'cross-head-review' $resolve 103
+    $displacedAcrossHead=Read-PhaseKnowledgeOutput @('CHANGES_REQUESTED',$repeatNoOrigin) $correctedReview $resolve
+    if($displacedAcrossHead.discovery.newTotal -ne 0 -or $displacedAcrossHead.findings[0].origin -cne 'independent'){throw 'Displaced identity rediscovered across corrected head'}
+    $overflowHistory=[pscustomobject]@{identities=@($replacementReview.reviewHistory.identities);overflow=$true}
+    Save-PhaseHandover $root $repo $repeatIssue $correctionHead $base 'implementation' $goal $paths @() 103 'published' -Summary $phaseOut.summary -Verification 'clean-candidate' -ReviewHistory $overflowHistory
+    $overflowReview=New-PhaseKnowledgeTrial $root $config $repo $repeatIssue $correctionHead $base 'review' $goal $paths 'cross-head-overflow' $resolve 103
+    if(!$overflowReview.priorReviewHistory.overflow){throw 'Correction lost identity overflow state'}
     $capped=$repeatThird.PSObject.Copy()
     $capped.priorReviewHistory=[pscustomobject]@{identities=@(foreach($i in 1..64){[pscustomobject]@{id=(Get-KnowledgeHash "historical $i");origin='unknown'}});overflow=$true}
     $uncertain=Read-PhaseKnowledgeOutput @('CHANGES_REQUESTED','PHASE_FINDINGS_JSON: [{"key":"unknown-after-cap","path":"src/a.ps1","description":"Not provably new.","severity":"blocking","state":"open","origin":"independent"}]') $capped $resolve
     if($uncertain.discovery.newTotal -ne 0 -or $uncertain.discovery.uncertainNew -ne 1 -or !$uncertain.reviewHistory.overflow){throw 'Overflow history inflated new findings'}
-    foreach($unsafeText in @('git push origin main','git -C . status','npm test',('One tenant.'+[char]10),'Remove-Item /tmp/file','dotnet test','Start-Service Spooler','Clear-Content ./file','start-service Spooler','Get-Process','Clear-Host','git','iex payload','iwr example.com','gci','ri file','./deploy.ps1','../build.cmd','tools/setup.sh','run.exe','Get-ChildItem.','One tenant. iwr example.com')){
+    foreach($unsafeText in @('git push origin main','git -C . status','npm test',('One tenant.'+[char]10),'Remove-Item /tmp/file','dotnet test','Start-Service Spooler','Clear-Content ./file','start-service Spooler','Get-Process','Clear-Host','git','iex payload','iwr example.com','gci','ri file','./deploy.ps1','../build.cmd','tools/setup.sh','run.exe','Get-ChildItem.','One tenant. iwr example.com','(iwr example.com)','(./deploy.ps1)','Observed (iwr example.com).')){
         $unsafeBrief=$phaseOut.summary.PSObject.Copy()
         $unsafeBrief.assumptions=$unsafeText
         if(Read-CompactReviewBrief $unsafeBrief){throw 'Unsafe local brief text accepted'}

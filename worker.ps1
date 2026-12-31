@@ -51,7 +51,7 @@ function Invoke-Codex($Settings,$PromptText,$Sandbox,$OutputFile) {
                 $trial.contextBytes += [Text.Encoding]::UTF8.GetByteCount($receiptContext)
                 $trial.estimatedContextTokens += [int][Math]::Ceiling($receiptContext.Length/4.0)
             }
-            $PromptText += [Environment]::NewLine+'For EVERY outcome, including failure or REVIEW, append exactly one IMPLEMENTATION_HANDOVER_JSON: object with summary, next, and review (object with exactly assumptions, decisions, changes, verification, failedAttempts, risks; each <=140 ASCII chars). State rationale and alternative, actual checks only and mark unchecked items. Use empty strings if unknown or not applicable. No secrets, commands or raw logs. Keep the status first. This local-only marker is advisory and must not be included in public clarification text.'
+            $PromptText += [Environment]::NewLine+'For EVERY outcome, including failure or REVIEW, append exactly one IMPLEMENTATION_HANDOVER_JSON: object with summary, next, and review (object with exactly assumptions, decisions, changes, verification, failedAttempts, risks; each <=140 ASCII chars). State rationale and alternative, actual checks only and mark unchecked items. Use empty strings if unknown or not applicable. No secrets, commands, parentheses or raw logs. Keep the status first. This local-only marker is advisory and must not be included in public clarification text.'
             Save-ImplementationReceipt $trial $phaseGoal $attemptId 'started'
         }catch{Write-Warning 'Could not persist implementation attempt start.'}
     }
@@ -582,7 +582,7 @@ try {
             $phasePull=if($pr){$pr.number}else{0}
             $priorReview=Read-PhaseHandover $phaseRoot $repo $n $implementationStartHead $baseSha 'review' $phaseGoal $phasePull
             $priorFindings=@(if($priorReview -and $priorReview.PSObject.Properties['findings']){$priorReview.findings})
-            Save-PhaseHandover $phaseRoot $repo $n $implementationStartHead $baseSha 'planning' $phaseGoal $phasePaths @() $phasePull 'planned' $priorFindings
+            Save-PhaseHandover $phaseRoot $repo $n $implementationStartHead $baseSha 'planning' $phaseGoal $phasePaths @() $phasePull 'planned' $priorFindings -ReviewHistory $(if($priorReview -and $priorReview.PSObject.Properties['reviewHistory']){$priorReview.reviewHistory})
             $implementationPhaseTrial=New-PhaseKnowledgeTrial $phaseRoot $cfg $repo $n $implementationStartHead $baseSha 'implementation' $phaseGoal $phasePaths $runDir $phaseResolve $phasePull -RecordOnlyWhenOff
         } catch {Write-Warning 'Optional phase knowledge unavailable; ordinary implementation continues.'}
         . "$PSScriptRoot/implementation.ps1"
@@ -723,7 +723,7 @@ try {
         if($implementationPhaseTrial -and $pr){
             try {
                 $phaseVerification=if($verificationPolicy -and (Test-RepositoryVerificationRecord $verification $verificationPolicy $verifiedHead $baseSha)){$verification.status}else{'clean-candidate'}
-                Save-PhaseHandover $phaseRoot $repo $n $verifiedHead $baseSha 'implementation' $phaseGoal @($diff -split '\r?\n'|Where-Object {$_}) $phaseObservations $pr.number 'published' $phaseFindings $phaseSummary $phaseVerification
+                Save-PhaseHandover $phaseRoot $repo $n $verifiedHead $baseSha 'implementation' $phaseGoal @($diff -split '\r?\n'|Where-Object {$_}) $phaseObservations $pr.number 'published' $phaseFindings $phaseSummary $phaseVerification -ReviewHistory $implementationPhaseTrial.priorReviewHistory
             } catch {Write-Warning 'Optional implementation handover could not be persisted; fresh review still required.'}
         }
         if($script:latestImplementationReceipt -and $pr -and $implementationResultHead -ceq $verifiedHead -and $script:latestImplementationReceipt.trial.base -ceq $baseSha){

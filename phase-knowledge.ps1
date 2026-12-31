@@ -129,7 +129,7 @@ function Save-PhaseHandover([string]$Root,[string]$Repository,[int]$Issue,[strin
         observations=$safeRecords;findings=@($Findings|Select-Object -First 5)
         agentSummary=if(Test-PhaseSummary $Summary){$Summary}else{$null}
     }
-    if($Phase -ceq 'review' -and $ReviewHistory){
+    if($ReviewHistory){
         if(!(Test-PhaseReviewHistory $ReviewHistory)){throw 'Invalid review identity history'}
         $record['reviewHistory']=$ReviewHistory
     }
@@ -210,7 +210,7 @@ function Read-PhaseHandover([string]$Root,[string]$Repository,[int]$Issue,[strin
             $check=New-KnowledgeRecord $o.repository $o.signature $o.environment $o.sourceCommit $o.sourceIssue $o.kind $o.context @($o.paths) $o.approach $o.outcome $o.alternative
             if($check.id -cne $o.id){return}
         }
-        if($r.PSObject.Properties['reviewHistory'] -and ($Phase -cne 'review' -or !(Test-PhaseReviewHistory $r.reviewHistory))){return}
+        if($r.PSObject.Properties['reviewHistory'] -and !(Test-PhaseReviewHistory $r.reviewHistory)){return}
         $r
     } catch {return}
 }
@@ -228,7 +228,7 @@ function New-PhaseKnowledgeTrial([string]$Root,$Config,[string]$Repository,[int]
     # A repeated review of the same exact candidate must not rediscover a
     # finding already reported in its preceding independent review.
     $priorReview=if($Phase -ceq 'review'){Read-PhaseHandover $Root $Repository $Issue $Head $Base 'review' $GoalHash $Pull}
-    $priorReviewHistory=if($priorReview -and $priorReview.PSObject.Properties['reviewHistory']){$priorReview.reviewHistory}
+    $priorReviewHistory=if($priorReview -and $priorReview.PSObject.Properties['reviewHistory']){$priorReview.reviewHistory} elseif($prior -and $prior.PSObject.Properties['reviewHistory']){$prior.reviewHistory}
     $knownIds=[Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
     # Prefer the most recent current-candidate review lifecycle over the
     # implementation predecessor, but preserve validated identities from both.
@@ -474,7 +474,7 @@ function Get-ImplementationReceiptFolder([string]$Root,[string]$Repository,[int]
     Join-Path (Join-Path $Root 'implementation-attempts') (Get-KnowledgeHash "$($Repository.ToLowerInvariant())|$Issue|$Pull")
 }
 function Test-ImplementationReceiptText([string]$Text) {
-    $Text.Length -le 240 -and $Text -cmatch '\A[A-Za-z0-9 .,()''_/-]*\z' -and
+    $Text.Length -le 240 -and $Text -cmatch '\A[A-Za-z0-9 .,''_/-]*\z' -and
         # A brief is prose, never an executable instruction. Reject command-shaped
         # fields even with no arguments, PowerShell aliases at sentence start,
         # and executable/script paths. The consumer must still treat it as data.
