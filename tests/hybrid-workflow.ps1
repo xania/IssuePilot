@@ -417,6 +417,15 @@ try {
     $citation|Set-Content "$report.stderr"
     @($events|ForEach-Object {ConvertTo-Json -InputObject $_ -Depth 5 -Compress})|Set-Content "$report.jsonl"
     if(!(Test-SelfMaintenanceEvidence $report '')){throw 'Arbitrary command spoofed numbered search'}
+    foreach($badCommand in @(
+        'rg -n ''NONMATCHING_PATTERN_123'' tests/hybrid-workflow.ps1',
+        'rg -n ''--help'' tests/hybrid-workflow.ps1',
+        '"C:\candidate\pwsh.exe" -Command "rg -n ''MXC denied'' tests/hybrid-workflow.ps1"'
+    )){
+        $startItem.command=$completeItem.command=$badCommand
+        @($events|ForEach-Object {ConvertTo-Json -InputObject $_ -Depth 5 -Compress})|Set-Content "$report.jsonl"
+        if(!(Test-SelfMaintenanceEvidence $report '')){throw 'Untrusted launcher or nonmatching search authenticated a denial'}
+    }
     $startItem.command=$completeItem.command=$searchCommand
     @($events|ForEach-Object {ConvertTo-Json -InputObject $_ -Depth 5 -Compress})|Set-Content "$report.jsonl"
     ($citation+' different')|Set-Content "$report.stderr"

@@ -152,24 +152,36 @@ function Test-SelfMaintenanceSuccessfulCommandDiagnostic([string]$Output) {
 }
 # Only explicitly recognized read-only searches may prove a transcript line
 # is a source citation. Never trust a substring or command-supplied file data.
-function Get-SelfMaintenanceNumberedSearchPaths([string]$Command) {
+function Get-SelfMaintenanceNumberedSearches([string]$Command,[string]$TrustedPowerShell) {
     $scriptText=$Command
-    if($Command -match '\A\s*"[^"\r\n]*[\\/]pwsh\.exe"\s+-Command\s+"([^"\r\n]+)"\s*\z'){$scriptText=$Matches[1]}
-    $paths=@()
+    if($Command -match '\A\s*"([^"\r\n]*[\\/]pwsh(?:\.exe)?)"\s+-Command\s+"([^"\r\n]+)"\s*\z'){
+        if(!$TrustedPowerShell){return}
+        try {
+            $launcher=[IO.Path]::GetFullPath($Matches[1])
+            $trusted=[IO.Path]::GetFullPath($TrustedPowerShell)
+            $comparison=if($IsWindows){[StringComparison]::OrdinalIgnoreCase}else{[StringComparison]::Ordinal}
+            if(![string]::Equals($launcher,$trusted,$comparison)){return}
+            $scriptText=$Matches[2]
+        }catch{return}
+    }
+    $searches=@()
     foreach($part in $scriptText.Split(';')){
         $part=$part.Trim()
-        if($part -cmatch '\Arg -n ''[^''\r\n;]+'' ([A-Za-z0-9_./-]+(?: [A-Za-z0-9_./-]+)*)\z'){
-            $files=$Matches[1].Split(' ')
-            if(@($files|Where-Object {$_ -match '(^|/)\.{1,2}(/|$)|^[-/]' }).Count){return}
-            $paths+=@($files)
+        if($part -cmatch '\Arg -n ''([^''\r\n;]+)'' ([A-Za-z0-9_./-]+(?: [A-Za-z0-9_./-]+)*)\z'){
+            $pattern=$Matches[1]
+            $files=$Matches[2].Split(' ')
+            if($pattern.StartsWith('-') -or @($files|Where-Object {$_ -match '(^|/)\.{1,2}(/|$)|^[-/]' }).Count){return}
+            $searches+=@([pscustomobject]@{pattern=$pattern;paths=$files})
         } elseif($part -cnotin 'git rev-parse --show-toplevel','Get-ChildItem -Path skills -Name'){return}
     }
-    $paths
+    $searches
 }
-function Test-TrustedFixtureCitation([string]$Line,[string[]]$SearchPaths,[string]$Installation) {
+function Test-TrustedFixtureCitation([string]$Line,$Searches,[string]$Installation) {
     if($Line -cnotmatch '\A(tests/[A-Za-z0-9_-]+\.ps1):([1-9][0-9]{0,4}):(.*)\z'){return $false}
     $relative=$Matches[1];$number=[int]$Matches[2];$source=$Matches[3]
-    if($relative -cnotin $SearchPaths -or $number -gt 10000){return $false}
+    if($number -gt 10000){return $false}
+    $relevant=@($Searches|Where-Object {$relative -cin $_.paths})
+    if(!$relevant.Count){return $false}
     try {
         # Read the trusted installed source, not the agent's mutable worktree.
         # A changed or nonexistent candidate fixture cannot excuse a denial.
@@ -180,7 +192,11 @@ function Test-TrustedFixtureCitation([string]$Line,[string[]]$SearchPaths,[strin
         }
         if(!$dir.PSIsContainer -or $file.PSIsContainer -or $file.Length -gt 1048576){return $false}
         $lines=@(Get-Content -LiteralPath $file.FullName -TotalCount $number -ErrorAction Stop)
-        $lines.Count -eq $number -and $lines[-1] -ceq $source
+        if($lines.Count -ne $number -or $lines[-1] -cne $source){return $false}
+        foreach($search in $relevant){
+            try {if([regex]::IsMatch($source,$search.pattern,[Text.RegularExpressions.RegexOptions]::None,[TimeSpan]::FromMilliseconds(100))){return $true}}catch{}
+        }
+        return $false
     } catch {return $false}
 }
 function Test-SelfMaintenanceEvidence([string]$Report,[string]$Failure) {
@@ -267,10 +283,10 @@ function Test-SelfMaintenanceEvidence([string]$Report,[string]$Failure) {
             # Only a diagnostic in native error-record format, not mere
             # mention of an error/exception in source, counts on this route.
             if (Test-SelfMaintenanceSuccessfulCommandDiagnostic $item.aggregated_output) {return $true}
-            $searchPaths=@(Get-SelfMaintenanceNumberedSearchPaths $item.command)
-            if($searchPaths.Count){
+            $searches=@(Get-SelfMaintenanceNumberedSearches $item.command (Get-Process -Id $PID).Path)
+            if($searches.Count){
                 foreach($sourceLine in ($item.aggregated_output -split '\r?\n')){
-                    if($sourceLine -cmatch $fixtureCitation -and (Test-TrustedFixtureCitation $sourceLine $searchPaths $PSScriptRoot)){
+                    if($sourceLine -cmatch $fixtureCitation -and (Test-TrustedFixtureCitation $sourceLine $searches $PSScriptRoot)){
                         $null=$matchedSource.Add($sourceLine)
                     }
                 }
