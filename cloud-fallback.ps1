@@ -150,14 +150,72 @@ function Test-SelfMaintenanceSuccessfulCommandDiagnostic([string]$Output) {
     }
     return $false
 }
+# Only explicitly recognized read-only searches may prove a transcript line
+# is a source citation. Never trust a substring or command-supplied file data.
+function Get-SelfMaintenanceNumberedSearches([string]$Command,[string]$TrustedPowerShell) {
+    $scriptText=$Command
+    if($Command -match '\A\s*"([^"\r\n]*[\\/]pwsh(?:\.exe)?)"\s+-Command\s+"([^"\r\n]+)"\s*\z'){
+        if(!$TrustedPowerShell){return}
+        try {
+            $launcher=[IO.Path]::GetFullPath($Matches[1])
+            $trusted=[IO.Path]::GetFullPath($TrustedPowerShell)
+            $comparison=if($IsWindows){[StringComparison]::OrdinalIgnoreCase}else{[StringComparison]::Ordinal}
+            if(![string]::Equals($launcher,$trusted,$comparison)){return}
+            $scriptText=$Matches[2]
+        }catch{return}
+    }
+    $searches=@()
+    foreach($part in $scriptText.Split(';')){
+        $part=$part.Trim()
+        if($part -cmatch '\Arg -n ''([^''\r\n;]+)'' ([A-Za-z0-9_./-]+(?: [A-Za-z0-9_./-]+)*)\z'){
+            $pattern=$Matches[1]
+            $files=$Matches[2].Split(' ')
+            if($pattern.StartsWith('-') -or @($files|Where-Object {$_ -match '(^|/)\.{1,2}(/|$)|^[-/]' }).Count){return}
+            $searches+=@([pscustomobject]@{pattern=$pattern;paths=$files})
+        } elseif($part -cnotin 'git rev-parse --show-toplevel','Get-ChildItem -Path skills -Name'){return}
+    }
+    $searches
+}
+function Test-TrustedFixtureCitation([string]$Line,$Searches,[string]$Installation) {
+    if($Line -cnotmatch '\A(tests/[A-Za-z0-9_-]+\.ps1):([1-9][0-9]{0,4}):(.*)\z'){return $false}
+    $relative=$Matches[1];$number=[int]$Matches[2];$source=$Matches[3]
+    if($number -gt 10000){return $false}
+    $relevant=@($Searches|Where-Object {$relative -cin $_.paths})
+    if(!$relevant.Count){return $false}
+    try {
+        # Read the trusted installed source, not the agent's mutable worktree.
+        # A changed or nonexistent candidate fixture cannot excuse a denial.
+        $dir=Get-Item -LiteralPath (Join-Path $Installation 'tests') -Force -ErrorAction Stop
+        $file=Get-Item -LiteralPath (Join-Path $Installation $relative) -Force -ErrorAction Stop
+        foreach($entry in @($dir,$file)){
+            if($entry.LinkType -or ($entry.Attributes -band [IO.FileAttributes]::ReparsePoint)){return $false}
+        }
+        if(!$dir.PSIsContainer -or $file.PSIsContainer -or $file.Length -gt 1048576){return $false}
+        $lines=@(Get-Content -LiteralPath $file.FullName -TotalCount $number -ErrorAction Stop)
+        if($lines.Count -ne $number -or $lines[-1] -cne $source){return $false}
+        foreach($search in $relevant){
+            try {if([regex]::IsMatch($source,$search.pattern,[Text.RegularExpressions.RegexOptions]::None,[TimeSpan]::FromMilliseconds(100))){return $true}}catch{}
+        }
+        return $false
+    } catch {return $false}
+}
 function Test-SelfMaintenanceEvidence([string]$Report,[string]$Failure) {
     if (Test-SelfMaintenanceDenial $Failure) {return $true}
+    # A line emitted by a successful numbered source search can be repeated on
+    # the CLI transcript stream. Only defer exact fixture-source citations;
+    # standalone stderr denials, report denials and failed commands stay hard.
+    $fixtureCitation='^tests/[A-Za-z0-9_-]+\.ps1:[1-9][0-9]{0,4}:\s+.+$'
+    $stderrCitations=[Collections.Generic.List[string]]::new()
+    $matchedSource=[Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
     foreach ($path in @($Report,"$Report.stderr")) {
         if ($path -and (Test-Path -LiteralPath $path)) {
             $lines=@(Get-Content -LiteralPath $path -ErrorAction Stop)
             if($path -ceq $Report){$lines=@(Get-PublicPhaseReport $lines -Review)}
             foreach ($line in $lines) {
-                if ((Test-SelfMaintenanceDenial $line) -or $line -ceq 'INFRASTRUCTURE') {return $true}
+                if ((Test-SelfMaintenanceDenial $line) -or $line -ceq 'INFRASTRUCTURE') {
+                    if($path -ceq "$Report.stderr" -and $line -cmatch $fixtureCitation -and $line -notmatch '(^|/)\.\.(?:/|:)'){$stderrCitations.Add($line);continue}
+                    return $true
+                }
             }
         }
     }
@@ -225,10 +283,19 @@ function Test-SelfMaintenanceEvidence([string]$Report,[string]$Failure) {
             # Only a diagnostic in native error-record format, not mere
             # mention of an error/exception in source, counts on this route.
             if (Test-SelfMaintenanceSuccessfulCommandDiagnostic $item.aggregated_output) {return $true}
+            $searches=@(Get-SelfMaintenanceNumberedSearches $item.command (Get-Process -Id $PID).Path)
+            if($searches.Count){
+                foreach($sourceLine in ($item.aggregated_output -split '\r?\n')){
+                    if($sourceLine -cmatch $fixtureCitation -and (Test-TrustedFixtureCitation $sourceLine $searches $PSScriptRoot)){
+                        $null=$matchedSource.Add($sourceLine)
+                    }
+                }
+            }
         }
     }
     if (!$seenEvent -or $pending.Count -or ($Failure -and $turnState -ceq 'none')) {throw 'Empty evidence, unstarted attempt or unmatched command start'}
     if (!$Failure -and $turnState -cne 'completed') {throw 'Agent returned without a completed turn'}
+    foreach($citation in $stderrCitations){if(!$matchedSource.Contains($citation)){return $true}}
     return $false
 }
 function Assert-SelfMaintenanceAttemptResult([string]$VerifiedRoot,[string]$Sandbox,[string]$Report,[string]$Failure='') {

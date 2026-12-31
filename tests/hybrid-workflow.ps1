@@ -391,6 +391,52 @@ try {
     'NU1301'|Set-Content "$report.stderr"
     if(!(Test-ImplementationVerificationBlocked $report) -or !(Test-SelfMaintenanceEvidence $report '')){throw 'Real stderr diagnostic was suppressed'}
     Remove-Item -LiteralPath "$report.stderr"
+    # A successful rg -n source citation is duplicated in CLI stderr; the
+    # actual reported denial fixture is not a runtime denial.
+    $trustedLines=@(Get-Content -LiteralPath $PSCommandPath)
+    $lineIndex=0
+    while($lineIndex -lt $trustedLines.Count -and $trustedLines[$lineIndex] -notmatch 'Read succeeded but MXC denied the worker.ps1 write.'){ $lineIndex++ }
+    if($lineIndex -ge $trustedLines.Count){throw 'Missing trusted source citation fixture'}
+    $citation="tests/hybrid-workflow.ps1:$($lineIndex+1):"+$trustedLines[$lineIndex]
+    $searchCommand="rg -n 'MXC denied' tests/hybrid-workflow.ps1"
+    $startItem=@{type='command_execution';id='rg-fixture';command=$searchCommand}
+    $completeItem=@{type='command_execution';id='rg-fixture';command=$searchCommand;exit_code=0;aggregated_output=$citation}
+    $events=@(@{type='turn.started'},@{type='item.started';item=$startItem},@{type='item.completed';item=$completeItem},@{type='turn.completed'})
+    @($events|ForEach-Object {ConvertTo-Json -InputObject $_ -Depth 5 -Compress})|Set-Content "$report.jsonl"
+    $citation,$citation|Set-Content "$report.stderr"
+    if(Test-SelfMaintenanceEvidence $report ''){throw 'Correlated successful fixture-source citation incorrectly blocked self-maintenance'}
+    # A matching but fabricated source line and an arbitrary command naming rg
+    # cannot authenticate a source citation even with successful exit status.
+    $fake='tests/nonexistent.ps1:123:    MXC denied the worker write.'
+    $completeItem.aggregated_output=$fake
+    $fake|Set-Content "$report.stderr"
+    @($events|ForEach-Object {ConvertTo-Json -InputObject $_ -Depth 5 -Compress})|Set-Content "$report.jsonl"
+    if(!(Test-SelfMaintenanceEvidence $report '')){throw 'Fabricated fixture source excused denial'}
+    $completeItem.aggregated_output=$citation
+    $startItem.command=$completeItem.command="Write-Output 'fixture citation'; # rg -n"
+    $citation|Set-Content "$report.stderr"
+    @($events|ForEach-Object {ConvertTo-Json -InputObject $_ -Depth 5 -Compress})|Set-Content "$report.jsonl"
+    if(!(Test-SelfMaintenanceEvidence $report '')){throw 'Arbitrary command spoofed numbered search'}
+    foreach($badCommand in @(
+        'rg -n ''NONMATCHING_PATTERN_123'' tests/hybrid-workflow.ps1',
+        'rg -n ''--help'' tests/hybrid-workflow.ps1',
+        '"C:\candidate\pwsh.exe" -Command "rg -n ''MXC denied'' tests/hybrid-workflow.ps1"'
+    )){
+        $startItem.command=$completeItem.command=$badCommand
+        @($events|ForEach-Object {ConvertTo-Json -InputObject $_ -Depth 5 -Compress})|Set-Content "$report.jsonl"
+        if(!(Test-SelfMaintenanceEvidence $report '')){throw 'Untrusted launcher or nonmatching search authenticated a denial'}
+    }
+    $startItem.command=$completeItem.command=$searchCommand
+    @($events|ForEach-Object {ConvertTo-Json -InputObject $_ -Depth 5 -Compress})|Set-Content "$report.jsonl"
+    ($citation+' different')|Set-Content "$report.stderr"
+    if(!(Test-SelfMaintenanceEvidence $report '')){throw 'Unmatched stderr citation was suppressed'}
+    $citation,'Access is denied.'|Set-Content "$report.stderr"
+    if(!(Test-SelfMaintenanceEvidence $report '')){throw 'Real stderr denial was suppressed by a correlated citation'}
+    $citation|Set-Content "$report.stderr"
+    $completeItem.exit_code=1
+    @($events|ForEach-Object {ConvertTo-Json -InputObject $_ -Depth 5 -Compress})|Set-Content "$report.jsonl"
+    if(!(Test-SelfMaintenanceEvidence $report '')){throw 'Failed command incorrectly excused stderr denial'}
+    Remove-Item -LiteralPath "$report.stderr"
     $cfg.codex.fallback.model=$null
     Reset-Test 'recover';'pending' | Set-Content $cloudFallbackMarker; . $implementation
     if (($calls -join ',') -ne 'Codex/workspace-write') {throw 'Recovered fallback repeated local model'}
