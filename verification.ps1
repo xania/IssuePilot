@@ -233,11 +233,12 @@ function Assert-AuditPendingDraft($Pull) {
     }
 }
 
-function Get-RepositoryVerificationCiState($Policy,$Record,[string]$Repository,[string]$Head,[string[]]$RequiredNames) {
-    if ($Policy.requiredCheck -cnotin $RequiredNames) { return 'unverified' }
+function Get-RepositoryVerificationCiEvidence($Policy,$Record,[string]$Repository,[string]$Head,[string[]]$RequiredNames) {
+    $unverified=[pscustomobject]@{state='unverified';runs=@()}
+    if ($Policy.requiredCheck -cnotin $RequiredNames) { return $unverified }
     try {
         $raw=Invoke-Checked gh @('api',"repos/$Repository/commits/$Head/check-runs?filter=latest&per_page=100",
-            '--paginate','--jq','.check_runs[] | {name,head_sha,status,conclusion,started_at,appId:.app.id}')
+            '--paginate','--jq','.check_runs[] | {id,name,head_sha,status,conclusion,started_at,appId:.app.id,annotationCount:.output.annotations_count}')
         $matching=@(foreach ($line in ($raw -split '\r?\n')) {
             if (!$line) { continue }
             $run=$line | ConvertFrom-Json -ErrorAction Stop
@@ -247,9 +248,47 @@ function Get-RepositoryVerificationCiState($Policy,$Record,[string]$Repository,[
             $_.head_sha -cne $Head -or $_.appId -ne $Policy.checkAppId -or $_.status -cne 'completed' -or
             $_.conclusion -cne 'success' -or !$_.started_at -or
             [datetimeoffset]$_.started_at -lt [datetimeoffset]$Record.startedAt
-        }).Count) { return 'passed' }
-    } catch { return 'unverified' }
-    return 'unverified'
+        }).Count) { return [pscustomobject]@{state='passed';runs=$matching} }
+    } catch { return $unverified }
+    return $unverified
+}
+
+function Get-RepositoryVerificationCiState($Policy,$Record,[string]$Repository,[string]$Head,[string[]]$RequiredNames) {
+    return (Get-RepositoryVerificationCiEvidence $Policy $Record $Repository $Head $RequiredNames).state
+}
+
+function Get-RepositoryCiWarnings([string]$Repository,$Evidence,[string]$Head) {
+    Assert-Repository $Repository
+    if ($Evidence.state -cne 'passed' -or $Head -cnotmatch '^[0-9a-f]{40}\z') { return }
+    foreach ($run in @($Evidence.runs)) {
+        if ($run.head_sha -cne $Head -or $run.id -notmatch '^[1-9][0-9]*\z' -or
+            $run.annotationCount -notmatch '^[1-9][0-9]*\z') {continue}
+        $raw=Invoke-Checked gh @('api',"repos/$Repository/check-runs/$($run.id)/annotations?per_page=100",
+            '--paginate','--jq','.[] | {title,path,message,annotation_level}')
+        foreach ($line in ($raw -split '\r?\n')) {
+            if (!$line) {continue}
+            $item=$line | ConvertFrom-Json -ErrorAction Stop
+            if ($item.annotation_level -cne 'warning' -or $item.title -cnotmatch '^IssuePilot verification warning ([A-Z][A-Z0-9_.-]{0,31})\z') {continue}
+            $code=$Matches[1]
+            $location=$item.path
+            $message=$item.message
+            if ($location -isnot [string] -or $location -notmatch '^[A-Za-z0-9_. /-]{1,160}\z' -or $location.StartsWith('/') -or
+                $location -match '(^|/)\.{1,2}(/|$)' -or $message -isnot [string] -or
+                $message -notmatch '^[A-Za-z0-9 .,()\x27-]{1,180}\z') {continue}
+            [pscustomobject]@{code=$code;message=$message;location=$location}
+        }
+    }
+}
+
+function Publish-RepositoryCiWarnings([string]$Repository,$Evidence,[string]$Head,[string]$LockDirectory,[string]$ImplementationLabel) {
+    try {
+        $warnings=@(Get-RepositoryCiWarnings $Repository $Evidence $Head | Sort-Object -Property code,location -Unique)
+        if (!$warnings.Count) {return}
+        $record=[pscustomobject]@{head=$Head;warnings=@($warnings | Select-Object -First 20);warningsDropped=[Math]::Max(0,$warnings.Count-20)}
+        $null=Publish-RepositoryVerificationWarnings $Repository $record $LockDirectory $ImplementationLabel
+    } catch {
+        Write-Warning "CI verification warning reporting deferred in $Repository."
+    }
 }
 
 function Publish-PersistedVerificationWarnings($Policy,[string]$Repository,[string]$Head,[string]$BaseSha,[string]$LockDirectory,[string]$ImplementationLabel='implement') {

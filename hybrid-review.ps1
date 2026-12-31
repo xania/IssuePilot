@@ -128,6 +128,7 @@ function Get-ExactReviewChecks([string]$Sha,[string]$BaseSha) {
         elseif($required.State -eq 'passed' -and $all.State -eq 'passed'){
             Get-ExactCommitCiState $repo $Sha (@($required.Names)+@($all.Names))
         } else{'unverified'}
+    $ciEvidence=$null
     $policy=Get-Variable -Name verificationPolicy -ValueOnly -ErrorAction SilentlyContinue
     if ($state -ceq 'passed' -and $Sha -cmatch '^[0-9a-f]{40}\z') {
         try {
@@ -135,13 +136,15 @@ function Get-ExactReviewChecks([string]$Sha,[string]$BaseSha) {
             if ($policy -or $verification) {
                 $state=if ($policy -and (Test-RepositoryVerificationRecord $verification $policy $Sha $BaseSha)) {
                     if ($verification.PSObject.Properties['warnings'] -and $verification.warnings.Count) { Publish-PersistedVerificationWarnings $policy $repo $Sha $BaseSha $locks $labels.implement }
-                    Get-RepositoryVerificationCiState $policy $verification $repo $Sha $required.Names
+                    $ciEvidence=Get-RepositoryVerificationCiEvidence $policy $verification $repo $Sha $required.Names
+                    $ciEvidence.state
                 } else { 'unverified' }
             }
         } catch { $state='unverified' }
     }
     $current=Get-HybridPR
     if(!(Test-HybridPR $current $Sha $BaseSha)){$state='stale'}
+    if ($state -ceq 'passed' -and $ciEvidence -and @($ciEvidence.runs | Where-Object { $_.PSObject.Properties['annotationCount'] -and $_.annotationCount -gt 0 }).Count) { Publish-RepositoryCiWarnings $repo $ciEvidence $Sha $locks $labels.implement }
     return [pscustomobject]@{Current=$current;State=$state;Required=$required.State;All=$all.State}
 }
 function Requeue-StaleReview($Current,[string]$Sha,[string]$BaseSha) {
