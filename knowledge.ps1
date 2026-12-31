@@ -183,6 +183,7 @@ function Complete-KnowledgeTrial($Trial,$Feedback,[string]$Verdict,[string]$Outp
         $record['phase']=$Trial.phase;$record['base']=$Trial.base;$record['pr']=$Trial.pr
         $record['contextBytes']=$Trial.contextBytes
     }
+    if($Trial.PSObject.Properties['reviewDiscovery'] -and $Trial.reviewDiscovery -and $Trial.deliveryConfirmed){$record['reviewDiscovery']=$Trial.reviewDiscovery}
     Write-KnowledgeJsonOnce (Join-Path (Join-Path $Trial.root 'trials') "$($Trial.id).json") $record
 }
 
@@ -330,6 +331,8 @@ function Get-KnowledgePilotReport([string]$Root,[string]$RunsRoot,[switch]$ByIss
         $recoveries=@($items|ForEach-Object {Get-KnowledgeRecoveryEvidence $_ $RunsRoot}|Where-Object {$_})
         $repairAttempts=@($recoveries|ForEach-Object {@($_.attempts)}|Where-Object {$_})
         $repairUsage=@($repairAttempts|Where-Object {$null -ne $_.input_tokens -and $null -ne $_.cached_input_tokens -and $null -ne $_.output_tokens})
+        $discovery=@($items|Where-Object {$_.PSObject.Properties['reviewDiscovery'] -and $_.reviewDiscovery}|ForEach-Object {$_.reviewDiscovery})
+        $reviewCount=@($items|Where-Object {$_.PSObject.Properties['phase'] -and $_.phase -ceq 'review'}).Count
         [pscustomobject]@{
             repo=$items[0].repo;signature=$items[0].signature;environment=$items[0].environment;mode=$items[0].mode;phase=if($items[0].PSObject.Properties['phase']){$items[0].phase}else{'error-triage'}
             issue=if($ByIssue){$items[0].issue}else{$null}
@@ -355,6 +358,17 @@ function Get-KnowledgePilotReport([string]$Root,[string]$RunsRoot,[switch]$ByIss
             actualCachedTokens=$actualCached
             actualUncachedTokens=$actualInput-$actualCached
             actualOutputTokens=(Get-KnowledgeSum @($usage|ForEach-Object {$_.actualModelUsage}) output)+$measured.output
+            reviewDiscoverySamples=$discovery.Count
+            reviewDiscoveryMissing=$reviewCount-$discovery.Count
+            reviewsWithBrief=@($discovery|Where-Object briefAvailable).Count
+            reviewZeroNewFindings=@($discovery|Where-Object newTotal -eq 0).Count
+            reviewFindingsFromBrief=Get-KnowledgeSum $discovery briefOnly
+            reviewFindingsIndependentAdditional=Get-KnowledgeSum $discovery independentOnly
+            reviewFindingsBoth=Get-KnowledgeSum $discovery both
+            reviewFindingsUnknown=Get-KnowledgeSum $discovery unknown
+            reviewNewFindings=Get-KnowledgeSum $discovery newTotal
+            reviewBlockingFindings=Get-KnowledgeSum $discovery blocking
+            reviewFindingCapReached=@($discovery|Where-Object capReached).Count
             elapsedMs=Get-KnowledgeSum $items elapsedMs
             lookupMs=Get-KnowledgeSum $items lookupMs
             repairProposed=@($items|Where-Object triageVerdict -eq 'REPAIR').Count

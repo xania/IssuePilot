@@ -51,7 +51,7 @@ function Invoke-Codex($Settings,$PromptText,$Sandbox,$OutputFile) {
                 $trial.contextBytes += [Text.Encoding]::UTF8.GetByteCount($receiptContext)
                 $trial.estimatedContextTokens += [int][Math]::Ceiling($receiptContext.Length/4.0)
             }
-            $PromptText += [Environment]::NewLine+'For EVERY outcome, including failure or REVIEW, append exactly one IMPLEMENTATION_HANDOVER_JSON: object with summary and next (short ASCII descriptions, no secrets, commands or raw logs). Keep the status first. This local-only marker is advisory and must not be included in public clarification text.'
+            $PromptText += [Environment]::NewLine+'For EVERY outcome, including failure or REVIEW, append exactly one IMPLEMENTATION_HANDOVER_JSON: object with summary, next, and review (object with exactly assumptions, decisions, changes, verification, failedAttempts, risks; each <=140 ASCII chars). State rationale and alternative, actual checks only and mark unchecked items. Use empty strings if unknown or not applicable. No secrets, commands or raw logs. Keep the status first. This local-only marker is advisory and must not be included in public clarification text.'
             Save-ImplementationReceipt $trial $phaseGoal $attemptId 'started'
         }catch{Write-Warning 'Could not persist implementation attempt start.'}
     }

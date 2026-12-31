@@ -63,7 +63,7 @@ try {
     $implementations=@($records|Where-Object phase -eq 'implementation')
     if($plans.Count -ne 2 -or $implementations.Count -ne 2 -or @($implementations|Where-Object {
         $_.version -ne 2 -or $_.pr -le 0 -or !$_.evidence.comparison -or $_.verification -eq 'unavailable' -or
-        $_.agentSummary.contractImpact -cne 'Preserve fixture isolation.'
+        $_.agentSummary.changes -cne 'Preserve fixture isolation.'
     }).Count){throw 'Ordinary plan or exact candidate evidence missing'}
     $open=@($records|Where-Object phase -eq 'review'|ForEach-Object {$_.findings}|Where-Object state -eq 'open')
     $closed=@($records|Where-Object phase -eq 'review'|ForEach-Object {$_.findings}|Where-Object state -eq 'verified-closed')
@@ -73,6 +73,8 @@ try {
     if($trials.Count -ne 4 -or @($trials|Where-Object {$_.actualModelUsage.input -ne 200}).Count){throw 'Ordinary usage samples missing'}
     $invocations=@(Get-ChildItem (Join-Path $kb 'phase-invocations') -File -Filter '*.json'|ForEach-Object {Get-Content $_.FullName -Raw|ConvertFrom-Json}|Where-Object issue -eq 45)
     if($invocations.Count -ne 4 -or @($invocations|Where-Object {$_.usage.input -ne 200 -or $_.launched -ne $true -or !$_.usageComplete}).Count){throw 'Actual invocation boundary failed to record every ordinary model call'}
+    $reviewStats=@($trials|Where-Object phase -ceq 'review')
+    if(@($reviewStats|Where-Object {$_.reviewDiscovery.briefAvailable -and $_.reviewDiscovery.independentOnly -eq 1}).Count -ne 1 -or @($reviewStats|Where-Object {$_.reviewDiscovery.briefAvailable -and $_.reviewDiscovery.newTotal -eq 0}).Count -ne 1){throw 'Missing review discovery evidence'}
     # Exercise a real failed dispatcher attempt and a fresh retry for that issue.
     'implement'|Set-Content "$dir/46"
     & $dispatcher -Mode Implement -ConfigPath "$dir/config.json" -Repo fixture/project -IssueNumber 46

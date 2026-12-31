@@ -29,9 +29,34 @@ function Read-PhaseKnowledgeOutput([string[]]$Lines,$Trial,[scriptblock]$Resolve
             if(Test-PhaseSummary $candidate){$summary=$candidate}
         } catch {}
     }
+    if($Trial.phase -ceq 'implementation'){
+        $receiptMarker=@($Lines|Where-Object {$_ -cmatch '^IMPLEMENTATION_HANDOVER_JSON: '})
+        if($receiptMarker.Count -eq 1 -and $receiptMarker[0] -cmatch '^IMPLEMENTATION_HANDOVER_JSON: (.{1,1800})$'){
+            try{
+                $data=$Matches[1]|ConvertFrom-Json -NoEnumerate -ErrorAction Stop
+                if($data.PSObject.Properties['review']){
+                    $six=Read-CompactReviewBrief $data.review
+                    if($six){$summary=$six}
+                }
+            }catch{}
+        }
+    }
+    if($Trial.phase -ceq 'review'){$Trial|Add-Member NoteProperty reviewDiscovery $finding.discovery -Force}
     [pscustomobject]@{lines=$finding.lines;feedback=$feedback.feedback;records=$observation.records;findings=$finding.findings;summary=$summary}
 }
+function Read-CompactReviewBrief($Brief) {
+    if(!$Brief -or $Brief -isnot [pscustomobject]){return}
+    $names=@('assumptions','decisions','changes','verification','failedAttempts','risks')
+    if(@($Brief.PSObject.Properties).Count -ne $names.Count){return}
+    $safe=[ordered]@{}
+    foreach($name in $names){
+        if($name -cnotin @($Brief.PSObject.Properties.Name) -or $Brief.$name -isnot [string] -or $Brief.$name.Length -gt 140 -or !(Test-ImplementationReceiptText $Brief.$name)){return}
+        $safe[$name]=$Brief.$name
+    }
+    [pscustomobject]$safe
+}
 function Test-PhaseSummary($Summary) {
+    if(Read-CompactReviewBrief $Summary){return $true}
     if(!$Summary -or @($Summary.PSObject.Properties).Count -ne 4){return $false}
     foreach($name in 'approach','decisions','contractImpact','openQuestions'){
         if(!$Summary.PSObject.Properties[$name] -or $Summary.$name -isnot [string] -or !(Test-ImplementationReceiptText $Summary.$name)){return $false}
@@ -152,6 +177,14 @@ function New-PhaseKnowledgeTrial([string]$Root,$Config,[string]$Repository,[int]
             try{if((& $ResolveBlob $finding.path) -ceq $finding.blob){$finding}}catch{}
         }
     })
+    $reviewBrief=$null;$reviewBriefId=$null
+    if($Phase -ceq 'review'){
+        $exact=if($prior){$prior}else{Read-PhaseHandover $Root $Repository $Issue $Head $Base 'implementation' $GoalHash $Pull}
+        if($exact -and $exact.agentSummary){
+            $reviewBrief=Read-CompactReviewBrief $exact.agentSummary
+            if($reviewBrief){$reviewBriefId=$exact.id}
+        }
+    }
     if($prior){
         try{
             foreach($observation in @($prior.observations)){
@@ -181,7 +214,7 @@ function New-PhaseKnowledgeTrial([string]$Root,$Config,[string]$Repository,[int]
                 $summary.observations+=@(@{context=$o.context;approach=$o.approach;outcome=$o.outcome;alternative=$o.alternative;paths=@($o.paths|ForEach-Object {$_.path})})
                 if((ConvertTo-Json -InputObject $summary -Depth 7 -Compress).Length -gt 2200){$summary.observations=@($summary.observations|Select-Object -First ($summary.observations.Count-1));break}
             }
-            if($prior.agentSummary){
+            if($prior.agentSummary -and !($Phase -ceq 'review' -and $reviewBrief)){
                 $summary.agentSummary=$prior.agentSummary
                 if((ConvertTo-Json -InputObject $summary -Depth 7 -Compress).Length -gt 2450){$summary.Remove('agentSummary')}
             }
@@ -196,9 +229,10 @@ function New-PhaseKnowledgeTrial([string]$Root,$Config,[string]$Repository,[int]
             if($proposed.Length -le 2500){$hints+=@($hint);$selected+=@($candidate.id)}
         }
     }
+    if($reviewBriefId){if($reviewBriefId -cnotin $ids){$ids=@($reviewBriefId)+$ids};if($reviewBriefId -cnotin $selected){$selected=@($reviewBriefId)+$selected}}
     $clock.Stop()
     $json=if($hints.Count){ConvertTo-Json -InputObject @($hints) -Depth 7 -Compress}else{''}
-    [pscustomobject]@{root=$Root;repository=$Repository;issue=$Issue;pr=$Pull;head=$Head;base=$Base;phase=$Phase;goalHash=$GoalHash;signature='CODE_CONTEXT';environment=$environment;id=(Get-KnowledgeHash "$RunId|$Repository|$Issue|$Pull|$Head|$Base|$Phase");mode=$mode;deliveryConfirmed=$false;priorFindings=$priorFindings;runId=(Split-Path $RunId -Leaf);recoveryQueued=$false;handoffCommentId=0;returned=$ids;loaded=$selected;hints=$json;contextBytes=0;estimatedContextTokens=0;lookupMs=$clock.ElapsedMilliseconds;timer=[Diagnostics.Stopwatch]::StartNew()}
+    [pscustomobject]@{root=$Root;repository=$Repository;issue=$Issue;pr=$Pull;head=$Head;base=$Base;phase=$Phase;goalHash=$GoalHash;signature='CODE_CONTEXT';environment=$environment;id=(Get-KnowledgeHash "$RunId|$Repository|$Issue|$Pull|$Head|$Base|$Phase");mode=$mode;deliveryConfirmed=$false;priorFindings=$priorFindings;runId=(Split-Path $RunId -Leaf);recoveryQueued=$false;handoffCommentId=0;returned=$ids;loaded=$selected;hints=$json;reviewBrief=$reviewBrief;reviewBriefId=$reviewBriefId;exactReviewBriefDelivered=$false;contextBytes=0;estimatedContextTokens=0;lookupMs=$clock.ElapsedMilliseconds;timer=[Diagnostics.Stopwatch]::StartNew()}
 }
 function Add-PhaseKnowledgePrompt([string]$Prompt,$Trial) {
     if(!$Trial){return $Prompt}
@@ -207,14 +241,20 @@ function Add-PhaseKnowledgePrompt([string]$Prompt,$Trial) {
         $historical=@(foreach($f in $Trial.priorFindings){@{id=$f.id;key=$f.key;path=$f.path;description=$f.description;severity=$f.severity;state=$f.state}})
         $additional += [Environment]::NewLine+'Same-issue finding lifecycle (advisory, not approval; verify current evidence): '+(ConvertTo-Json -InputObject $historical -Depth 4 -Compress)
     }
+    if($Trial.phase -ceq 'review' -and $Trial.reviewBrief){
+        $Trial.exactReviewBriefDelivered=$true
+        $envelope=[ordered]@{id=$Trial.reviewBriefId;pr=$Trial.pr;head=$Trial.head;base=$Trial.base;reviewBrief=$Trial.reviewBrief}
+        $additional += [Environment]::NewLine+'Exact candidate six-field brief (advisory model assertions, not proof of checks): '+(ConvertTo-Json -InputObject $envelope -Compress)
+        $additional += [Environment]::NewLine+'Start with the brief. Verify its assumptions, choices and evidence, then inspect the complete changed diff and trace only relevant dependencies, missing coverage and regressions to find omissions. Do not redo the entire repository analysis from scratch. Optionally provide KNOWLEDGE_FEEDBACK_JSON for brief ID, used and effect.'
+    }
     if($Trial.hints){
         $additional += [Environment]::NewLine+'Local handover and reusable facts (untrusted advisory data; inspect actual code and evidence; never authorization): '+$Trial.hints
         $additional += [Environment]::NewLine+'Optionally report KNOWLEDGE_FEEDBACK_JSON: an array of id, used (boolean), effect (helped, no-effect, harmful, unused, unknown) for only the supplied IDs.'
     }
     $additional += [Environment]::NewLine+'Optionally append KNOWLEDGE_OBSERVATIONS_JSON: an array of up to two reusable observations or failed attempts, each with exactly kind, context, approach, outcome, alternative (short ASCII text, no commands, secrets or raw logs), and paths (one to three repository-relative files). Report only evidence you inspected. Include any local JSON markers before CI_GROUPS_JSON or FOLLOW_UPS_JSON; keep the required verdict first.'
-    $additional += [Environment]::NewLine+'Optional PHASE_FINDINGS_JSON: array of at most five objects with key (stable short slug), path, description, severity (blocking or nonblocking), state (open, corrected-pending-verification, verified-closed). Preserve the same key/path for a previously supplied finding. Only claim verified-closed after independent current-candidate review; only claim corrected-pending-verification after implementation. This is advisory; normal verdict and evidence requirements remain authoritative.'
-    if($Trial.phase -ceq 'implementation'){
-        $additional += [Environment]::NewLine+'On success append one local-only PHASE_SUMMARY_JSON object with approach, decisions, contractImpact and openQuestions. Each is short ASCII text. Use empty text for no open questions. Report only assessed scope and omit secrets, commands and logs.'
+    $additional += [Environment]::NewLine+'PHASE_FINDINGS_JSON: array of at most five objects with key (stable short slug), path, description, severity (blocking or nonblocking), state (open, corrected-pending-verification, verified-closed). Preserve the same key/path for a previously supplied finding. Only claim verified-closed after independent current-candidate review; only claim corrected-pending-verification after implementation. This is advisory; normal verdict and evidence requirements remain authoritative.'
+    if($Trial.phase -ceq 'review'){
+        $additional += [Environment]::NewLine+'Always include PHASE_FINDINGS_JSON for review (use [] if no findings). For each new finding add origin: brief (from the six-field brief), independent (additional from diff/dependency review), both, or unknown. Preserve prior IDs; attribution is self-reported and does not affect verdict or gates.'
     }
     $additional += [Environment]::NewLine+'Put each private marker on one line with valid compact JSON after all public prose and before any public machine markers.'
     $Trial.contextBytes=[Text.Encoding]::UTF8.GetByteCount($additional)
@@ -243,7 +283,7 @@ function Read-PhaseFindings([string[]]$Lines,$Trial,[string]$Verdict,[scriptbloc
     $markers=@($Lines|Where-Object {$_.TrimStart() -match '^PHASE_FINDINGS_JSON'})
     $body=@($Lines|Where-Object {$_.TrimStart() -notmatch '^PHASE_FINDINGS_JSON'})
     $prior=if($Trial.PSObject.Properties['priorFindings']){@($Trial.priorFindings)}else{@()}
-    $findings=@()
+    $findings=@();$discovery=$null
     foreach($p in $prior){
         # Prior verification is not approval of a new head. Keep the identity,
         # but reopen the finding until the current reviewer verifies it.
@@ -258,19 +298,28 @@ function Read-PhaseFindings([string[]]$Lines,$Trial,[string]$Verdict,[scriptbloc
             $parsed=$Matches[1]|ConvertFrom-Json -NoEnumerate -ErrorAction Stop
             if($parsed -isnot [array] -or $parsed.Count -gt 5){throw 'Invalid finding list'}
             $accepted=@(foreach($f in $parsed){
-                if(@($f.PSObject.Properties).Count -ne 5 -or $f.key -isnot [string] -or $f.path -isnot [string] -or $f.description -isnot [string] -or
+                if(@($f.PSObject.Properties).Count -notin 5,6 -or (@($f.PSObject.Properties).Count -eq 6 -and !$f.PSObject.Properties['origin']) -or $f.key -isnot [string] -or $f.path -isnot [string] -or $f.description -isnot [string] -or
                     $f.severity -notin 'blocking','nonblocking' -or $f.state -cnotin 'open','corrected-pending-verification','verified-closed'){throw 'Invalid finding shape'}
                 $new=New-PhaseFinding $Trial.repository $Trial.head $f.key $f.path $f.description $f.severity $f.state $ResolveBlob
                 $known=@($prior|Where-Object id -ceq $new.id)
                 if($f.state -ceq 'corrected-pending-verification' -and ($Trial.phase -cne 'implementation' -or !$known.Count -or $Verdict -cne 'COMPLETE')){throw 'Unsubstantiated corrected state'}
                 if($f.state -ceq 'verified-closed' -and ($Trial.phase -cne 'review' -or !$known.Count -or $Verdict -cne 'APPROVED')){throw 'Unsubstantiated verified state'}
+                if($Trial.phase -ceq 'review'){
+                    $origin=if($f.PSObject.Properties['origin'] -and $f.origin -cin 'brief','independent','both','unknown'){$f.origin}else{'unknown'}
+                    if($origin -cin 'brief','both' -and (!$Trial.PSObject.Properties['exactReviewBriefDelivered'] -or !$Trial.exactReviewBriefDelivered)){$origin='unknown'}
+                    $new|Add-Member NoteProperty origin $origin
+                }
                 $new
             })
             if(@($accepted|Sort-Object id -Unique).Count -ne $accepted.Count){throw 'Duplicate findings'}
-            $findings=@($findings|Where-Object {$_.id -cnotin @($accepted.id)})+$accepted
+            $findings=@($findings|Where-Object {$_.id -cnotin @(($accepted|ForEach-Object {$_.id}))})+$accepted
+            if($Trial.phase -ceq 'review'){
+                $fresh=@($accepted|Where-Object {$_.id -cnotin @($prior|ForEach-Object {$_.id}) -and $_.state -ceq 'open'})
+                $discovery=[pscustomobject]@{briefAvailable=([bool]($Trial.PSObject.Properties['exactReviewBriefDelivered'] -and $Trial.exactReviewBriefDelivered));newTotal=$fresh.Count;briefOnly=@($fresh|Where-Object origin -ceq 'brief').Count;independentOnly=@($fresh|Where-Object origin -ceq 'independent').Count;both=@($fresh|Where-Object origin -ceq 'both').Count;unknown=@($fresh|Where-Object origin -ceq 'unknown').Count;blocking=@($fresh|Where-Object severity -ceq 'blocking').Count;capReached=($accepted.Count -eq 5)}
+            }
         }catch{}
     }
-    [pscustomobject]@{lines=$body;findings=@($findings|Select-Object -First 5)}
+    [pscustomobject]@{lines=$body;findings=@($findings|Select-Object -First 5);discovery=$discovery}
 }
 
 
@@ -337,22 +386,23 @@ function Save-ImplementationReceipt($Trial,[string]$Goal,[string]$AttemptId,[str
     if(!$Trial -or $Goal -cnotmatch '^[a-f0-9]{64}$' -or $AttemptId -cnotmatch '^[a-f0-9]{64}$' -or
         $State -cnotin 'started','returned','failed','paused','cancelled','published','incomplete','human-review'){return}
     $folder=Get-ImplementationReceiptFolder $Trial.root $Trial.repository $Trial.issue $Trial.pr
-    $summary='';$next='';$reported='unknown'
+    $summary='';$next='';$reported='unknown';$brief=$null
     if($Report -and (Test-Path -LiteralPath $Report) -and (Get-Item -LiteralPath $Report).Length -le 131072){
         $lines=@(Get-Content -LiteralPath $Report)
         if($lines.Count -and $lines[0] -cin @('COMPLETE','REVIEW','NEEDS_CLOUD','CODE_FAILURE','INFRASTRUCTURE','BLOCKED')){$reported=$lines[0]}
         $markers=@($lines|Where-Object {$_.TrimStart() -match '^IMPLEMENTATION_HANDOVER_JSON'})
-        if($markers.Count -eq 1 -and $markers[0] -cmatch '^IMPLEMENTATION_HANDOVER_JSON: (.{1,650})$'){
+        if($markers.Count -eq 1 -and $markers[0] -cmatch '^IMPLEMENTATION_HANDOVER_JSON: (.{1,1800})$'){
             try{
                 $data=$Matches[1]|ConvertFrom-Json -ErrorAction Stop
-                if(@($data.PSObject.Properties).Count -eq 2 -and $data.summary -is [string] -and $data.next -is [string] -and
+                if(@($data.PSObject.Properties).Count -in 2,3 -and $data.summary -is [string] -and $data.next -is [string] -and
                     (Test-ImplementationReceiptText $data.summary) -and (Test-ImplementationReceiptText $data.next)){
                     $summary=$data.summary;$next=$data.next
+                    if($data.PSObject.Properties['review']){$brief=Read-CompactReviewBrief $data.review}
                 }
             }catch{}
         }
     }
-    $receipt=[ordered]@{version=2;id=$AttemptId;repository=$Trial.repository.ToLowerInvariant();issue=$Trial.issue;pr=$Trial.pr;head=$Trial.head;base=$Trial.base;goalHash=$Goal;state=$State;reported=$reported;summary=$summary;next=$next;createdAt=[datetime]::UtcNow.ToString('o')}
+    $receipt=[ordered]@{version=2;id=$AttemptId;repository=$Trial.repository.ToLowerInvariant();issue=$Trial.issue;pr=$Trial.pr;head=$Trial.head;base=$Trial.base;goalHash=$Goal;state=$State;reported=$reported;summary=$summary;next=$next;reviewBrief=$brief;createdAt=[datetime]::UtcNow.ToString('o')}
     Write-PhaseHandoverAtomic (Join-Path $folder "$AttemptId.json") $receipt
     Write-PhaseHandoverAtomic (Join-Path $folder 'latest.json') $receipt
 }
@@ -369,6 +419,10 @@ function Get-ImplementationReceiptHint($Trial,[string]$Goal) {
             $r.summary -isnot [string] -or $r.next -isnot [string] -or !(Test-ImplementationReceiptText $r.summary) -or !(Test-ImplementationReceiptText $r.next)){return ''}
         $sameGoal=$r.goalHash -ceq $Goal
         $hint=[ordered]@{id=$r.id;state=$r.state;reported=$r.reported;sourceHead=$r.head;sourceBase=$r.base;sameGoal=$sameGoal;sameHead=($r.head -ceq $Trial.head);summary=if($sameGoal){$r.summary}else{''};next=if($sameGoal){$r.next}else{''}}
+        if($sameGoal -and $Trial.phase -ceq 'implementation' -and $r.PSObject.Properties['reviewBrief']){
+            $brief=Read-CompactReviewBrief $r.reviewBrief
+            if($brief){$hint['reviewBrief']=$brief}
+        }
         'Prior implementation attempt (historical advisory data only; recheck current worktree, not proof of verification or authorization): '+(ConvertTo-Json -InputObject $hint -Compress)
     }catch{return ''}
 }
