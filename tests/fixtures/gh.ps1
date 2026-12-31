@@ -7,10 +7,10 @@ function Get-Sample([int]$id) {
 }
 function Read-FixturePR($Id) {
     $p=Get-Content "$dir/pr$Id" -Raw | ConvertFrom-Json
-    if ($Id -in '15','17','32','33') {
+    if ($Id -in '15','17','32','33','45') {
         $head = & $env:REAL_GIT -C "$dir/remote" rev-parse "refs/heads/$($p.headRefName)"
         $p.headRefOid=$head
-        $p | Add-Member -NotePropertyName baseRefOid -NotePropertyValue (& $env:REAL_GIT -C "$dir/remote" merge-base refs/heads/main $head) -Force
+        $p | Add-Member -NotePropertyName baseRefOid -NotePropertyValue (& $env:REAL_GIT -C "$dir/remote" rev-parse "refs/heads/$($p.baseRefName)") -Force
         if (!$p.PSObject.Properties['isDraft']) { $p | Add-Member -NotePropertyName isDraft -NotePropertyValue $true }
         $p | Add-Member -NotePropertyName mergeable -NotePropertyValue 'MERGEABLE' -Force
         $p | Add-Member -NotePropertyName mergeStateStatus -NotePropertyValue 'CLEAN' -Force
@@ -90,7 +90,7 @@ elseif ($args[0] -eq 'issue') {
 } elseif ($args[0] -eq 'pr') {
     $id = $args[2] -replace '^(?:pr|https://github.com/fixture/project/pull/)',''
     if ($args[1] -eq 'checks') {
-        if ($id -notin '15','17','33') {throw 'Unexpected checks fixture'}
+        if (!(Test-Path -LiteralPath "$dir/pr$id")) {throw 'Unexpected checks fixture'}
         if ($id -eq '33'){
             $status=Get-Content "$dir/checks33"
             if($status -eq 'pending'){
@@ -101,6 +101,11 @@ elseif ($args[0] -eq 'issue') {
         }
         if ($args -contains '--required') { (Read-FixturePR $id).headRefOid | Add-Content "$dir/required$id" }
         '[{"bucket":"pass","name":"tests","state":"SUCCESS","workflow":"CI"}]'
+    } elseif ($args[1] -eq 'comment' -and $id -eq '45') {
+        if($args -notcontains '--body'){throw 'Expected compact public review status only'}
+        $body=$args[[array]::IndexOf($args,'--body')+1]
+        if($body -match 'PHASE_FINDINGS_JSON|KNOWLEDGE_|Preserve fixture isolation|Fix private fixture contract'){throw 'Machine phase data leaked into GitHub comment'}
+        $body|Add-Content "$dir/public-review45"
     } elseif ($args[1] -eq 'ready') {
         $p=Read-FixturePR $id; $p.isDraft=$false; $p|ConvertTo-Json -Compress|Set-Content "$dir/pr$id"
     } elseif ($args[1] -eq 'merge') {
@@ -118,9 +123,16 @@ elseif ($args[0] -eq 'issue') {
         $sha = & $env:REAL_GIT -C "$dir/remote" rev-parse "refs/heads/$branch"
         & $env:REAL_GIT -C "$dir/remote" update-ref "refs/pull/$id/head" $sha
         $url="https://github.com/fixture/project/pull/$id"
-        @{number=[int]$id;body=$args[[array]::IndexOf($args,'--body')+1];state='OPEN';headRefOid=$sha;baseRefName='main';headRefName=$branch;url=$url;isCrossRepository=$false} | ConvertTo-Json -Compress | Set-Content "$dir/pr$id"
+        $fixtureBase=& $env:REAL_GIT -C "$dir/remote" rev-parse refs/heads/main
+        @{number=[int]$id;body=$args[[array]::IndexOf($args,'--body')+1];state='OPEN';headRefOid=$sha;baseRefName='main';baseRefOid=$fixtureBase;headRefName=$branch;url=$url;isCrossRepository=$false} | ConvertTo-Json -Compress | Set-Content "$dir/pr$id"
         $url
     } elseif ($args[1] -eq 'view') {
+        # The reopened worker's explicit --json lookup must request its exact
+        # base identity, not accidentally pass because this fixture overreturns.
+        if($id -eq '4' -and '-R' -in $args -and $args -contains '--json'){
+            $fields=$args[[array]::IndexOf($args,'--json')+1] -split ','
+            if('headRefOid' -in $fields -and 'baseRefName' -in $fields -and 'baseRefOid' -notin $fields){throw 'Reopened PR lookup omitted exact target base'}
+        }
         if (Test-Path "$dir/archived$id") { Get-Content "$dir/archived$id" }
         else { Read-FixturePR $id | ConvertTo-Json -Compress }
     } elseif ($args[1] -eq 'edit') {

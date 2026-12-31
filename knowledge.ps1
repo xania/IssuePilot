@@ -143,19 +143,28 @@ function Get-KnowledgeUsage([string]$AgentOutputFile) {
     if(!$AgentOutputFile){return $null}
     $path="$AgentOutputFile.jsonl"
     if(!(Test-Path -LiteralPath $path)){return $null}
-    $totals=@{input=0L;cached=0L;output=0L;turns=0}
+    $totals=@{input=0L;cached=0L;output=0L;turns=0;complete=$true}
     if((Get-Item -LiteralPath $path).Length -gt 134217728){return $null}
+    $starts=0;$completions=0
     foreach($line in [IO.File]::ReadLines($path)){
+        if($line -match '"type"\s*:\s*"turn.started"'){$starts++}
+        if($line -match '"type"\s*:\s*"(turn.failed|error)"'){$totals.complete=$false}
         if($line -notmatch '"type"\s*:\s*"turn.completed"'){continue}
+        $completions++
         try {
             $e=$line|ConvertFrom-Json -ErrorAction Stop
-            if($e.type -cne 'turn.completed' -or !$e.usage){continue}
+            if($e.type -cne 'turn.completed' -or !$e.usage){$totals.complete=$false;continue}
             $u=$e.usage
-            if(@($u.input_tokens,$u.cached_input_tokens,$u.output_tokens|Where-Object {$_ -notmatch '^[0-9]+$'}).Count){continue}
-            $totals.input += [long]$u.input_tokens;$totals.cached += [long]$u.cached_input_tokens;$totals.output += [long]$u.output_tokens;$totals.turns++
-        } catch {}
+            if(@($u.input_tokens,$u.cached_input_tokens,$u.output_tokens|Where-Object {$_ -notmatch '^[0-9]+$'}).Count){$totals.complete=$false;continue}
+            $inputCount=[long]$u.input_tokens
+            $cachedCount=[long]$u.cached_input_tokens
+            $outputCount=[long]$u.output_tokens
+            if($cachedCount -gt $inputCount){$totals.complete=$false;continue}
+            $totals.input += $inputCount;$totals.cached += $cachedCount;$totals.output += $outputCount;$totals.turns++
+        } catch {$totals.complete=$false}
     }
-    if($totals.turns){return $totals}
+    if($starts -gt $completions -or (Test-Path -LiteralPath "$path.incomplete")){$totals.complete=$false}
+    if($totals.turns){$totals.uncached=$totals.input-$totals.cached;return $totals}
     return $null
 }
 function Complete-KnowledgeTrial($Trial,$Feedback,[string]$Verdict,[string]$OutputFile) {
@@ -170,6 +179,10 @@ function Complete-KnowledgeTrial($Trial,$Feedback,[string]$Verdict,[string]$Outp
         $event
     })
     $record=@{version=1;trial=$Trial.id;repo=$Trial.repository;signature=$Trial.signature;environment=$Trial.environment;head=$Trial.head;issue=$Trial.issue;mode=$Trial.mode;deliveryConfirmed=$Trial.deliveryConfirmed;runId=$Trial.runId;recoveryQueued=$Trial.recoveryQueued;handoffCommentId=$Trial.handoffCommentId;records=$events;estimatedContextTokens=$Trial.estimatedContextTokens;actualModelUsage=Get-KnowledgeUsage $OutputFile;elapsedMs=$Trial.timer.ElapsedMilliseconds;lookupMs=$Trial.lookupMs;triageVerdict=$Verdict;verifiedRecovery='unknown';createdAt=[datetime]::UtcNow.ToString('o')}
+    if($Trial.PSObject.Properties['phase']){
+        $record['phase']=$Trial.phase;$record['base']=$Trial.base;$record['pr']=$Trial.pr
+        $record['contextBytes']=$Trial.contextBytes
+    }
     Write-KnowledgeJsonOnce (Join-Path (Join-Path $Trial.root 'trials') "$($Trial.id).json") $record
 }
 
@@ -216,34 +229,132 @@ function Get-KnowledgeSum($Items,[string]$Property) {
     foreach($item in @($Items)){if($item -and $item.PSObject.Properties[$Property] -and $null -ne $item.$Property){$sum+=[long]$item.$Property}}
     return $sum
 }
-function Get-KnowledgePilotReport([string]$Root,[string]$RunsRoot) {
-    $folder=Join-Path $Root 'trials'
+# Read durable invocation receipts separately from per-trial context feedback.
+# No raw agent logs, prompt text or unverified token estimates are used here.
+function Read-KnowledgeInvocations([string]$Root) {
+    $folder=Join-Path $Root 'phase-invocations'
     if(!(Test-Path -LiteralPath $folder)){return}
-    $trials=@(foreach($file in Get-ChildItem -LiteralPath $folder -File -Filter '*.json'){
+    foreach($file in Get-ChildItem -LiteralPath $folder -File -Filter '*.json'){
+        try{
+            if($file.Length -gt 4096 -or $file.BaseName -cnotmatch '^[a-f0-9]{64}$'){continue}
+            $r=Get-Content -LiteralPath $file.FullName -Raw|ConvertFrom-Json -ErrorAction Stop
+            if($r.version -ne 1 -or $r.id -cne $file.BaseName -or $r.trial -cnotmatch '^[a-f0-9]{64}$' -or
+                $r.repo -notmatch '^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$' -or $r.phase -cnotin 'implementation','review' -or
+                $r.role -cnotin 'implementation','independent-review','preliminary-review' -or
+                $r.mode -cnotin 'record','observe','retrieve' -or $r.state -cnotin 'started','returned','failed','paused','cancelled' -or
+                $r.provider -cnotin 'Codex','Ollama','unknown' -or $r.model -cnotmatch '^[A-Za-z0-9_.:/-]{1,100}$' -or
+                $r.issue -le 0 -or $r.pr -lt 0 -or $r.head -cnotmatch '^[a-f0-9]{40,64}$' -or $r.base -cnotmatch '^[a-f0-9]{40,64}$' -or
+                ($null -ne $r.launched -and $r.launched -isnot [bool]) -or $r.usageComplete -isnot [bool]){continue}
+            if($null -ne $r.usage){
+                if(@($r.usage.input,$r.usage.cached,$r.usage.output,$r.usage.turns|Where-Object {$_ -notmatch '^[0-9]+$'}).Count -or
+                    $r.usage.cached -gt $r.usage.input -or $r.usage.turns -le 0){continue}
+            }
+            $r
+        }catch{}
+    }
+}
+function Get-InvocationUsageSummary($Invocations) {
+    $items=@($Invocations|Where-Object {$_})
+    # Pre-launch pauses are not billable. Unknown launch/usage remains unknown.
+    $possible=@($items|Where-Object {$_.launched -ne $false})
+    $samples=@($possible|Where-Object {$null -ne $_.usage})
+    $usage=@($samples|ForEach-Object {$_.usage})
+    $input=Get-KnowledgeSum $usage input
+    $cached=Get-KnowledgeSum $usage cached
+    [pscustomobject]@{
+        invocations=$items.Count;confirmedLaunched=@($items|Where-Object {$_.launched -eq $true}).Count
+        notLaunched=$items.Count-$possible.Count;usageSamples=$samples.Count
+        missingUsage=$possible.Count-$samples.Count;partialUsage=@($samples|Where-Object {!$_.usageComplete}).Count
+        input=$input;cached=$cached;uncached=$input-$cached;output=(Get-KnowledgeSum $usage output)
+    }
+}
+# Explicit baseline comparison: cohorts remain separate and matched by
+# environment/model/role/issue or, for end-to-end totals, issue and model.
+function Get-KnowledgeInvocationReport([string]$Root,[switch]$TotalsByIssue) {
+    $items=@(Read-KnowledgeInvocations $Root)
+    $fields=@('repo','issue','environment','provider','model','mode')
+    if(!$TotalsByIssue){$fields+=@('phase','role')}
+    foreach($group in @($items|Group-Object -Property $fields)){
+        $first=$group.Group[0];$metrics=Get-InvocationUsageSummary $group.Group
+        [pscustomobject]@{
+            repo=$first.repo;issue=$first.issue;environment=$first.environment;provider=$first.provider;model=$first.model;mode=$first.mode
+            phase=if(!$TotalsByIssue){$first.phase}else{'all'};role=if(!$TotalsByIssue){$first.role}else{'all'}
+            prs=@($group.Group.pr|Sort-Object -Unique);metrics=$metrics
+        }
+    }
+}
+function Get-KnowledgeBaselineComparison([string]$Root) {
+    $rows=@(Get-KnowledgeInvocationReport $Root)
+    foreach($group in @($rows|Group-Object -Property repo,issue,environment,provider,model,phase,role)){
+        $baseline=@($group.Group|Where-Object mode -in 'record','observe')
+        $retrieve=@($group.Group|Where-Object mode -eq 'retrieve')
+        foreach($control in $baseline){foreach($candidate in $retrieve){
+            [pscustomobject]@{repo=$control.repo;issue=$control.issue;environment=$control.environment;provider=$control.provider;model=$control.model;phase=$control.phase;role=$control.role
+                baselineMode=$control.mode;baseline=$control.metrics;retrieve=$candidate.metrics
+                comparableCompleteSamples=($control.model -cne 'unknown' -and $control.provider -cne 'unknown' -and $control.metrics.usageSamples -gt 0 -and $candidate.metrics.usageSamples -gt 0 -and
+                    !$control.metrics.missingUsage -and !$candidate.metrics.missingUsage -and !$control.metrics.partialUsage -and !$candidate.metrics.partialUsage)
+                interpretation='Descriptive usage only; task and candidate equivalence not established.'
+            }
+        }}
+    }
+}
+
+function Get-KnowledgePilotReport([string]$Root,[string]$RunsRoot,[switch]$ByIssue) {
+    $folder=Join-Path $Root 'trials'
+    $invocations=@(Read-KnowledgeInvocations $Root)
+    if(!(Test-Path -LiteralPath $folder) -and !$invocations.Count){return}
+    $trials=@(foreach($file in @(if(Test-Path -LiteralPath $folder){Get-ChildItem -LiteralPath $folder -File -Filter '*.json'})){
         try{if($file.Length -le 16384){$r=Get-Content -LiteralPath $file.FullName -Raw|ConvertFrom-Json -ErrorAction Stop;if($r.version -eq 1){$r}}}catch{}
     })
-    foreach($group in @($trials|Group-Object repo,signature,environment,mode)){
+    # A crash or early return may have invocation receipts but no completed contextual trial.
+    $known=@($trials|ForEach-Object {$_.trial})
+    foreach($group in @($invocations|Group-Object trial)){
+        if($group.Name -cin $known){continue}
+        $first=$group.Group[0]
+        $trials+=@([pscustomobject]@{version=1;trial=$first.trial;repo=$first.repo;signature=$first.signature;environment=$first.environment;head=$first.head;issue=$first.issue;pr=$first.pr;phase=$first.phase;mode=$first.mode;records=@();actualModelUsage=$null;triageVerdict='unknown';contextMeasured=$false;estimatedContextTokens=0;contextBytes=0;elapsedMs=0;lookupMs=0;createdAt=$first.createdAt})
+    }
+    $groupFields=@('repo','signature','environment','mode','phase')
+    if($ByIssue){$groupFields+=@('issue','pr')}
+    foreach($group in @($trials|Group-Object -Property $groupFields)){
         $items=@($group.Group)
         $records=@($items|ForEach-Object {@($_.records)}|Where-Object {$_})
-        $usage=@($items|Where-Object {$_.actualModelUsage})
+        $groupInvocations=@($invocations|Where-Object {$_.trial -cin @($items.trial)})
+        $invokedTrials=@($groupInvocations|ForEach-Object {$_.trial})
+        $measured=Get-InvocationUsageSummary $groupInvocations
+        # Legacy trial-only records predate per-invocation accounting; never double count.
+        $legacy=@($items|Where-Object {$_.trial -cnotin $invokedTrials})
+        $usage=@($legacy|Where-Object {$_.actualModelUsage})
+        $actualInput=(Get-KnowledgeSum @($usage|ForEach-Object {$_.actualModelUsage}) input)+$measured.input
+        $actualCached=(Get-KnowledgeSum @($usage|ForEach-Object {$_.actualModelUsage}) cached)+$measured.cached
+        $reviewInvocations=@($groupInvocations|Where-Object {$_.role -ceq 'independent-review'})
         $recoveries=@($items|ForEach-Object {Get-KnowledgeRecoveryEvidence $_ $RunsRoot}|Where-Object {$_})
         $repairAttempts=@($recoveries|ForEach-Object {@($_.attempts)}|Where-Object {$_})
         $repairUsage=@($repairAttempts|Where-Object {$null -ne $_.input_tokens -and $null -ne $_.cached_input_tokens -and $null -ne $_.output_tokens})
         [pscustomobject]@{
-            repo=$items[0].repo;signature=$items[0].signature;environment=$items[0].environment;mode=$items[0].mode
+            repo=$items[0].repo;signature=$items[0].signature;environment=$items[0].environment;mode=$items[0].mode;phase=if($items[0].PSObject.Properties['phase']){$items[0].phase}else{'error-triage'}
+            issue=if($ByIssue){$items[0].issue}else{$null}
+            pr=if($ByIssue -and $items[0].PSObject.Properties['pr']){$items[0].pr}else{$null}
+            reviewRounds=if($items[0].PSObject.Properties['phase'] -and $items[0].phase -ceq 'review'){$legacy.Count+@($reviewInvocations|Group-Object trial).Count}else{0}
             trials=$items.Count;misses=@($items|Where-Object {!$_.records.Count}).Count
             returned=$records.Count;selected=@($records|Where-Object {$_.PSObject.Properties['selected'] -and $_.selected}).Count;loaded=@($records|Where-Object loaded).Count
             used=@($records|Where-Object {$_.used -eq $true}).Count
             explicitlyUnused=@($records|Where-Object {$_.used -eq $false}).Count
             helped=@($records|Where-Object effect -eq 'helped').Count
+            neutral=@($records|Where-Object effect -eq 'no-effect').Count
             harmed=@($records|Where-Object effect -eq 'harmful').Count
             unknown=@($records|Where-Object effect -eq 'unknown').Count
             estimatedContextTokens=Get-KnowledgeSum $items estimatedContextTokens
+            contextBytes=Get-KnowledgeSum $items contextBytes
             deliveryConfirmed=@($items|Where-Object {$_.PSObject.Properties['deliveryConfirmed'] -and $_.deliveryConfirmed}).Count
-            actualUsageSamples=$usage.Count
-            actualInputTokens=Get-KnowledgeSum @($usage|ForEach-Object {$_.actualModelUsage}) input
-            actualCachedTokens=Get-KnowledgeSum @($usage|ForEach-Object {$_.actualModelUsage}) cached
-            actualOutputTokens=Get-KnowledgeSum @($usage|ForEach-Object {$_.actualModelUsage}) output
+            actualUsageSamples=$usage.Count+$measured.usageSamples
+            invocationAttempts=$measured.invocations
+            missingUsageSamples=$legacy.Count-$usage.Count+$measured.missingUsage
+            partialUsageSamples=$measured.partialUsage
+            modelIdentities=@($groupInvocations|ForEach-Object {"$($_.provider)/$($_.model)"}|Sort-Object -Unique)
+            actualInputTokens=$actualInput
+            actualCachedTokens=$actualCached
+            actualUncachedTokens=$actualInput-$actualCached
+            actualOutputTokens=(Get-KnowledgeSum @($usage|ForEach-Object {$_.actualModelUsage}) output)+$measured.output
             elapsedMs=Get-KnowledgeSum $items elapsedMs
             lookupMs=Get-KnowledgeSum $items lookupMs
             repairProposed=@($items|Where-Object triageVerdict -eq 'REPAIR').Count

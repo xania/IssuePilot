@@ -19,6 +19,9 @@ Start your final response with one status on its own line. Use REVIEW if a human
     if (Get-Variable -Name verificationPolicy -ValueOnly -ErrorAction SilentlyContinue) {
         $prompt += [Environment]::NewLine + 'The trusted dispatcher independently runs the required repository build and tests in strict isolation on the final commit. Leave that verification to the dispatcher. Report COMPLETE for completed implementation work and describe only checks you actually ran.'
     }
+    if(Get-Variable -Name implementationPhaseTrial -ValueOnly -ErrorAction SilentlyContinue){
+        $prompt=Add-PhaseKnowledgePrompt $prompt $implementationPhaseTrial
+    }
     $correctionHandoff = Get-LocalCorrectionHandoff
     $repair=Get-Variable -Name errorRepairPrompt -ValueOnly -ErrorAction SilentlyContinue
     if ($repair) { $prompt += [Environment]::NewLine + $repair }

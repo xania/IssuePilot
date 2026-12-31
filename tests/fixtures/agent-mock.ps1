@@ -35,6 +35,54 @@ if ($prompt -notmatch 'Diagnose failed approved issue') {
     }
 }
 
+if ($id -eq '46') {
+    if($args -contains 'read-only'){
+        'BLOCKED'|Set-Content $file
+        '{"type":"turn.completed","usage":{"input_tokens":90,"cached_input_tokens":10,"output_tokens":9}}'
+        exit 0
+    }
+    if($prompt -notmatch 'IMPLEMENTATION_HANDOVER_JSON'){throw 'Attempt did not request a handover'}
+    if(!(Test-Path "$env:FIXTURE/failed46")){
+        'failed'|Set-Content "$env:FIXTURE/failed46"
+        'INFRASTRUCTURE','IMPLEMENTATION_HANDOVER_JSON: {"summary":"Restore failed in sandbox.","next":"Try verified restore."}'|Set-Content $file
+        '{"type":"turn.completed","usage":{"input_tokens":175,"cached_input_tokens":25,"output_tokens":15}}'
+    }else{
+        if($prompt -notmatch 'Restore failed in sandbox' -or $prompt -notmatch 'Prior implementation attempt'){throw 'Retry lacked failed-attempt receipt'}
+        'success'|Set-Content 'file46'
+        'COMPLETE','IMPLEMENTATION_HANDOVER_JSON: {"summary":"Restore succeeded.","next":"Independent review."}'|Set-Content $file
+    }
+    exit 0
+}
+if ($id -eq '45') {
+    if($prompt -notmatch 'KNOWLEDGE_OBSERVATIONS_JSON'){throw 'Normal phase did not request advisory observations.'}
+    $observation='KNOWLEDGE_OBSERVATIONS_JSON: [{"kind":"observation","context":"Preserve fixture isolation.","approach":"Inspect source","outcome":"Observed","alternative":"","paths":["src/a.ps1"]}]'
+    $summary='PHASE_SUMMARY_JSON: {"approach":"Update the isolated fixture.","decisions":"Keep the fixture local.","contractImpact":"Preserve fixture isolation.","openQuestions":""}'
+    if($args -contains 'read-only'){
+        'review'|Add-Content "$env:FIXTURE/codex45"
+        if($prompt -match 'Prior implementation attempt' -or $prompt -notmatch 'Update the isolated fixture'){throw 'Reviewer did not receive only the exact phase summary'}
+        if($prompt -notmatch 'Preserve fixture isolation'){throw 'Implementation handover not received in review'}
+        if(Test-Path "$env:FIXTURE/correct45"){
+            if($prompt -notmatch 'corrected-pending-verification'){throw 'Stable corrected finding missing from next review'}
+            'APPROVED','Exact updated candidate inspected.','PHASE_FINDINGS_JSON: [{"key":"fixture-isolation","path":"src/a.ps1","description":"Fix private fixture contract.","severity":"blocking","state":"verified-closed"}]'|Set-Content $file
+        }else{
+            'CHANGES_REQUESTED','Fix private fixture contract.','PHASE_FINDINGS_JSON: [{"key":"fixture-isolation","path":"src/a.ps1","description":"Fix private fixture contract.","severity":"blocking","state":"open"}]'|Set-Content $file
+            'requested'|Set-Content "$env:FIXTURE/correct45"
+        }
+    }else{
+        'implementation'|Add-Content "$env:FIXTURE/codex45"
+        $null=New-Item -ItemType Directory -Path 'src' -Force
+        if(Test-Path "$env:FIXTURE/correct45"){
+            if($prompt -notmatch 'Local correction' -or $prompt -notmatch 'Fix private fixture contract'){throw 'Local correction handover missing'}
+            'corrected'|Set-Content 'src/a.ps1'
+            'COMPLETE',$summary,$observation,'PHASE_FINDINGS_JSON: [{"key":"fixture-isolation","path":"src/a.ps1","description":"Fix private fixture contract.","severity":"blocking","state":"corrected-pending-verification"}]'|Set-Content $file
+        }else{
+            'first'|Set-Content 'src/a.ps1'
+            'COMPLETE',$summary,$observation|Set-Content $file
+        }
+    }
+    '{"type":"turn.completed","usage":{"input_tokens":200,"cached_input_tokens":50,"output_tokens":30}}'
+    exit 0
+}
 if ($id -eq '33') {
     if ($args -contains 'read-only') {
         if((Get-Content "$env:FIXTURE/checks33") -cne 'pending'){throw 'Review did not start while CI was pending'}
