@@ -9,6 +9,7 @@ $codingStandards = Get-CodingStandards
 . "$PSScriptRoot/hybrid-review.ps1"
 . "$PSScriptRoot/handoff.ps1"
 . "$PSScriptRoot/error-triage.ps1"
+. "$PSScriptRoot/phase-knowledge.ps1"
 . "$PSScriptRoot/merge-conflict.ps1"
 . "$PSScriptRoot/verification.ps1"
 . "$PSScriptRoot/review-followups.ps1"
@@ -28,6 +29,8 @@ $implementationFinalized = $false
 $script:claimedHandoffs=@()
 $workflowSlot=$null
 $selfMaintenanceRoot=$null
+$implementationPhaseTrial=$null
+$implementationPhaseFinished=$false
 
 function Test-Cancellation {
     if (Test-Path -LiteralPath $cancel) { throw 'Cancellation requested.' }
@@ -273,6 +276,17 @@ Follow with a concise public Markdown review including evidence, file locations 
             Invoke-HybridReview $text $sha $mergeBase -CloudOnly
             return
         }
+        $reviewPhaseTrial=$null
+        if($cfg.PSObject.Properties['knowledgePilot'] -and (Get-KnowledgePilotMode $cfg $runDir) -cne 'off'){
+            try{
+                $phaseRoot=Join-Path (Split-Path $locks -Parent) 'knowledge-v1'
+                $phaseGoal=Get-KnowledgeHash "$($issue.title)|$($issue.body)"
+                $phasePaths=@((Invoke-GuardedCheckoutGit $local @('diff','--name-only',"$mergeBase..$sha")) -split '\r?\n'|Where-Object {$_})
+                $phaseResolve={param($path) Get-PhaseBlob $worktree $sha $path}
+                $reviewPhaseTrial=New-PhaseKnowledgeTrial $phaseRoot $cfg $repo $n $sha $mergeBase 'review' $phaseGoal $phasePaths $runDir $phaseResolve
+                $text=Add-PhaseKnowledgePrompt $text $reviewPhaseTrial
+            }catch{Write-Warning 'Optional phase knowledge unavailable; direct review continues.'}
+        }
         $text+=[Environment]::NewLine+(Get-ReviewFollowupInstructions)
         # A review is a paid GPT session, regardless of the implementation provider.
         $selectedProvider = 'Codex'
@@ -288,14 +302,27 @@ Follow with a concise public Markdown review including evidence, file locations 
             Request-Human "Cloud review returned no valid verdict. Existing draft $($pr.url) is preserved."
             return
         }
+        if($reviewPhaseTrial){
+            $phaseOutput=Read-PhaseKnowledgeOutput @(Get-Content -LiteralPath $file -ErrorAction Stop) $reviewPhaseTrial $phaseResolve
+            Set-Content -LiteralPath $file -Value $phaseOutput.lines -Encoding utf8
+        }
         try {$reviewResult=ConvertFrom-IndependentReviewReport (Get-Content -LiteralPath $file -Raw -ErrorAction Stop)}
         catch {Request-Human "Independent review returned malformed finding evidence for $($pr.url).";return}
         $verdict=$reviewResult.verdict
         Add-Content -LiteralPath $file -Value "Reviewed commit: $sha"
-        $null = Invoke-Checked gh @('pr','comment',$pr.url,'--body-file',$file)
+        if(!$reviewPhaseTrial -or $verdict -ceq 'HUMAN_REVIEW'){$null = Invoke-Checked gh @('pr','comment',$pr.url,'--body-file',$file)}
+        else{$null = Invoke-Checked gh @('pr','comment',$pr.url,'--body',"$verdict. Reviewed commit: $sha, base: $mergeBase.")}
         $latest = Invoke-Checked gh @('pr','view',$pr.url,'--json','headRefOid,state,number,url') | ConvertFrom-Json
         if ($latest.state -ne 'OPEN') { Set-ClosedPRStatus $latest; return }
         if ($latest.headRefOid -ne $sha -or $latest.number -ne $pr.number -or $latest.url -ine $pr.url) { Write-Host 'PR changed during review. Requeued.'; return }
+        if($reviewPhaseTrial){
+            try {
+                $reviewPhaseTrial.deliveryConfirmed=$true
+                Complete-KnowledgeTrial $reviewPhaseTrial $phaseOutput.feedback $verdict $file
+                Save-PhaseObservations $phaseRoot $phaseOutput.records
+                Save-PhaseHandover $phaseRoot $repo $n $sha $mergeBase 'review' $phaseGoal $phasePaths $phaseOutput.records $pr.number $verdict $phaseOutput.findings
+            }catch{Write-Warning 'Optional direct review telemetry could not be persisted.'}
+        }
         if($reviewResult.warnings.Count){
             Record-IndependentReviewFollowups $reviewResult $repo $n $pr.number $sha $locks $labels.implement
         }
@@ -478,14 +505,31 @@ try {
             if ((Test-SelfMaintenanceIsolationError $_) -or (Test-SubmoduleInfrastructureError $_)) { throw }
             throw (New-ImplementationIntegrationError $_.Exception.Message)
         }
+        # The approved issue is the plan; no separate model call.
+        $phaseRoot=Join-Path (Split-Path $locks -Parent) 'knowledge-v1'
+        $phaseGoal=Get-KnowledgeHash "$($issue.title)|$($issue.body)"
+        $implementationPhaseTrial=$null
+        if((Get-KnowledgePilotMode $cfg $runDir) -cne 'off'){
+            try {
+                $phaseResolve={param($path) Get-PhaseBlob $worktree $implementationStartHead $path}
+                $phasePaths=@(foreach($path in @(Get-PhaseContextPaths $issue.body)){try{if((& $phaseResolve $path) -cmatch '^[a-f0-9]{40,64}$'){$path}}catch{}})
+                $priorReview=Read-PhaseHandover $phaseRoot $repo $n $implementationStartHead $baseSha 'review' $phaseGoal
+                $priorFindings=@(if($priorReview -and $priorReview.PSObject.Properties['findings']){$priorReview.findings})
+                Save-PhaseHandover $phaseRoot $repo $n $implementationStartHead $baseSha 'planning' $phaseGoal $phasePaths @() 0 'planned' $priorFindings
+                $implementationPhaseTrial=New-PhaseKnowledgeTrial $phaseRoot $cfg $repo $n $implementationStartHead $baseSha 'implementation' $phaseGoal $phasePaths $runDir $phaseResolve
+            } catch {Write-Warning 'Optional phase knowledge unavailable; ordinary implementation continues.'}
+        }
         . "$PSScriptRoot/implementation.ps1"
+        $implementationResultHead=Invoke-GuardedCheckoutGit $worktree @('rev-parse','HEAD')
         if ($kind -in 'repair','repair-recover') {
             $record=Read-HybridRecord 'error-repair'; $record.state='consumed'; Write-HybridRecord 'error-repair' $record
         }
         $stage = 'implementation result'
         Test-Cancellation
         if ($outcome -eq 'REVIEW') {
-            $question = (Get-Content $report | Select-Object -Skip 1) -join [Environment]::NewLine
+            $questionLines=@(Get-Content -LiteralPath $report | Select-Object -Skip 1)
+            if($implementationPhaseTrial){$questionLines=@($questionLines|Where-Object {$_.TrimStart() -notmatch '^(KNOWLEDGE_(FEEDBACK|OBSERVATIONS)_JSON|PHASE_FINDINGS_JSON)'})}
+            $question = $questionLines -join [Environment]::NewLine
             if (!$question.Trim()) { $question = 'Human clarification needed. Please check the issue specification.' }
             Complete-AgentHandoffs 'blocked'
             Request-Human $question
@@ -546,6 +590,21 @@ try {
             if ((Test-SelfMaintenanceIsolationError $_) -or (Test-SubmoduleInfrastructureError $_)) { throw }
             throw (New-ImplementationIntegrationError $_.Exception.Message)
         }
+        # Advisory telemetry is not a publication or verification gate.
+        $phaseObservations=@();$phaseFindings=@()
+        if($implementationPhaseTrial){
+            try {
+                $implementationPhaseTrial.deliveryConfirmed=$true
+                $phaseScope=$implementationPhaseTrial.PSObject.Copy()
+                $phaseScope.head=$implementationResultHead
+                $phaseResolve={param($path) Get-PhaseBlob $worktree $implementationResultHead $path}
+                $phaseOutput=Read-PhaseKnowledgeOutput @(Get-Content -LiteralPath $report) $phaseScope $phaseResolve
+                Complete-KnowledgeTrial $implementationPhaseTrial $phaseOutput.feedback $outcome $report
+                $implementationPhaseFinished=$true
+                Save-PhaseObservations $phaseRoot $phaseOutput.records
+                if($implementationResultHead -ceq $verifiedHead){$phaseObservations=@($phaseOutput.records);$phaseFindings=@($phaseOutput.findings)}
+            } catch {Write-Warning 'Optional implementation telemetry could not be persisted.'}
+        }
         if (!$diff.Trim() -and !$pr) {
             Complete-AgentHandoffs 'done'
             Close-CompletedIssue $n
@@ -590,6 +649,11 @@ try {
                 }
                 if(!$prConfirmed){throw 'Published PR did not confirm the exact verified head.'}
             } catch {throw (New-ImplementationIntegrationError $_.Exception.Message)}
+        }
+        if($implementationPhaseTrial -and $pr){
+            try {
+                Save-PhaseHandover $phaseRoot $repo $n $verifiedHead $baseSha 'implementation' $phaseGoal @($diff -split '\r?\n'|Where-Object {$_}) $phaseObservations $pr.number 'published' $phaseFindings
+            } catch {Write-Warning 'Optional implementation handover could not be persisted; fresh review still required.'}
         }
         Complete-AgentHandoffs 'done'
         Set-IssueStatus $labels.review '5319E7'
@@ -700,5 +764,14 @@ try {
         } catch {
             Write-LocalCleanupWarning "Could not clear the issue marker: $_"
         }
-    } finally { if($workflowSlot){$workflowSlot.Dispose()}; $issueLock.Dispose() }
+    } finally {
+        if($implementationPhaseTrial -and !$implementationPhaseFinished){
+            try {
+                $phaseReport=Get-Variable -Name report -ValueOnly -ErrorAction SilentlyContinue
+                $implementationPhaseTrial.deliveryConfirmed=!!($phaseReport -and (Test-Path -LiteralPath $phaseReport))
+                Complete-KnowledgeTrial $implementationPhaseTrial @() 'incomplete' $phaseReport
+            }catch{Write-Warning 'Optional incomplete phase telemetry could not be persisted.'}
+        }
+        if($workflowSlot){$workflowSlot.Dispose()}; $issueLock.Dispose()
+    }
 }

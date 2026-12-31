@@ -170,6 +170,7 @@ function Complete-KnowledgeTrial($Trial,$Feedback,[string]$Verdict,[string]$Outp
         $event
     })
     $record=@{version=1;trial=$Trial.id;repo=$Trial.repository;signature=$Trial.signature;environment=$Trial.environment;head=$Trial.head;issue=$Trial.issue;mode=$Trial.mode;deliveryConfirmed=$Trial.deliveryConfirmed;runId=$Trial.runId;recoveryQueued=$Trial.recoveryQueued;handoffCommentId=$Trial.handoffCommentId;records=$events;estimatedContextTokens=$Trial.estimatedContextTokens;actualModelUsage=Get-KnowledgeUsage $OutputFile;elapsedMs=$Trial.timer.ElapsedMilliseconds;lookupMs=$Trial.lookupMs;triageVerdict=$Verdict;verifiedRecovery='unknown';createdAt=[datetime]::UtcNow.ToString('o')}
+    if($Trial.PSObject.Properties['phase']){$record['phase']=$Trial.phase;$record['base']=$Trial.base}
     Write-KnowledgeJsonOnce (Join-Path (Join-Path $Trial.root 'trials') "$($Trial.id).json") $record
 }
 
@@ -222,7 +223,7 @@ function Get-KnowledgePilotReport([string]$Root,[string]$RunsRoot) {
     $trials=@(foreach($file in Get-ChildItem -LiteralPath $folder -File -Filter '*.json'){
         try{if($file.Length -le 16384){$r=Get-Content -LiteralPath $file.FullName -Raw|ConvertFrom-Json -ErrorAction Stop;if($r.version -eq 1){$r}}}catch{}
     })
-    foreach($group in @($trials|Group-Object repo,signature,environment,mode)){
+    foreach($group in @($trials|Group-Object repo,signature,environment,mode,phase)){
         $items=@($group.Group)
         $records=@($items|ForEach-Object {@($_.records)}|Where-Object {$_})
         $usage=@($items|Where-Object {$_.actualModelUsage})
@@ -230,7 +231,7 @@ function Get-KnowledgePilotReport([string]$Root,[string]$RunsRoot) {
         $repairAttempts=@($recoveries|ForEach-Object {@($_.attempts)}|Where-Object {$_})
         $repairUsage=@($repairAttempts|Where-Object {$null -ne $_.input_tokens -and $null -ne $_.cached_input_tokens -and $null -ne $_.output_tokens})
         [pscustomobject]@{
-            repo=$items[0].repo;signature=$items[0].signature;environment=$items[0].environment;mode=$items[0].mode
+            repo=$items[0].repo;signature=$items[0].signature;environment=$items[0].environment;mode=$items[0].mode;phase=if($items[0].PSObject.Properties['phase']){$items[0].phase}else{'error-triage'}
             trials=$items.Count;misses=@($items|Where-Object {!$_.records.Count}).Count
             returned=$records.Count;selected=@($records|Where-Object {$_.PSObject.Properties['selected'] -and $_.selected}).Count;loaded=@($records|Where-Object loaded).Count
             used=@($records|Where-Object {$_.used -eq $true}).Count

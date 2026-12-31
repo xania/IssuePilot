@@ -21,7 +21,7 @@ function Reconcile-PendingHandoffs([switch]$Resume) {
     $errorRecord=Read-HybridRecord 'error-repair'
     $correction=Read-HybridRecord 'correction'
     $pendingError=$errorRecord -and $errorRecord.state -eq 'pending'
-    $pendingCorrection=$correction -and (!$correction.PSObject.Properties['state'] -or $correction.state -eq 'pending')
+    $pendingCorrection=$correction -and (!$correction.PSObject.Properties['state'] -or $correction.state -in 'pending','claimed')
     if(!$pendingError -and !$pendingCorrection){return $true}
     $current=Get-OpenPR $repo $n
     $errorState=if($pendingError){Get-AgentHandoffRecordDisposition $errorRecord 'error-repair' $repo $n $current -Resume:$Resume}
@@ -46,7 +46,7 @@ function Reconcile-PendingHandoffs([switch]$Resume) {
 function Get-LocalCorrectionHandoff {
     # Existing locally generated cloud findings are scoped to the exact live PR head.
     $record=Read-HybridRecord 'correction'
-    if (!$record -or ($record.PSObject.Properties['state'] -and $record.state -ne 'pending')) { return }
+    if (!$record -or ($record.PSObject.Properties['state'] -and $record.state -notin 'pending','claimed')) { return }
     $current=Get-OpenPR $repo $n
     if (!$current -or $current.number -ne $record.pr -or $current.headRefOid -cne $record.sha) { throw (New-HandoffVerificationError 'Correction handoff PR head changed before execution.') }
     return $record
@@ -56,7 +56,12 @@ function Get-LocalCorrectionPrompt($record) {
     $current=Get-OpenPR $repo $n
     if(!$current -or $current.number -ne $record.pr -or $current.headRefOid -cne $record.sha){throw (New-HandoffVerificationError 'Correction handoff PR head changed.')}
     try {
-        $findings=Claim-AgentHandoffs 'review-correction' $record.sha $record.pr $record.commentId -Resume:((Get-Variable -Name kind -ValueOnly -ErrorAction SilentlyContinue) -in 'recover','repair-recover')
+        $resume=(Get-Variable -Name kind -ValueOnly -ErrorAction SilentlyContinue) -in 'recover','repair-recover'
+        if($record.PSObject.Properties['transport'] -and $record.transport -ceq 'local-v1'){
+            $findings=Claim-LocalReviewCorrection $record $current -Resume:$resume
+        } else {
+            $findings=Claim-AgentHandoffs 'review-correction' $record.sha $record.pr $record.commentId -Resume:$resume
+        }
         $current=Get-OpenPR $repo $n
         if(!$current -or $current.number -ne $record.pr -or $current.headRefOid -cne $record.sha){throw 'Correction PR changed while claiming handoff.'}
     } catch {throw (New-HandoffVerificationError 'Correction evidence could not be verified at the current PR head.')}
@@ -344,6 +349,17 @@ function Invoke-HybridReview($ReviewPrompt,[string]$Sha,[string]$MergeBase,[swit
     if ($CloudOnly) {
         $task=$ReviewPrompt+[Environment]::NewLine+'Independently assess the exact PR diff and verified evidence. Do not edit code or invoke builds/restores in this read-only review. Return CHANGES_REQUESTED for ordinary actionable defects; HUMAN_REVIEW for confirmed hard-rule violations, unapproved exceptions, missing runtime verification or human decisions; APPROVED for code quality when every hard rule and implementation requirement is satisfied based on available evidence. Pending or not-yet-reported GitHub CI alone is not a code finding or a human decision; the dispatcher independently gates merge on required and all exact-head CI. Do not falsely claim tests passed.'+[Environment]::NewLine+"CI required checks: $required. All checks: $all. Exact commit verification: $($checks.State). Exact head: $Sha. Base: $MergeBase. CI: $($pr.url)/checks."
     }
+    $reviewPhaseTrial=$null
+    if($cfg.PSObject.Properties['knowledgePilot'] -and (Get-KnowledgePilotMode $cfg $runDir) -cne 'off'){
+        try {
+            $phaseRoot=Join-Path (Split-Path $locks -Parent) 'knowledge-v1'
+            $phaseGoal=Get-KnowledgeHash "$($issue.title)|$($issue.body)"
+            $phasePaths=@((Invoke-GuardedCheckoutGit $local @('diff','--name-only',"$MergeBase..$Sha")) -split '\r?\n'|Where-Object {$_})
+            $phaseResolve={param($path) Get-PhaseBlob $worktree $Sha $path}
+            $reviewPhaseTrial=New-PhaseKnowledgeTrial $phaseRoot $cfg $repo $n $Sha $MergeBase 'review' $phaseGoal $phasePaths $runDir $phaseResolve
+            $task=Add-PhaseKnowledgePrompt $task $reviewPhaseTrial
+        } catch {Write-Warning 'Optional phase knowledge unavailable; independent review continues.'}
+    }
     $task+=[Environment]::NewLine+(Get-ReviewFollowupInstructions)
     if ($repo -ceq 'xania/IssuePilot') { $task += [Environment]::NewLine + 'If you approve code quality but require wider CI, include one separate CI_GROUPS_JSON: line containing a JSON array of requested group names from integration, implementation-base, merge-conflict, parallel-review, remaining or full-regression, before any final FOLLOW_UPS_JSON. The trusted dispatcher can add labels and rerun; do not edit GitHub yourself.' }
     try { $file=Invoke-PaidAgent $cfg.codex.review $task 'read-only' 'cloud-review' 'review cloud validation' }
@@ -353,16 +369,35 @@ function Invoke-HybridReview($ReviewPrompt,[string]$Sha,[string]$MergeBase,[swit
     if ($current.state -ne 'OPEN') { Set-ClosedPRStatus $current; return }
     if(!(Test-HybridPR $current $Sha $MergeBase)){Requeue-StaleReview $current $Sha $MergeBase;return}
     if ($verdict -cnotin 'APPROVED','CHANGES_REQUESTED','HUMAN_REVIEW') { Request-Human "Codex validation returned no valid verdict for $($pr.url)."; return }
+    if($reviewPhaseTrial){
+        # Always strip private markers before the existing public review path.
+        $phaseLines=@(Get-Content -LiteralPath $file -ErrorAction Stop)
+        $phaseOutput=Read-PhaseKnowledgeOutput $phaseLines $reviewPhaseTrial $phaseResolve
+        Set-Content -LiteralPath $file -Value $phaseOutput.lines -Encoding utf8
+    }
     try {$reviewResult=ConvertFrom-IndependentReviewReport (Get-Content -LiteralPath $file -Raw -ErrorAction Stop)}
     catch { Request-Human "Independent review returned malformed finding evidence for $($pr.url).";return }
     $verdict=$reviewResult.verdict
+    if($reviewPhaseTrial){
+        try {
+            $reviewPhaseTrial.deliveryConfirmed=$true
+            Complete-KnowledgeTrial $reviewPhaseTrial $phaseOutput.feedback $verdict $file
+            Save-PhaseObservations $phaseRoot $phaseOutput.records
+            Save-PhaseHandover $phaseRoot $repo $n $Sha $MergeBase 'review' $phaseGoal $phasePaths $phaseOutput.records $pr.number $verdict $phaseOutput.findings
+        } catch {Write-Warning 'Optional review telemetry could not be persisted.'}
+    }
     $body=$reviewResult.body
     if($reviewResult.warnings.Count){
         Record-IndependentReviewFollowups $reviewResult $repo $n $pr.number $Sha $locks $labels.implement
     }
     $reviewNote=if($CloudOnly){"Independently reviewed commit: $Sha, base: $MergeBase. CI reported at review start: required=$required, all=$all; exact verification=$($checks.State); separate merge gate."}else{"Preliminary local verdict: $($cached.verdict). Independently reviewed commit: $Sha, base: $MergeBase. CI reported at review start: required=$required, all=$all; exact verification=$($checks.State); separate merge gate."}
     Add-Content -LiteralPath $file -Value $reviewNote
-    $null=Invoke-Checked gh @('pr','comment',$pr.url,'--body-file',$file)
+    if(!$reviewPhaseTrial -or $verdict -ceq 'HUMAN_REVIEW'){
+        $null=Invoke-Checked gh @('pr','comment',$pr.url,'--body-file',$file)
+    } else {
+        # Public status/evidence only. Full machine review stays local.
+        $null=Invoke-Checked gh @('pr','comment',$pr.url,'--body',"$verdict. $reviewNote")
+    }
     switch ($verdict) {
         'APPROVED' {
             if($repo -ceq 'xania/IssuePilot'){
@@ -390,8 +425,13 @@ function Invoke-HybridReview($ReviewPrompt,[string]$Sha,[string]$MergeBase,[swit
             }
             $findings=$body.Trim()
             if (!$findings -or $findings.Length -gt 12000) { Request-Human 'Codex requested changes without a bounded actionable handoff.'; return }
-            $commentId=Publish-AgentHandoff 'review-correction' $Sha $pr.number ($round+1) $findings
-            Write-HybridRecord 'correction' @{pr=$pr.number;sha=$Sha;round=$round+1;commentId=$commentId}
+            if($reviewPhaseTrial){
+                try{$null=Publish-LocalReviewCorrection $Sha $MergeBase $pr.number ($round+1) $findings}
+                catch {Request-Human 'Local correction handover could not be persisted; review retained, no automatic correction queued.';return}
+            } else {
+                $commentId=Publish-AgentHandoff 'review-correction' $Sha $pr.number ($round+1) $findings
+                Write-HybridRecord 'correction' @{pr=$pr.number;sha=$Sha;round=$round+1;commentId=$commentId}
+            }
             Set-IssueStatus $labels.implement '1D76DB'
             if ($Mode -eq 'Pipeline') { Set-Content (Join-Path $runDir 'pipeline-next') 'correction' }
             Write-Host "Codex requested corrections; a new implementation session is queued (round $($round+1)/2)."

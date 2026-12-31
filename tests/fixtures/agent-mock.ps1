@@ -35,6 +35,34 @@ if ($prompt -notmatch 'Diagnose failed approved issue') {
     }
 }
 
+if ($id -eq '45') {
+    if($prompt -notmatch 'KNOWLEDGE_OBSERVATIONS_JSON'){throw 'Normal phase did not request advisory observations.'}
+    $observation='KNOWLEDGE_OBSERVATIONS_JSON: [{"kind":"observation","context":"Preserve fixture isolation.","approach":"Inspect source","outcome":"Observed","alternative":"","paths":["src/a.ps1"]}]'
+    if($args -contains 'read-only'){
+        'review'|Add-Content "$env:FIXTURE/codex45"
+        if($prompt -notmatch 'Preserve fixture isolation'){throw 'Implementation handover not received in review'}
+        if(Test-Path "$env:FIXTURE/correct45"){
+            if($prompt -notmatch 'corrected-pending-verification'){throw 'Stable corrected finding missing from next review'}
+            'APPROVED','Exact updated candidate inspected.','PHASE_FINDINGS_JSON: [{"key":"fixture-isolation","path":"src/a.ps1","description":"Fix private fixture contract.","severity":"blocking","state":"verified-closed"}]'|Set-Content $file
+        }else{
+            'CHANGES_REQUESTED','Fix private fixture contract.','PHASE_FINDINGS_JSON: [{"key":"fixture-isolation","path":"src/a.ps1","description":"Fix private fixture contract.","severity":"blocking","state":"open"}]'|Set-Content $file
+            'requested'|Set-Content "$env:FIXTURE/correct45"
+        }
+    }else{
+        'implementation'|Add-Content "$env:FIXTURE/codex45"
+        $null=New-Item -ItemType Directory -Path 'src' -Force
+        if(Test-Path "$env:FIXTURE/correct45"){
+            if($prompt -notmatch 'Local correction' -or $prompt -notmatch 'Fix private fixture contract'){throw 'Local correction handover missing'}
+            'corrected'|Set-Content 'src/a.ps1'
+            'COMPLETE',$observation,'PHASE_FINDINGS_JSON: [{"key":"fixture-isolation","path":"src/a.ps1","description":"Fix private fixture contract.","severity":"blocking","state":"corrected-pending-verification"}]'|Set-Content $file
+        }else{
+            'first'|Set-Content 'src/a.ps1'
+            'COMPLETE',$observation|Set-Content $file
+        }
+    }
+    '{"type":"turn.completed","usage":{"input_tokens":200,"cached_input_tokens":50,"output_tokens":30}}'
+    exit 0
+}
 if ($id -eq '33') {
     if ($args -contains 'read-only') {
         if((Get-Content "$env:FIXTURE/checks33") -cne 'pending'){throw 'Review did not start while CI was pending'}
