@@ -1,0 +1,298 @@
+# Local advisory knowledge. Repository, signature and environment determine an
+# indexed bucket; model context is never a complete filesystem scan.
+function Get-KnowledgeHash([string]$Text) {
+    [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData([Text.Encoding]::UTF8.GetBytes($Text))).ToLowerInvariant()
+}
+function Get-KnowledgePilotMode($Config,[string]$RunId) {
+    if(!$Config.PSObject.Properties['knowledgePilot']){return 'off'}
+    switch -CaseSensitive ([string]$Config.knowledgePilot){
+        'observe' {return 'observe'}
+        'retrieve' {return 'retrieve'}
+        'experiment' {if(([Convert]::ToInt32((Get-KnowledgeHash $RunId).Substring(0,2),16)%2) -eq 0){return 'observe'};return 'retrieve'}
+        default {return 'off'}
+    }
+}
+function Get-KnowledgeErrorSignature([string]$Diagnostic) {
+    if($Diagnostic -match 'Hosted model quota exhausted|provenance hold'){return ''}
+    if($Diagnostic -match '\bNU1900\b'){return 'NU1900'}
+    if($Diagnostic -match '\bNU1301\b'){return 'NU1301'}
+    if($Diagnostic -match '\bNAMED_PIPE_ACCESS\b'){return 'NAMED_PIPE_ACCESS'}
+    if($Diagnostic -match 'Package restore/dependency access failed\.'){return 'PACKAGE_RESTORE_ACCESS'}
+    if($Diagnostic -match 'Sandbox or process launch failed\.'){return 'SANDBOX_LAUNCH'}
+    if($Diagnostic -match 'Model context window exceeded\.'){return 'CONTEXT_WINDOW'}
+    # Quota, ambiguous task/review failures and provenance holds are explicitly
+    # not retry triggers or advice. Do not search/consume context for them.
+    return ''
+}
+function Get-KnowledgeBucket([string]$Root,[string]$Repository,[string]$Signature,[string]$Environment) {
+    if($Repository -notmatch '^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$' -or
+        $Signature -cnotmatch '^[A-Z0-9_]{1,80}$' -or !$Environment -or $Environment.Length -gt 160){throw 'Invalid knowledge scope'}
+    Join-Path (Join-Path $Root 'records') (Get-KnowledgeHash "$($Repository.ToLowerInvariant())|$Signature|$Environment")
+}
+function New-KnowledgeRecord([string]$Repository,[string]$Signature,[string]$Environment,[string]$Commit,
+    [int]$Issue,[ValidateSet('observation','failed-attempt')][string]$Kind,[string]$Context,[object[]]$Paths=@(),[string]$Approach='', [string]$Outcome='observed', [string]$Alternative='') {
+    if($Commit -cnotmatch '^[a-f0-9]{40,64}$' -or $Issue -lt 0 -or !$Context.Trim() -or
+        $Context -notmatch '^[A-Za-z0-9 .,()''_/-]{1,240}$' -or
+        @($Approach,$Outcome,$Alternative|Where-Object {$_ -notmatch '^[A-Za-z0-9 .,()''_/-]{0,180}$'}).Count){throw 'Invalid knowledge observation'}
+    if(@($Context,$Approach,$Outcome,$Alternative|Where-Object {$_ -match '(?i)ghp_|github_pat_|sk-[a-z0-9]{12,}|bearer[ ]+[a-z0-9_-]{16,}|[a-z0-9_-]{48,}' }).Count){throw 'Potential secret in knowledge record'}
+    if($Paths.Count -gt 10){throw 'Too many knowledge dependencies'}
+    $verifiedPaths=@(foreach($p in $Paths){
+        if($p.path -notmatch '^[A-Za-z0-9_. /-]{1,160}$' -or $p.path.StartsWith('/') -or
+            $p.path -match '(^|/)\.{1,2}(/|$)' -or $p.path -match '(^|/)\.git(/|$)' -or
+            $p.blob -cnotmatch '^[a-f0-9]{40,64}$'){throw 'Invalid knowledge evidence path'}
+        [ordered]@{path=[string]$p.path;blob=[string]$p.blob}
+    })
+    # No-path error facts describe only the exact tool environment. Code
+    # observations require file hashes or the same commit.
+    $scope=if($Kind -ceq 'failed-attempt' -and !$verifiedPaths.Count){'environment'}else{'code'}
+    $identity=[ordered]@{repo=$Repository.ToLowerInvariant();signature=$Signature;environment=$Environment;kind=$Kind;scope=$scope;context=$Context;approach=$Approach;outcome=$Outcome;alternative=$Alternative;paths=$verifiedPaths}
+    if($scope -ceq 'code' -and !$verifiedPaths.Count){$identity['commit']=$Commit}
+    $id=Get-KnowledgeHash ($identity|ConvertTo-Json -Depth 6 -Compress)
+    [pscustomobject]@{version=1;id=$id;repository=$identity.repo;signature=$Signature;environment=$Environment;sourceCommit=$Commit;sourceIssue=$Issue;kind=$Kind;scope=$scope;context=$Context;approach=$Approach;outcome=$Outcome;alternative=$Alternative;paths=$verifiedPaths;createdAt=[datetime]::UtcNow.ToString('o')}
+}
+function Write-KnowledgeJsonOnce([string]$Path,$Object) {
+    $null=New-Item -ItemType Directory -Path (Split-Path -Parent $Path) -Force
+    $bytes=[Text.Encoding]::UTF8.GetBytes(($Object|ConvertTo-Json -Depth 8 -Compress))
+    $temp="$Path.$([guid]::NewGuid().ToString('N')).tmp"
+    try {
+        [IO.File]::WriteAllBytes($temp,$bytes)
+        try {[IO.File]::Move($temp,$Path)} catch [IO.IOException] {if(!(Test-Path -LiteralPath $Path -PathType Leaf)){throw}}
+    } finally {if(Test-Path -LiteralPath $temp){Remove-Item -LiteralPath $temp -ErrorAction SilentlyContinue}}
+}
+function Save-KnowledgeRecord([string]$Root,$Record) {
+    $bucket=Get-KnowledgeBucket $Root $Record.repository $Record.signature $Record.environment
+    Write-KnowledgeJsonOnce (Join-Path $bucket "$($Record.id).json") $Record
+}
+function Get-KnowledgeScore([string]$Root,[string]$Id) {
+    $folder=Join-Path (Join-Path $Root 'feedback') $Id
+    if(!(Test-Path -LiteralPath $folder)){return 0}
+    $score=0
+    foreach($file in @(Get-ChildItem -LiteralPath $folder -File -Filter '*.json'|Sort-Object LastWriteTime -Descending|Select-Object -First 100)){
+        try {
+            $event=Get-Content -LiteralPath $file.FullName -Raw|ConvertFrom-Json -ErrorAction Stop
+            if($event.id -cne $Id -or !$event.loaded){continue}
+            switch -CaseSensitive ($event.effect){'helped' {$score++};'harmful' {$score-=2};'unused' {$score--}}
+        } catch {}
+    }
+    return $score
+}
+function Find-KnowledgeRecords([string]$Root,[string]$Repository,[string]$Signature,[string]$Environment,[string]$Head,[scriptblock]$ResolveBlob) {
+    $bucket=Get-KnowledgeBucket $Root $Repository $Signature $Environment
+    if(!(Test-Path -LiteralPath $bucket)){return}
+    $candidates=@(foreach($file in @(Get-ChildItem -LiteralPath $bucket -File -Filter '*.json' |Sort-Object LastWriteTime -Descending|Select-Object -First 100)){
+        try {
+            if($file.Length -gt 8192){continue}
+            $r=Get-Content -LiteralPath $file.FullName -Raw|ConvertFrom-Json -ErrorAction Stop
+            if($r.version -ne 1 -or $r.repository -ine $Repository -or $r.signature -cne $Signature -or $r.environment -cne $Environment -or
+                $r.id -cnotmatch '^[a-f0-9]{64}$' -or $file.BaseName -cne $r.id){continue}
+            $check=New-KnowledgeRecord $r.repository $r.signature $r.environment $r.sourceCommit ([int]$r.sourceIssue) $r.kind $r.context @($r.paths) $r.approach $r.outcome $r.alternative
+            if($check.id -cne $r.id -or $r.scope -cne $check.scope){continue}
+            if($r.scope -ceq 'code'){
+                if(!$r.paths.Count -and $r.sourceCommit -cne $Head){continue}
+                $valid=$true
+                foreach($item in @($r.paths)){
+                    if(!$ResolveBlob -or (& $ResolveBlob $item.path) -cne $item.blob){$valid=$false;break}
+                }
+                if(!$valid){
+                    $stale=Join-Path (Join-Path (Join-Path $Root 'stale') $r.id) "$Head.json"
+                    Write-KnowledgeJsonOnce $stale @{id=$r.id;head=$Head;reason='dependency-changed'}
+                    continue
+                }
+            }
+            $score=Get-KnowledgeScore $Root $r.id
+            if($score -gt -3){[pscustomobject]@{record=$r;score=$score}}
+        } catch {}
+    })
+    @($candidates|Sort-Object -Property @{Expression='score';Descending=$true},@{Expression={$_.record.createdAt};Descending=$true}|Select-Object -First 5|ForEach-Object {$_.record})
+}
+function New-KnowledgeTrial([string]$Root,[string]$Repository,[string]$Signature,[string]$Environment,[string]$Head,[int]$Issue,[string]$RunId,[string]$Mode,[scriptblock]$ResolveBlob) {
+    if(!$Signature -or $Mode -cnotin 'observe','retrieve'){return}
+    $lookup=[Diagnostics.Stopwatch]::StartNew()
+    $returned=@(Find-KnowledgeRecords $Root $Repository $Signature $Environment $Head $ResolveBlob)
+    $loaded=@(if($Mode -ceq 'retrieve'){$returned|Select-Object -First 3})
+    $hints=''
+    while($loaded.Count){
+        $hints=ConvertTo-Json -InputObject @($loaded|ForEach-Object {@{id=$_.id;kind=$_.kind;context=$_.context;approach=$_.approach;outcome=$_.outcome;alternative=$_.alternative;sourceCommit=$_.sourceCommit;paths=$_.paths}}) -Depth 6 -Compress
+        if($hints.Length -le 2500){break}
+        $loaded=@($loaded|Select-Object -First ($loaded.Count-1));$hints=''
+    }
+    $lookup.Stop()
+    [pscustomobject]@{root=$Root;repository=$Repository;signature=$Signature;environment=$Environment;head=$Head;issue=$Issue;id=(Get-KnowledgeHash "$RunId|$Repository|$Head|$Signature");mode=$Mode;deliveryConfirmed=$false;runId=(Split-Path $RunId -Leaf);recoveryQueued=$false;handoffCommentId=0;returned=@($returned|ForEach-Object {$_.id});loaded=@($loaded|ForEach-Object {$_.id});hints=$hints;estimatedContextTokens=[int][Math]::Ceiling($hints.Length/4.0);lookupMs=$lookup.ElapsedMilliseconds;timer=[Diagnostics.Stopwatch]::StartNew()}
+}
+function Read-KnowledgeFeedback([string[]]$Lines,[string[]]$Loaded) {
+    $markers=@($Lines|Where-Object {$_.TrimStart() -match '^KNOWLEDGE_FEEDBACK_JSON'})
+    $body=@($Lines|Where-Object {$_.TrimStart() -notmatch '^KNOWLEDGE_FEEDBACK_JSON'})
+    $feedback=@()
+    if($markers.Count -eq 1 -and $markers[0] -cmatch '^KNOWLEDGE_FEEDBACK_JSON: (.{1,1500})$'){
+        try {
+            $parsed=$Matches[1]|ConvertFrom-Json -NoEnumerate -ErrorAction Stop
+            if($parsed -isnot [array] -or $parsed.Count -gt 3){throw 'Invalid feedback array'}
+            $seen=@{}
+            $feedback=@(foreach($f in $parsed){
+                if(@($f.PSObject.Properties).Count -ne 3 -or $f.id -cnotin $Loaded -or $seen.ContainsKey($f.id) -or
+                    $f.used -isnot [bool] -or $f.effect -cnotin 'helped','no-effect','harmful','unknown','unused' -or
+                    (!$f.used -and $f.effect -cnotin 'unused','unknown') -or ($f.used -and $f.effect -ceq 'unused')){throw 'Invalid feedback'}
+                $seen[$f.id]=$true
+                [pscustomobject]@{id=$f.id;used=$f.used;effect=$f.effect}
+            })
+        } catch {$feedback=@()}
+    }
+    [pscustomobject]@{lines=$body;feedback=$feedback}
+}
+function Get-KnowledgeUsage([string]$AgentOutputFile) {
+    if(!$AgentOutputFile){return $null}
+    $path="$AgentOutputFile.jsonl"
+    if(!(Test-Path -LiteralPath $path)){return $null}
+    $totals=@{input=0L;cached=0L;output=0L;turns=0}
+    if((Get-Item -LiteralPath $path).Length -gt 134217728){return $null}
+    foreach($line in [IO.File]::ReadLines($path)){
+        if($line -notmatch '"type"\s*:\s*"turn.completed"'){continue}
+        try {
+            $e=$line|ConvertFrom-Json -ErrorAction Stop
+            if($e.type -cne 'turn.completed' -or !$e.usage){continue}
+            $u=$e.usage
+            if(@($u.input_tokens,$u.cached_input_tokens,$u.output_tokens|Where-Object {$_ -notmatch '^[0-9]+$'}).Count){continue}
+            $totals.input += [long]$u.input_tokens;$totals.cached += [long]$u.cached_input_tokens;$totals.output += [long]$u.output_tokens;$totals.turns++
+        } catch {}
+    }
+    if($totals.turns){return $totals}
+    return $null
+}
+function Complete-KnowledgeTrial($Trial,$Feedback,[string]$Verdict,[string]$OutputFile) {
+    if(!$Trial){return}
+    $Trial.timer.Stop()
+    $events=@(foreach($id in $Trial.returned){
+        $selected=$id -cin $Trial.loaded
+        $loaded=$selected -and $Trial.deliveryConfirmed
+        $match=@(if($loaded){$Feedback|Where-Object id -ceq $id})
+        $event=[pscustomobject]@{id=$id;returned=$true;selected=$selected;loaded=$loaded;used=if($match.Count -eq 1){$match[0].used}else{$null};effect=if($match.Count -eq 1){$match[0].effect}else{'unknown'}}
+        Write-KnowledgeJsonOnce (Join-Path (Join-Path (Join-Path $Trial.root 'feedback') $id) "$($Trial.id).json") $event
+        $event
+    })
+    $record=@{version=1;trial=$Trial.id;repo=$Trial.repository;signature=$Trial.signature;environment=$Trial.environment;head=$Trial.head;issue=$Trial.issue;mode=$Trial.mode;deliveryConfirmed=$Trial.deliveryConfirmed;runId=$Trial.runId;recoveryQueued=$Trial.recoveryQueued;handoffCommentId=$Trial.handoffCommentId;records=$events;estimatedContextTokens=$Trial.estimatedContextTokens;actualModelUsage=Get-KnowledgeUsage $OutputFile;elapsedMs=$Trial.timer.ElapsedMilliseconds;lookupMs=$Trial.lookupMs;triageVerdict=$Verdict;verifiedRecovery='unknown';createdAt=[datetime]::UtcNow.ToString('o')}
+    Write-KnowledgeJsonOnce (Join-Path (Join-Path $Trial.root 'trials') "$($Trial.id).json") $record
+}
+
+
+function Read-KnowledgeObservations([string[]]$Lines,$Trial,[scriptblock]$ResolveBlob) {
+    $markers=@($Lines|Where-Object {$_.TrimStart() -match '^KNOWLEDGE_OBSERVATIONS_JSON'})
+    $body=@($Lines|Where-Object {$_.TrimStart() -notmatch '^KNOWLEDGE_OBSERVATIONS_JSON'})
+    $records=@()
+    if($Trial -and $markers.Count -eq 1 -and $markers[0] -cmatch '^KNOWLEDGE_OBSERVATIONS_JSON: (.{1,3000})$'){
+        try {
+            $parsed=$Matches[1]|ConvertFrom-Json -NoEnumerate -ErrorAction Stop
+            if($parsed -isnot [array] -or $parsed.Count -gt 2){throw 'Invalid observations'}
+            $records=@(foreach($item in $parsed){
+                if(@($item.PSObject.Properties).Count -ne 6 -or $item.kind -cnotin 'observation','failed-attempt' -or
+                    $item.paths -isnot [array] -or $item.paths.Count -lt 1 -or $item.paths.Count -gt 3 -or
+                    @($item.context,$item.approach,$item.outcome,$item.alternative|Where-Object {$_ -isnot [string]}).Count){throw 'Invalid observation shape'}
+                $paths=@(foreach($path in $item.paths){
+                    if($path -isnot [string] -or $path -notmatch '^[A-Za-z0-9_. /-]{1,160}$' -or $path.StartsWith('/') -or $path -match '(^|/)\.{1,2}(/|$)' -or $path -match '(^|/)\.git(/|$)'){throw 'Invalid evidence path'}
+                    $blob=& $ResolveBlob $path
+                    if($blob -cnotmatch '^[a-f0-9]{40,64}$'){throw 'Evidence does not exist on candidate'}
+                    @{path=$path;blob=$blob}
+                })
+                New-KnowledgeRecord $Trial.repository $Trial.signature $Trial.environment $Trial.head $Trial.issue $item.kind $item.context $paths $item.approach ("Agent reported "+$item.outcome) $item.alternative
+            })
+        } catch {$records=@()}
+    }
+    [pscustomobject]@{lines=$body;records=$records}
+}
+function Get-KnowledgeFailureContext([string]$Signature) {
+    switch -CaseSensitive ($Signature){
+        'NU1900' {'NuGet vulnerability information could not be retrieved.'}
+        'NU1301' {'NuGet package source could not be reached.'}
+        'NAMED_PIPE_ACCESS' {'A named pipe was denied in the observed environment.'}
+        'PACKAGE_RESTORE_ACCESS' {'Package restore or dependency access failed.'}
+        'SANDBOX_LAUNCH' {'Sandbox or process launch failed in this environment.'}
+        'CONTEXT_WINDOW' {'Model context window was exceeded.'}
+        default {'Known operation failure was observed.'}
+    }
+}
+
+
+function Get-KnowledgeSum($Items,[string]$Property) {
+    $sum=0L
+    foreach($item in @($Items)){if($item -and $item.PSObject.Properties[$Property] -and $null -ne $item.$Property){$sum+=[long]$item.$Property}}
+    return $sum
+}
+function Get-KnowledgePilotReport([string]$Root,[string]$RunsRoot) {
+    $folder=Join-Path $Root 'trials'
+    if(!(Test-Path -LiteralPath $folder)){return}
+    $trials=@(foreach($file in Get-ChildItem -LiteralPath $folder -File -Filter '*.json'){
+        try{if($file.Length -le 16384){$r=Get-Content -LiteralPath $file.FullName -Raw|ConvertFrom-Json -ErrorAction Stop;if($r.version -eq 1){$r}}}catch{}
+    })
+    foreach($group in @($trials|Group-Object repo,signature,environment,mode)){
+        $items=@($group.Group)
+        $records=@($items|ForEach-Object {@($_.records)}|Where-Object {$_})
+        $usage=@($items|Where-Object {$_.actualModelUsage})
+        $recoveries=@($items|ForEach-Object {Get-KnowledgeRecoveryEvidence $_ $RunsRoot}|Where-Object {$_})
+        $repairAttempts=@($recoveries|ForEach-Object {@($_.attempts)}|Where-Object {$_})
+        $repairUsage=@($repairAttempts|Where-Object {$null -ne $_.input_tokens -and $null -ne $_.cached_input_tokens -and $null -ne $_.output_tokens})
+        [pscustomobject]@{
+            repo=$items[0].repo;signature=$items[0].signature;environment=$items[0].environment;mode=$items[0].mode
+            trials=$items.Count;misses=@($items|Where-Object {!$_.records.Count}).Count
+            returned=$records.Count;selected=@($records|Where-Object {$_.PSObject.Properties['selected'] -and $_.selected}).Count;loaded=@($records|Where-Object loaded).Count
+            used=@($records|Where-Object {$_.used -eq $true}).Count
+            explicitlyUnused=@($records|Where-Object {$_.used -eq $false}).Count
+            helped=@($records|Where-Object effect -eq 'helped').Count
+            harmed=@($records|Where-Object effect -eq 'harmful').Count
+            unknown=@($records|Where-Object effect -eq 'unknown').Count
+            estimatedContextTokens=Get-KnowledgeSum $items estimatedContextTokens
+            deliveryConfirmed=@($items|Where-Object {$_.PSObject.Properties['deliveryConfirmed'] -and $_.deliveryConfirmed}).Count
+            actualUsageSamples=$usage.Count
+            actualInputTokens=Get-KnowledgeSum @($usage|ForEach-Object {$_.actualModelUsage}) input
+            actualCachedTokens=Get-KnowledgeSum @($usage|ForEach-Object {$_.actualModelUsage}) cached
+            actualOutputTokens=Get-KnowledgeSum @($usage|ForEach-Object {$_.actualModelUsage}) output
+            elapsedMs=Get-KnowledgeSum $items elapsedMs
+            lookupMs=Get-KnowledgeSum $items lookupMs
+            repairProposed=@($items|Where-Object triageVerdict -eq 'REPAIR').Count
+            humanReview=@($items|Where-Object triageVerdict -eq 'HUMAN_REVIEW').Count
+            repairQueued=@($items|Where-Object {$_.PSObject.Properties['recoveryQueued'] -and $_.recoveryQueued}).Count
+            repairHandoffCompleted=@($recoveries|Where-Object state -eq 'done').Count
+            repairHandoffBlocked=@($recoveries|Where-Object state -eq 'blocked').Count
+            recoveryUnknown=$items.Count-$recoveries.Count
+            repairAttempts=$repairAttempts.Count
+            repairUsageSamples=$repairUsage.Count
+            repairInputTokens=Get-KnowledgeSum $repairUsage input_tokens
+            repairCachedTokens=Get-KnowledgeSum $repairUsage cached_input_tokens
+            repairOutputTokens=Get-KnowledgeSum $repairUsage output_tokens
+        }
+    }
+}
+
+
+# Reporting only: correlate actual local trusted-dispatcher handoff responses
+# and existing implementation attempt metrics. Do not read raw agent output or
+# infer recovery from a model verdict. A completed handoff is not a merged PR.
+function Get-KnowledgeRecoveryEvidence($Trial,[string]$RunsRoot) {
+    if(!$RunsRoot -or !(Test-Path -LiteralPath $RunsRoot) -or !$Trial.PSObject.Properties['handoffCommentId'] -or
+        $Trial.handoffCommentId -notmatch '^[1-9][0-9]*\z' -or $Trial.repo -notmatch '^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$' -or
+        $Trial.issue -notmatch '^[1-9][0-9]*\z' -or $Trial.head -cnotmatch '^(?:[a-f0-9]{40}|[a-f0-9]{64})\z'){return}
+    $key=$Trial.repo.ToLowerInvariant().Replace('/','!')+'!'+$Trial.issue
+    $id=[string]$Trial.handoffCommentId
+    $found=@(foreach($parent in @(Get-ChildItem -LiteralPath $RunsRoot -Directory|Sort-Object LastWriteTime -Descending|Select-Object -First 500)){
+        if($parent.LastWriteTimeUtc -lt ([datetimeoffset]$Trial.createdAt).UtcDateTime){continue}
+        foreach($run in @(Get-ChildItem -LiteralPath $parent.FullName -Directory -Filter "$key-*")){
+            if(!(Test-Path -LiteralPath (Join-Path $run.FullName "handoff-$id-done.json")) -and !(Test-Path -LiteralPath (Join-Path $run.FullName "handoff-$id-blocked.json"))){continue}
+            $log=Join-Path $run.FullName 'run.log'
+            if(!(Test-Path -LiteralPath $log)){continue}
+            $outcome='';$attempts=@()
+            foreach($line in [IO.File]::ReadLines($log)){
+                if($line.StartsWith('Implementation attempt ')){
+                    try{$attempts+=($line.Substring('Implementation attempt '.Length)|ConvertFrom-Json -ErrorAction Stop)}catch{}
+                } elseif($line.StartsWith('{') -and $line -match ('"id"\s*:\s*'+[regex]::Escape($id)+'(?:[,}])')){
+                    try {
+                        $response=$line|ConvertFrom-Json -ErrorAction Stop
+                        if([string]$response.id -cne $id -or !$response.login -or $response.body -isnot [string]){continue}
+                        $header=($response.body -split '\r?\n',2)[0]
+                        if($header -cmatch '^<!-- issuepilot-handoff:v1 target=local-implementation kind=error-repair issue=(\d+) sha=([a-f0-9]{40,64}) pr=\d+ round=1 state=(done|blocked) -->$' -and
+                            [int]$Matches[1] -eq $Trial.issue -and $Matches[2] -ceq $Trial.head){$outcome=$Matches[3]}
+                    } catch {}
+                }
+            }
+            if($outcome){[pscustomobject]@{state=$outcome;attempts=$attempts;checkedAt=$run.LastWriteTimeUtc}}
+        }
+    })
+    $found|Sort-Object checkedAt -Descending|Select-Object -First 1
+}
