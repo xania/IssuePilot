@@ -4,23 +4,91 @@ on:
     branches: [main]
   pull_request:
     branches: [main]
+    types: [opened, synchronize, reopened]
 permissions:
   contents: read
+  pull-requests: read
 jobs:
+  plan:
+    name: Plan CI
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      groups: ${{ steps.selection.outputs.groups }}
+      pr: ${{ steps.selection.outputs.pr }}
+      head: ${{ steps.selection.outputs.head }}
+      base: ${{ steps.selection.outputs.base }}
+      labels: ${{ steps.selection.outputs.labels }}
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Select regression groups using current PR labels and trusted base
+        id: selection
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $all = @('integration','implementation-base','merge-conflict','parallel-review','remaining')
+          $plan = @{groups=$all;labels=@();reason='full-default'}
+          $number = '0'
+          $head = $env:GITHUB_SHA
+          $base = ''
+          if ($env:GITHUB_EVENT_NAME -ceq 'pull_request') {
+            $event = Get-Content -LiteralPath $env:GITHUB_EVENT_PATH -Raw | ConvertFrom-Json
+            $number = [string]$event.number
+            if ($number -notmatch '^[1-9][0-9]*$') {throw 'Invalid PR number'}
+            $pr = gh api "repos/$env:GITHUB_REPOSITORY/pulls/$number" | ConvertFrom-Json
+            if ($LASTEXITCODE -ne 0 -or $pr.state -cne 'open' -or $pr.base.ref -cne 'main' -or
+                $pr.head.sha -cne $event.pull_request.head.sha) {throw 'PR event head is stale or unverified'}
+            $head = $pr.head.sha
+            $base = gh api "repos/$env:GITHUB_REPOSITORY/git/ref/heads/main" --jq '.object.sha'
+            if ($LASTEXITCODE -ne 0 -or $head -cnotmatch '^[a-f0-9]{40}$' -or $base -cnotmatch '^[a-f0-9]{40}$' -or
+                $base -cne $event.pull_request.base.sha) {throw 'PR event base is stale; integrate current main'}
+            $labels = @($pr.labels.name | Where-Object {$_ -clike 'ci:*'} | Sort-Object -CaseSensitive -Unique)
+            $plan.labels = $labels
+            if ($pr.head.repo.full_name -ceq $env:GITHUB_REPOSITORY) {
+              $changed = @(git diff --no-renames --name-only "$base...$head")
+              if ($LASTEXITCODE -ne 0) {throw 'Cannot verify changed paths'}
+              # Only the checked-out trusted base may narrow the matrix. When
+              # bootstrapping this workflow, the base has no planner: run all.
+              $plannerSource = @(git show "$($base):ci-plan.ps1" 2>$null)
+              if ($LASTEXITCODE -eq 0) {
+                $planner = Join-Path $env:RUNNER_TEMP 'trusted-ci-plan.ps1'
+                Set-Content -LiteralPath $planner -Value $plannerSource -Encoding utf8
+                . $planner
+                $plan = Get-CiRegressionPlan $changed $labels $true
+              } else {
+                # Missing trusted planner is a full-regression bootstrap, not a failed check.
+                $global:LASTEXITCODE = 0
+              }
+            }
+          }
+          $allowed = @($all) + @('syntax')
+          if (!$plan.groups.Count -or @($plan.groups | Where-Object {$_ -cnotin $allowed}).Count -or
+              @($plan.groups | Sort-Object -Unique).Count -ne $plan.groups.Count) {throw 'Invalid plan'}
+          $groupsJson = ConvertTo-Json -InputObject @($plan.groups) -Compress
+          $labelsJson = ConvertTo-Json -InputObject @($plan.labels) -Compress
+          Add-Content -LiteralPath $env:GITHUB_OUTPUT -Value @("groups=$groupsJson","pr=$number","head=$head","base=$base","labels=$labelsJson")
+          Write-Host "Selected regression groups: $groupsJson ($($plan.reason))"
+
   regression:
     name: Regression (${{ matrix.group }})
+    needs: plan
     runs-on: windows-latest
     timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix:
-        group: [integration, implementation-base, merge-conflict, parallel-review, remaining]
+        group: ${{ fromJSON(needs.plan.outputs.groups) }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@v6
         with:
           persist-credentials: false
-      - name: Validate PowerShell and run mock regression suite
+      - name: Validate PowerShell and run selected regression suite
         env:
           REGRESSION_GROUP: ${{ matrix.group }}
         shell: pwsh
@@ -34,6 +102,10 @@ jobs:
             $errors = $null
             [void][System.Management.Automation.Language.Parser]::ParseFile($script.FullName, [ref]$tokens, [ref]$errors)
             if ($errors.Count) { throw "PowerShell syntax check failed: $($script.Name)" }
+          }
+          if ($env:REGRESSION_GROUP -ceq 'syntax') {
+            Write-Host 'Documentation-only: syntax validation passed.'
+            exit 0
           }
           $allTests = @(Get-ChildItem tests -File -Filter '*.ps1' | Sort-Object Name)
           $dedicated = @('integration', 'implementation-base', 'merge-conflict', 'parallel-review')
@@ -53,20 +125,49 @@ jobs:
           }
 
   build:
-    # Preserve the existing required branch-protection check. A skipped,
-    # cancelled, or failed matrix member cannot yield a successful gate.
+    # Always emit the existing branch-protection check. A failed, skipped,
+    # cancelled or missing plan/selected matrix must not certify a merge.
     name: build
-    runs-on: windows-latest
+    runs-on: ubuntu-latest
     timeout-minutes: 5
-    needs: regression
+    needs: [plan, regression]
     if: ${{ always() }}
     steps:
-      - name: Require every regression group to succeed
+      - name: Require complete selected verification on current PR head and labels
         shell: pwsh
         env:
+          GH_TOKEN: ${{ github.token }}
+          PLAN_RESULT: ${{ needs.plan.result }}
           REGRESSION_RESULT: ${{ needs.regression.result }}
+          PLAN_GROUPS: ${{ needs.plan.outputs.groups }}
+          PLAN_PR: ${{ needs.plan.outputs.pr }}
+          PLAN_HEAD: ${{ needs.plan.outputs.head }}
+          PLAN_BASE: ${{ needs.plan.outputs.base }}
+          PLAN_LABELS: ${{ needs.plan.outputs.labels }}
         run: |
-          if ($env:REGRESSION_RESULT -cne 'success') {
-            throw "Regression groups did not all succeed: $env:REGRESSION_RESULT"
+          $ErrorActionPreference = 'Stop'
+          if ($env:PLAN_RESULT -cne 'success' -or $env:REGRESSION_RESULT -cne 'success') {
+            throw "Plan or selected regressions did not succeed: $env:PLAN_RESULT / $env:REGRESSION_RESULT"
           }
-          Write-Host 'All regression groups passed.'
+          $groups = @($env:PLAN_GROUPS | ConvertFrom-Json)
+          $allowed = @('integration','implementation-base','merge-conflict','parallel-review','remaining','syntax')
+          if (!$groups.Count -or @($groups | Where-Object {$_ -cnotin $allowed}).Count -or
+              @($groups | Sort-Object -Unique).Count -ne $groups.Count) {throw 'Invalid selected groups'}
+          if ($env:GITHUB_EVENT_NAME -ceq 'pull_request') {
+            $event = Get-Content -LiteralPath $env:GITHUB_EVENT_PATH -Raw | ConvertFrom-Json
+            if ($env:PLAN_PR -cne [string]$event.number -or $env:PLAN_HEAD -cne $event.pull_request.head.sha) {
+              throw 'Plan did not match event'
+            }
+            $pr = gh api "repos/$env:GITHUB_REPOSITORY/pulls/$env:PLAN_PR" | ConvertFrom-Json
+            if ($LASTEXITCODE -ne 0 -or $pr.state -cne 'open' -or $pr.head.sha -cne $env:PLAN_HEAD -or $pr.base.ref -cne 'main') {
+              throw 'PR changed during verification'
+            }
+            $base = gh api "repos/$env:GITHUB_REPOSITORY/git/ref/heads/main" --jq '.object.sha'
+            if ($LASTEXITCODE -ne 0 -or $base -cne $env:PLAN_BASE) {throw 'Base changed during verification'}
+            $labels = @($pr.labels.name | Where-Object {$_ -clike 'ci:*'} | Sort-Object -CaseSensitive -Unique)
+            $current = ConvertTo-Json -InputObject $labels -Compress
+            if ($current -cne $env:PLAN_LABELS) {throw 'CI labels changed during verification; rerun all jobs'}
+          } elseif ($groups.Count -ne 5 -or 'syntax' -cin $groups) {
+            throw 'Main must run all five regression groups'
+          }
+          Write-Host "Selected regression groups passed: $env:PLAN_GROUPS"
