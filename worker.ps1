@@ -11,6 +11,7 @@ $codingStandards = Get-CodingStandards
 . "$PSScriptRoot/error-triage.ps1"
 . "$PSScriptRoot/merge-conflict.ps1"
 . "$PSScriptRoot/verification.ps1"
+. "$PSScriptRoot/review-followups.ps1"
 Assert-Repository $repo
 $verificationPolicy=Get-RepositoryVerification $cfg $repo
 $null = New-Item -Type Directory -Path $runDir -Force
@@ -272,6 +273,7 @@ Follow with a concise public Markdown review including evidence, file locations 
             Invoke-HybridReview $text $sha $mergeBase -CloudOnly
             return
         }
+        $text+=[Environment]::NewLine+(Get-ReviewFollowupInstructions)
         # A review is a paid GPT session, regardless of the implementation provider.
         $selectedProvider = 'Codex'
         try {
@@ -286,11 +288,17 @@ Follow with a concise public Markdown review including evidence, file locations 
             Request-Human "Cloud review returned no valid verdict. Existing draft $($pr.url) is preserved."
             return
         }
+        try {$reviewResult=ConvertFrom-IndependentReviewReport (Get-Content -LiteralPath $file -Raw -ErrorAction Stop)}
+        catch {Request-Human "Independent review returned malformed finding evidence for $($pr.url).";return}
+        $verdict=$reviewResult.verdict
         Add-Content -LiteralPath $file -Value "Reviewed commit: $sha"
         $null = Invoke-Checked gh @('pr','comment',$pr.url,'--body-file',$file)
         $latest = Invoke-Checked gh @('pr','view',$pr.url,'--json','headRefOid,state,number,url') | ConvertFrom-Json
         if ($latest.state -ne 'OPEN') { Set-ClosedPRStatus $latest; return }
-        if ($latest.headRefOid -ne $sha) { Write-Host 'PR changed during review. Requeued.'; return }
+        if ($latest.headRefOid -ne $sha -or $latest.number -ne $pr.number -or $latest.url -ine $pr.url) { Write-Host 'PR changed during review. Requeued.'; return }
+        if($reviewResult.warnings.Count){
+            Record-IndependentReviewFollowups $reviewResult $repo $n $pr.number $sha $locks $labels.implement
+        }
         switch ($verdict) {
             'APPROVED' {
                 "$($pr.number):$sha" | Set-Content (Join-Path $locks "$key.approved")

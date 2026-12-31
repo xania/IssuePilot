@@ -395,6 +395,22 @@ try {
         }
         if (!$held -or $merges -or (Read-HybridRecord 'local-review')) {throw 'Launch guard failure was treated as a model result'}
     }
+    function Record-IndependentReviewFollowups($Review,$Repository,$Issue,$Pull,$Head,$Directory,$Label) {
+        if($Repository -cne 'fixture/project' -or $Issue -ne 36 -or $Pull -ne 44 -or $Head -cne 'head' -or $Review.warnings.Count -ne 1){throw 'Incorrect review follow-up handoff'}
+        $script:recordedFollowups++
+    }
+    foreach($v in 'APPROVED','CHANGES_REQUESTED','HUMAN_REVIEW'){
+        Reset-Test "review-followups-$v";$paidReview=$v;$script:recordedFollowups=0
+        $diagnostic="Concrete blocking evidence when applicable.`nFOLLOW_UPS_JSON: [{`"code`":`"NAMING`",`"location`":`"src/File.cs`",`"message`":`"Clarify names.`"}]"
+        Invoke-HybridReview ("Review fixture." + [Environment]::NewLine + (Get-CodingStandards)) 'head' 'base' -CloudOnly
+        if($script:recordedFollowups -ne 1 -or @($calls).Count -ne 1){throw 'Follow-up forced another review or was not recorded'}
+        if($v -ceq 'APPROVED' -and $merges -ne 1){throw 'Optional review finding blocked verified approval'}
+        if($v -ceq 'CHANGES_REQUESTED' -and ($merges -or $disposition -ne 'implement' -or $script:mockHandoffText -match 'FOLLOW_UPS_JSON|Clarify names')){throw 'Optional review finding leaked into blocking correction'}
+        if($v -ceq 'HUMAN_REVIEW' -and ($merges -or $disposition -ne 'human-review')){throw 'Optional review finding weakened hard-rule verdict'}
+    }
+    Reset-Test 'review-malformed-followup';$diagnostic='FOLLOW_UPS_JSON: [{"code":"CRITICAL","location":"src/File.cs","message":"Actual security defect."}]'
+    Invoke-HybridReview ("Review fixture." + [Environment]::NewLine + (Get-CodingStandards)) 'head' 'base' -CloudOnly
+    if($merges -or $disposition -ne 'human-review'){throw 'Malformed critical follow-up allowed merge'}
     Reset-Test 'review-pass';Invoke-HybridReview ("Review this fixture." + [Environment]::NewLine + (Get-CodingStandards)) 'head' 'base'
     if ($merges -ne 1 -or $prState -ne 'MERGED') {throw 'Verified approved review did not merge exact head'}
     foreach ($race in 'advanced-base','advanced-head') {
