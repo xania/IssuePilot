@@ -207,10 +207,16 @@ function New-PhaseKnowledgeTrial([string]$Root,$Config,[string]$Repository,[int]
     $environment=Get-PhaseEnvironment
     $prior=if($Phase -ceq 'review'){Read-PhaseHandover $Root $Repository $Issue $Head $Base 'implementation' $GoalHash $Pull}
         elseif($Phase -ceq 'implementation'){Read-PhaseHandover $Root $Repository $Issue $Head $Base 'planning' $GoalHash $Pull}
-    # Refresh each finding's evidence independently of optional observation retrieval.
-    $priorFindings=@(if($prior -and $prior.PSObject.Properties['findings']){
-        foreach($finding in @($prior.findings)){
-            try{if((& $ResolveBlob $finding.path) -ceq $finding.blob){$finding}}catch{}
+    # A repeated review of the same exact candidate must not rediscover a
+    # finding already reported in its preceding independent review.
+    $priorReview=if($Phase -ceq 'review'){Read-PhaseHandover $Root $Repository $Issue $Head $Base 'review' $GoalHash $Pull}
+    $knownIds=[Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
+    # Prefer the most recent current-candidate review lifecycle over the
+    # implementation predecessor, but preserve validated identities from both.
+    $priorFindings=@(foreach($receipt in @($priorReview,$prior)){
+        if(!$receipt -or !$receipt.PSObject.Properties['findings']){continue}
+        foreach($finding in @($receipt.findings)){
+            try{if((& $ResolveBlob $finding.path) -ceq $finding.blob -and $knownIds.Add($finding.id)){$finding}}catch{}
         }
     })
     $reviewBrief=$null;$reviewBriefId=$null
@@ -422,7 +428,9 @@ function Get-ImplementationReceiptFolder([string]$Root,[string]$Repository,[int]
     Join-Path (Join-Path $Root 'implementation-attempts') (Get-KnowledgeHash "$($Repository.ToLowerInvariant())|$Issue|$Pull")
 }
 function Test-ImplementationReceiptText([string]$Text) {
-    $Text.Length -le 240 -and $Text -match '^[A-Za-z0-9 .,()''_/-]*$' -and
+    $Text.Length -le 240 -and $Text -cmatch '\A[A-Za-z0-9 .,()''_/-]*\z' -and
+        # Keep prose about verification, not runnable shell invocations.
+        $Text -notmatch '(?i)\b(?:git|gh)\s+(?:push|pull|fetch|clone|checkout|switch|reset|rebase|merge|commit|add|clean|rm|status|diff|log|show|api|pr|issue|auth|repo)\b|\bdotnet\s+(?:restore|build|test|run|publish|pack|tool|add|remove)\b|\b(?:pwsh|powershell|cmd|bash|sh|curl|wget|sudo|ssh|scp|rm|del|mv|chmod|chown|docker|kubectl|npm|pnpm|yarn|pip|python|node|terraform|az|rg|grep)(?:\.exe)?\s+(?:[-/][A-Za-z]|[A-Za-z0-9_.-]+\.(?:ps1|sh|py|js|exe)|(?:install|run|exec|apply|delete|set|create|remove|update|login)\b)|\b(?:Invoke-Expression|Invoke-Command|Invoke-WebRequest|Start-Process|Remove-Item|Set-Content|Get-Content|Add-Content|Copy-Item|Move-Item|New-Item|Stop-Process)\b' -and
         $Text -notmatch '(?i)ghp_|github_pat_|sk-[a-z0-9]{12,}|bearer[ ]+[a-z0-9_-]{16,}|[a-z0-9_-]{40,}|password|secret|api.key|token[ ]'
 }
 function Save-ImplementationReceipt($Trial,[string]$Goal,[string]$AttemptId,[string]$State,[string]$Report='') {

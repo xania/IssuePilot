@@ -284,10 +284,11 @@ try {
     if($badMixed.summary){throw 'Legacy six-field marker bypassed invalid envelope'}
     $allFive=@(foreach($i in 1..5){@{key="complete-$i";path='src/a.ps1';description="Finding $i.";severity='blocking';state='open';origin='independent'}})
     $completeMarker='PHASE_FINDINGS_JSON: '+(ConvertTo-Json @{findings=$allFive;omitted=0} -Depth 5 -Compress)
-    $completeFive=Read-PhaseFindings @('CHANGES_REQUESTED',$completeMarker) $briefTrial 'CHANGES_REQUESTED' $resolve
+    $freshFive=$briefTrial.PSObject.Copy();$freshFive.priorFindings=@()
+    $completeFive=Read-PhaseFindings @('CHANGES_REQUESTED',$completeMarker) $freshFive 'CHANGES_REQUESTED' $resolve
     if(!$completeFive.discovery -or $completeFive.discovery.capReached -or $completeFive.discovery.reportedOmitted -ne 0){throw 'Exactly five complete findings falsely reported overflow'}
     $omittedMarker='PHASE_FINDINGS_JSON: '+(ConvertTo-Json @{findings=$allFive;omitted=2} -Depth 5 -Compress)
-    $omitted=Read-PhaseFindings @('CHANGES_REQUESTED',$omittedMarker) $briefTrial 'CHANGES_REQUESTED' $resolve
+    $omitted=Read-PhaseFindings @('CHANGES_REQUESTED',$omittedMarker) $freshFive 'CHANGES_REQUESTED' $resolve
     if(!$omitted.discovery.capReached -or $omitted.discovery.reportedOmitted -ne 2 -or $omitted.discovery.newTotal -ne 5){throw 'Explicit omission was lost or attributed without evidence'}
     if($overflow.discovery.retentionOverflow -ne 1){throw 'Carried finding overflow was not measured'}
     $preliminaryTrial=New-PhaseKnowledgeTrial $root ([pscustomobject]@{knowledgePilot='observe'}) $repo $n $head $base 'review' $goal $paths 'preliminary-only-fixture' $resolve 9
@@ -326,6 +327,32 @@ try {
         foreach($name in $fields.Keys){$badRetry[$name]=$fields[$name]}
         ConvertTo-Json -InputObject $badRetry -Depth 10|Set-Content -LiteralPath $retryPath
         if(Get-ImplementationReceiptHint $observed $goal){throw 'Malformed retry identity delivered a hint'}
+    }
+    Set-Content -LiteralPath $retryPath -Value $validRetry
+    # Re-review the exact same candidate without intervening implementation.
+    $repeatIssue=103
+    Save-PhaseHandover $root $repo $repeatIssue $head $base 'implementation' $goal $paths @() 103 'published' -Summary $phaseOut.summary -Verification 'clean-candidate'
+    $repeatFirst=New-PhaseKnowledgeTrial $root $config $repo $repeatIssue $head $base 'review' $goal $paths 'repeat-first' $resolve 103
+    $repeatFinding='PHASE_FINDINGS_JSON: [{"key":"repeat-blocker","path":"src/a.ps1","description":"Recheck this.","severity":"blocking","state":"open","origin":"independent"}]'
+    $firstResult=Read-PhaseKnowledgeOutput @('CHANGES_REQUESTED',$repeatFinding) $repeatFirst $resolve
+    if($firstResult.discovery.newTotal -ne 1){throw 'First review lost a new finding'}
+    Save-PhaseHandover $root $repo $repeatIssue $head $base 'review' $goal $paths @() 103 'CHANGES_REQUESTED' $firstResult.findings -Verification 'passed'
+    $repeatSecond=New-PhaseKnowledgeTrial $root $config $repo $repeatIssue $head $base 'review' $goal $paths 'repeat-second' $resolve 103
+    $secondResult=Read-PhaseKnowledgeOutput @('CHANGES_REQUESTED',$repeatFinding) $repeatSecond $resolve
+    if($secondResult.discovery.newTotal -ne 0 -or $secondResult.discovery.independentOnly -ne 0 -or $secondResult.discovery.blocking -ne 0){throw 'Repeated review inflated discovery'}
+    foreach($unsafeText in @('git push origin main',('One tenant.'+[char]10),'Remove-Item /tmp/file','dotnet test')){
+        $unsafeBrief=$phaseOut.summary.PSObject.Copy()
+        $unsafeBrief.assumptions=$unsafeText
+        if(Read-CompactReviewBrief $unsafeBrief){throw 'Unsafe local brief text accepted'}
+        $unsafeMarker='IMPLEMENTATION_HANDOVER_JSON: '+(ConvertTo-Json @{summary='Fixture change.';next='Review.';review=$unsafeBrief} -Depth 5 -Compress)
+        if(Read-ImplementationHandoverEnvelope @('COMPLETE',$unsafeMarker)){throw 'Unsafe implementation payload accepted'}
+        Save-PhaseHandover $root $repo $repeatIssue $head $base 'implementation' $goal $paths @() 103 'published' -Summary $unsafeBrief -Verification 'clean-candidate'
+        $unsafeTrial=New-PhaseKnowledgeTrial $root $config $repo $repeatIssue $head $base 'review' $goal $paths 'unsafe-text' $resolve 103
+        if($unsafeTrial.reviewBrief){throw 'Unsafe persisted brief delivered to review'}
+        $badRetry=$validRetry|ConvertFrom-Json -AsHashtable
+        $badRetry.reviewBrief=$unsafeBrief
+        ConvertTo-Json -InputObject $badRetry -Depth 10|Set-Content -LiteralPath $retryPath
+        if((Get-ImplementationReceiptHint $observed $goal) -match '"reviewBrief"'){throw 'Unsafe persisted retry brief delivered'}
     }
     Set-Content -LiteralPath $retryPath -Value $validRetry
     # Mandatory six-field delivery must still fit the three-ID feedback contract
