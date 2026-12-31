@@ -331,13 +331,17 @@ function Get-KnowledgePilotReport([string]$Root,[string]$RunsRoot,[switch]$ByIss
         $recoveries=@($items|ForEach-Object {Get-KnowledgeRecoveryEvidence $_ $RunsRoot}|Where-Object {$_})
         $repairAttempts=@($recoveries|ForEach-Object {@($_.attempts)}|Where-Object {$_})
         $repairUsage=@($repairAttempts|Where-Object {$null -ne $_.input_tokens -and $null -ne $_.cached_input_tokens -and $null -ne $_.output_tokens})
-        $discovery=@($items|Where-Object {$_.PSObject.Properties['reviewDiscovery'] -and $_.reviewDiscovery}|ForEach-Object {$_.reviewDiscovery})
-        $reviewCount=@($items|Where-Object {$_.PSObject.Properties['phase'] -and $_.phase -ceq 'review'}).Count
+        $reviewPopulation=@(if($items[0].PSObject.Properties['phase'] -and $items[0].phase -ceq 'review'){
+            $reviewIds=@($legacy|ForEach-Object {$_.trial})+@($reviewInvocations|ForEach-Object {$_.trial})
+            $items|Where-Object {$_.trial -cin $reviewIds}
+        })
+        $discovery=@($reviewPopulation|Where-Object {$_.PSObject.Properties['reviewDiscovery'] -and $_.reviewDiscovery}|ForEach-Object {$_.reviewDiscovery})
+        $reviewCount=$reviewPopulation.Count
         [pscustomobject]@{
             repo=$items[0].repo;signature=$items[0].signature;environment=$items[0].environment;mode=$items[0].mode;phase=if($items[0].PSObject.Properties['phase']){$items[0].phase}else{'error-triage'}
             issue=if($ByIssue){$items[0].issue}else{$null}
             pr=if($ByIssue -and $items[0].PSObject.Properties['pr']){$items[0].pr}else{$null}
-            reviewRounds=if($items[0].PSObject.Properties['phase'] -and $items[0].phase -ceq 'review'){$legacy.Count+@($reviewInvocations|Group-Object trial).Count}else{0}
+            reviewRounds=$reviewCount
             trials=$items.Count;misses=@($items|Where-Object {!$_.records.Count}).Count
             returned=$records.Count;selected=@($records|Where-Object {$_.PSObject.Properties['selected'] -and $_.selected}).Count;loaded=@($records|Where-Object loaded).Count
             used=@($records|Where-Object {$_.used -eq $true}).Count
@@ -361,7 +365,7 @@ function Get-KnowledgePilotReport([string]$Root,[string]$RunsRoot,[switch]$ByIss
             reviewDiscoverySamples=$discovery.Count
             reviewDiscoveryMissing=$reviewCount-$discovery.Count
             reviewsWithBrief=@($discovery|Where-Object briefAvailable).Count
-            reviewZeroNewFindings=@($discovery|Where-Object newTotal -eq 0).Count
+            reviewZeroNewFindings=@($discovery|Where-Object {$_.newTotal -eq 0 -and (!$_.PSObject.Properties['reportedOmitted'] -or !$_.reportedOmitted)}).Count
             reviewFindingsFromBrief=Get-KnowledgeSum $discovery briefOnly
             reviewFindingsIndependentAdditional=Get-KnowledgeSum $discovery independentOnly
             reviewFindingsBoth=Get-KnowledgeSum $discovery both
@@ -369,6 +373,9 @@ function Get-KnowledgePilotReport([string]$Root,[string]$RunsRoot,[switch]$ByIss
             reviewNewFindings=Get-KnowledgeSum $discovery newTotal
             reviewBlockingFindings=Get-KnowledgeSum $discovery blocking
             reviewFindingCapReached=@($discovery|Where-Object capReached).Count
+            reviewFindingOmissionSamples=@($discovery|Where-Object {$_.PSObject.Properties['reportedOmitted'] -and $null -ne $_.reportedOmitted}).Count
+            reviewFindingsReportedOmitted=Get-KnowledgeSum $discovery reportedOmitted
+            reviewFindingRetentionOverflow=Get-KnowledgeSum $discovery retentionOverflow
             elapsedMs=Get-KnowledgeSum $items elapsedMs
             lookupMs=Get-KnowledgeSum $items lookupMs
             repairProposed=@($items|Where-Object triageVerdict -eq 'REPAIR').Count

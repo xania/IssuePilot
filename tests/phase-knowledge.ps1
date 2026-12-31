@@ -249,6 +249,24 @@ try {
     $mixed.priorFindings=@(foreach($i in 1..5){New-PhaseFinding $repo $head "previous-$i" 'src/a.ps1' "Prior issue $i." 'blocking' 'open' $resolve})
     $overflow=Read-PhaseFindings @('CHANGES_REQUESTED','PHASE_FINDINGS_JSON: [{"key":"new-blocker","path":"src/a.ps1","description":"New blocker.","severity":"blocking","state":"open","origin":"independent"}]') $mixed 'CHANGES_REQUESTED' $resolve
     if($overflow.findings.Count -ne 5 -or 'new-blocker' -cnotin @($overflow.findings.key) -or !$overflow.discovery.capReached -or $overflow.discovery.independentOnly -ne 1){throw 'Mixed finding overflow lost independent blocker or attribution'}
+    $legacySix='PHASE_SUMMARY_JSON: '+(ConvertTo-Json $phaseOut.summary -Compress)
+    $badMixed=Read-PhaseKnowledgeOutput @('COMPLETE',$legacySix,$sixMarker.Replace('Fixture change.','password abc')) $observed $resolve
+    if($badMixed.summary){throw 'Legacy six-field marker bypassed invalid envelope'}
+    $allFive=@(foreach($i in 1..5){@{key="complete-$i";path='src/a.ps1';description="Finding $i.";severity='blocking';state='open';origin='independent'}})
+    $completeMarker='PHASE_FINDINGS_JSON: '+(ConvertTo-Json @{findings=$allFive;omitted=0} -Depth 5 -Compress)
+    $completeFive=Read-PhaseFindings @('CHANGES_REQUESTED',$completeMarker) $briefTrial 'CHANGES_REQUESTED' $resolve
+    if(!$completeFive.discovery -or $completeFive.discovery.capReached -or $completeFive.discovery.reportedOmitted -ne 0){throw 'Exactly five complete findings falsely reported overflow'}
+    $omittedMarker='PHASE_FINDINGS_JSON: '+(ConvertTo-Json @{findings=$allFive;omitted=2} -Depth 5 -Compress)
+    $omitted=Read-PhaseFindings @('CHANGES_REQUESTED',$omittedMarker) $briefTrial 'CHANGES_REQUESTED' $resolve
+    if(!$omitted.discovery.capReached -or $omitted.discovery.reportedOmitted -ne 2 -or $omitted.discovery.newTotal -ne 5){throw 'Explicit omission was lost or attributed without evidence'}
+    if($overflow.discovery.retentionOverflow -ne 1){throw 'Carried finding overflow was not measured'}
+    $preliminaryTrial=New-PhaseKnowledgeTrial $root ([pscustomobject]@{knowledgePilot='observe'}) $repo $n $head $base 'review' $goal $paths 'preliminary-only-fixture' $resolve 9
+    $preliminary=New-PhaseInvocation $preliminaryTrial 'Codex' 'fixture-model' 'preliminary-review'
+    $preliminary.launched=$true;Save-PhaseInvocation $root $preliminary;Complete-PhaseInvocation $root $preliminary 'returned' ''
+    $after=@(Get-KnowledgePilotReport $root|Where-Object {$_.phase -ceq 'review' -and $_.mode -ceq 'observe'})
+    if($after.Count -ne 1 -or $after[0].reviewRounds -ne $stats[0].reviewRounds -or $after[0].reviewDiscoveryMissing -ne $stats[0].reviewDiscoveryMissing){throw 'Preliminary review inflated discovery sample population'}
+    $mention='Legacy '+[char]96+'PHASE_SUMMARY_JSON'+[char]96+' marker is not valid here.'
+    if(@(Get-PublicPhaseReport @('CHANGES_REQUESTED',$mention,'PHASE_FINDINGS_JSON: []') -Review)[1] -cne $mention){throw 'Literal marker citation rejected'}
     # Mandatory six-field delivery must still fit the three-ID feedback contract
     # when stale predecessor observations force an otherwise full fact lookup.
     $changedResolve={param($path) if($path -ceq 'src/a.ps1'){'d'*40}elseif($path -ceq 'src/b.ps1'){'e'*40}else{throw 'Unknown path'}}

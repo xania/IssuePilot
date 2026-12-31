@@ -64,9 +64,9 @@ if ($id -eq '45') {
         if($prompt -notmatch 'Preserve fixture isolation'){throw 'Implementation handover not received in review'}
         if(Test-Path "$env:FIXTURE/correct45"){
             if($prompt -notmatch 'corrected-pending-verification'){throw 'Stable corrected finding missing from next review'}
-            'APPROVED','Exact updated candidate inspected.','PHASE_FINDINGS_JSON: [{"key":"fixture-isolation","path":"src/a.ps1","description":"Fix private fixture contract.","severity":"blocking","state":"verified-closed"}]'|Set-Content $file
+            'APPROVED','Exact updated candidate inspected.','PHASE_FINDINGS_JSON: {"findings":[{"key":"fixture-isolation","path":"src/a.ps1","description":"Fix private fixture contract.","severity":"blocking","state":"verified-closed"}],"omitted":0}'|Set-Content $file
         }else{
-            'CHANGES_REQUESTED','Fix private fixture contract.','PHASE_FINDINGS_JSON: [{"key":"fixture-isolation","path":"src/a.ps1","description":"Fix private fixture contract.","severity":"blocking","state":"open","origin":"independent"}]'|Set-Content $file
+            'CHANGES_REQUESTED','Fix private fixture contract.','PHASE_FINDINGS_JSON: {"findings":[{"key":"fixture-isolation","path":"src/a.ps1","description":"Fix private fixture contract.","severity":"blocking","state":"open","origin":"independent"}],"omitted":0}'|Set-Content $file
             'requested'|Set-Content "$env:FIXTURE/correct45"
         }
     }else{

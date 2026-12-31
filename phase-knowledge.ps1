@@ -26,7 +26,7 @@ function Read-PhaseKnowledgeOutput([string[]]$Lines,$Trial,[scriptblock]$Resolve
     if($markers.Count -eq 1 -and $markers[0] -cmatch '^PHASE_SUMMARY_JSON: (.{1,1200})$'){
         try {
             $candidate=$Matches[1] | ConvertFrom-Json -NoEnumerate -ErrorAction Stop
-            if(Test-PhaseSummary $candidate){$summary=$candidate}
+            if(Test-LegacyPhaseSummary $candidate){$summary=$candidate}
         } catch {}
     }
     if($Trial.phase -ceq 'implementation'){
@@ -67,6 +67,9 @@ function Read-CompactReviewBrief($Brief) {
 }
 function Test-PhaseSummary($Summary) {
     if(Read-CompactReviewBrief $Summary){return $true}
+    Test-LegacyPhaseSummary $Summary
+}
+function Test-LegacyPhaseSummary($Summary) {
     if(!$Summary -or @($Summary.PSObject.Properties).Count -ne 4){return $false}
     foreach($name in 'approach','decisions','contractImpact','openQuestions'){
         if(!$Summary.PSObject.Properties[$name] -or $Summary.$name -isnot [string] -or !(Test-ImplementationReceiptText $Summary.$name)){return $false}
@@ -262,9 +265,9 @@ function Add-PhaseKnowledgePrompt([string]$Prompt,$Trial) {
         $additional += [Environment]::NewLine+'Optionally report KNOWLEDGE_FEEDBACK_JSON: an array of id, used (boolean), effect (helped, no-effect, harmful, unused, unknown) for only the supplied IDs.'
     }
     $additional += [Environment]::NewLine+'Optionally append KNOWLEDGE_OBSERVATIONS_JSON: an array of up to two reusable observations or failed attempts, each with exactly kind, context, approach, outcome, alternative (short ASCII text, no commands, secrets or raw logs), and paths (one to three repository-relative files). Report only evidence you inspected. Include any local JSON markers before CI_GROUPS_JSON or FOLLOW_UPS_JSON; keep the required verdict first.'
-    $additional += [Environment]::NewLine+'PHASE_FINDINGS_JSON: array of at most five objects with key (stable short slug), path, description, severity (blocking or nonblocking), state (open, corrected-pending-verification, verified-closed). Preserve the same key/path for a previously supplied finding. Only claim verified-closed after independent current-candidate review; only claim corrected-pending-verification after implementation. This is advisory; normal verdict and evidence requirements remain authoritative.'
+    $additional += [Environment]::NewLine+'PHASE_FINDINGS_JSON: each finding is an object with key (stable short slug), path, description, severity (blocking or nonblocking), state (open, corrected-pending-verification, verified-closed). Preserve the same key/path for a previously supplied finding. Only claim verified-closed after independent current-candidate review; only claim corrected-pending-verification after implementation. This is advisory; normal verdict and evidence requirements remain authoritative.'
     if($Trial.phase -ceq 'review'){
-        $additional += [Environment]::NewLine+'Always include PHASE_FINDINGS_JSON for review (use [] if no findings). For each new finding add origin: brief (from the six-field brief), independent (additional from diff/dependency review), both, or unknown. Preserve prior IDs; attribution is self-reported and does not affect verdict or gates.'
+        $additional += [Environment]::NewLine+'Always include PHASE_FINDINGS_JSON for review as an object with findings (array of at most five) and omitted (nonnegative integer count of additional findings not listed; zero when complete). Report every blocker in public prose even if omitted from private telemetry. An empty review uses {"findings":[],"omitted":0}. For each new finding add origin: brief (from the six-field brief), independent (additional from diff/dependency review), both, or unknown. Preserve prior IDs; attribution is self-reported and does not affect verdict or gates.'
     }
     $additional += [Environment]::NewLine+'Put each private marker on one line with valid compact JSON after all public prose and before any public machine markers.'
     $Trial.contextBytes=[Text.Encoding]::UTF8.GetByteCount($additional)
@@ -306,6 +309,14 @@ function Read-PhaseFindings([string[]]$Lines,$Trial,[string]$Verdict,[scriptbloc
     if($markers.Count -eq 1 -and $markers[0] -cmatch '^PHASE_FINDINGS_JSON: (.{1,3000})$'){
         try{
             $parsed=$Matches[1]|ConvertFrom-Json -NoEnumerate -ErrorAction Stop
+            $reportedOmitted=$null
+            if($Trial.phase -ceq 'review' -and $parsed -isnot [array] -and $parsed -is [pscustomobject]){
+                $names=@($parsed.PSObject.Properties.Name)
+                if($names.Count -ne 2 -or 'findings' -cnotin $names -or 'omitted' -cnotin $names -or
+                    ($parsed.omitted -isnot [int] -and $parsed.omitted -isnot [long]) -or $parsed.omitted -lt 0 -or $parsed.omitted -gt 10000){throw 'Invalid findings envelope'}
+                $reportedOmitted=[int]$parsed.omitted
+                $parsed=$parsed.findings
+            }
             if($parsed -isnot [array] -or $parsed.Count -gt 5){throw 'Invalid finding list'}
             $accepted=@(foreach($f in $parsed){
                 if(@($f.PSObject.Properties).Count -notin 5,6 -or (@($f.PSObject.Properties).Count -eq 6 -and !$f.PSObject.Properties['origin']) -or $f.key -isnot [string] -or $f.path -isnot [string] -or $f.description -isnot [string] -or
@@ -327,7 +338,7 @@ function Read-PhaseFindings([string[]]$Lines,$Trial,[string]$Verdict,[scriptbloc
             $findings=$accepted+$carried
             if($Trial.phase -ceq 'review'){
                 $fresh=@($accepted|Where-Object {$_.id -cnotin @($prior|ForEach-Object {$_.id}) -and $_.state -ceq 'open'})
-                $discovery=[pscustomobject]@{briefAvailable=([bool]($Trial.PSObject.Properties['exactReviewBriefDelivered'] -and $Trial.exactReviewBriefDelivered));newTotal=$fresh.Count;briefOnly=@($fresh|Where-Object origin -ceq 'brief').Count;independentOnly=@($fresh|Where-Object origin -ceq 'independent').Count;both=@($fresh|Where-Object origin -ceq 'both').Count;unknown=@($fresh|Where-Object origin -ceq 'unknown').Count;blocking=@($fresh|Where-Object severity -ceq 'blocking').Count;capReached=($accepted.Count -eq 5 -or $findings.Count -gt 5)}
+                $discovery=[pscustomobject]@{briefAvailable=([bool]($Trial.PSObject.Properties['exactReviewBriefDelivered'] -and $Trial.exactReviewBriefDelivered));newTotal=$fresh.Count;briefOnly=@($fresh|Where-Object origin -ceq 'brief').Count;independentOnly=@($fresh|Where-Object origin -ceq 'independent').Count;both=@($fresh|Where-Object origin -ceq 'both').Count;unknown=@($fresh|Where-Object origin -ceq 'unknown').Count;blocking=@($fresh|Where-Object severity -ceq 'blocking').Count;reportedOmitted=$reportedOmitted;retentionOverflow=[Math]::Max(0,$findings.Count-5);capReached=($reportedOmitted -gt 0 -or $findings.Count -gt 5)}
             }
         }catch{}
     }
