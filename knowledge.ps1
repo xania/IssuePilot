@@ -63,18 +63,59 @@ function Save-KnowledgeRecord([string]$Root,$Record) {
     $bucket=Get-KnowledgeBucket $Root $Record.repository $Record.signature $Record.environment
     Write-KnowledgeJsonOnce (Join-Path $bucket "$($Record.id).json") $Record
 }
-function Get-KnowledgeScore([string]$Root,[string]$Id) {
+# The append-only feedback journal is the source of truth. Each trial has one
+# immutable event per fact. Unknown or merely returned facts are not negative.
+function Get-KnowledgeUsefulness([string]$Root,[string]$Id) {
+    if($Id -cnotmatch '^[a-f0-9]{64}$'){throw 'Invalid knowledge fact identity'}
     $folder=Join-Path (Join-Path $Root 'feedback') $Id
-    if(!(Test-Path -LiteralPath $folder)){return 0}
-    $score=0
-    foreach($file in @(Get-ChildItem -LiteralPath $folder -File -Filter '*.json'|Sort-Object LastWriteTime -Descending|Select-Object -First 100)){
-        try {
-            $event=Get-Content -LiteralPath $file.FullName -Raw|ConvertFrom-Json -ErrorAction Stop
-            if($event.id -cne $Id -or !$event.loaded){continue}
-            switch -CaseSensitive ($event.effect){'helped' {$score++};'harmful' {$score-=2};'unused' {$score--}}
-        } catch {}
+    $consulted=0L;$helped=0L;$noEffect=0L;$harmful=0L;$unused=0L;$unknown=0L
+    if(Test-Path -LiteralPath $folder -PathType Container){
+        foreach($file in @(Get-ChildItem -LiteralPath $folder -File -Filter '*.json')){
+            try {
+                if($file.BaseName -cnotmatch '^[a-f0-9]{64}$' -or $file.Length -gt 4096){continue}
+                $event=Get-Content -LiteralPath $file.FullName -Raw|ConvertFrom-Json -ErrorAction Stop
+                if($event.id -cne $Id -or $event.loaded -isnot [bool] -or !$event.loaded){continue}
+                $consulted++
+                if(!$event.PSObject.Properties['used'] -or $event.used -isnot [bool] -or !$event.PSObject.Properties['effect']){$unknown++;continue}
+                switch -CaseSensitive ($event.effect){
+                    'helped' {if($event.used){$helped++}else{$unknown++}}
+                    'no-effect' {if($event.used){$noEffect++}else{$unknown++}}
+                    'harmful' {if($event.used){$harmful++}else{$unknown++}}
+                    'unused' {if(!$event.used){$unused++}else{$unknown++}}
+                    default {$unknown++}
+                }
+            } catch {}
+        }
     }
-    return $score
+    $notHelpful=$noEffect+$harmful+$unused
+    $assessed=$helped+$notHelpful
+    [pscustomobject]@{
+        consulted=$consulted;assessed=$assessed;helped=$helped;notHelpful=$notHelpful
+        noEffect=$noEffect;harmful=$harmful;unused=$unused;unknown=$unknown
+        score=if($assessed){[double]$helped/$assessed}else{$null}
+        rankScore=$helped-2*$harmful-$unused
+        disabled=($assessed -ge 100 -and $helped -eq 0)
+    }
+}
+function Get-KnowledgeScore([string]$Root,[string]$Id) {
+    (Get-KnowledgeUsefulness $Root $Id).rankScore
+}
+function Get-KnowledgeFactReport([string]$Root) {
+    $records=Join-Path $Root 'records'
+    if(!(Test-Path -LiteralPath $records -PathType Container)){return}
+    foreach($bucket in @(Get-ChildItem -LiteralPath $records -Directory)){
+        foreach($file in @(Get-ChildItem -LiteralPath $bucket.FullName -File -Filter '*.json')){
+            try {
+                if($file.Length -gt 8192 -or $file.BaseName -cnotmatch '^[a-f0-9]{64}$'){continue}
+                $r=Get-Content -LiteralPath $file.FullName -Raw|ConvertFrom-Json -ErrorAction Stop
+                if($r.version -ne 1 -or $r.id -cne $file.BaseName){continue}
+                $expected=New-KnowledgeRecord $r.repository $r.signature $r.environment $r.sourceCommit ([int]$r.sourceIssue) $r.kind $r.context @($r.paths) $r.approach $r.outcome $r.alternative
+                if($expected.id -cne $r.id -or $expected.scope -cne $r.scope -or [IO.Path]::GetFullPath((Get-KnowledgeBucket $Root $r.repository $r.signature $r.environment)) -ne $bucket.FullName){continue}
+                $stats=Get-KnowledgeUsefulness $Root $r.id
+                [pscustomobject]@{id=$r.id;repository=$r.repository;signature=$r.signature;sourceIssue=$r.sourceIssue;reportedAt=$r.createdAt;context=$r.context;consulted=$stats.consulted;assessed=$stats.assessed;helped=$stats.helped;notHelpful=$stats.notHelpful;unknown=$stats.unknown;score=$stats.score;disabled=$stats.disabled}
+            }catch{}
+        }
+    }
 }
 function Find-KnowledgeRecords([string]$Root,[string]$Repository,[string]$Signature,[string]$Environment,[string]$Head,[scriptblock]$ResolveBlob) {
     $bucket=Get-KnowledgeBucket $Root $Repository $Signature $Environment
@@ -99,8 +140,8 @@ function Find-KnowledgeRecords([string]$Root,[string]$Repository,[string]$Signat
                     continue
                 }
             }
-            $score=Get-KnowledgeScore $Root $r.id
-            if($score -gt -3){[pscustomobject]@{record=$r;score=$score}}
+            $usefulness=Get-KnowledgeUsefulness $Root $r.id
+            if(!$usefulness.disabled){[pscustomobject]@{record=$r;score=$usefulness.rankScore}}
         } catch {}
     })
     @($candidates|Sort-Object -Property @{Expression='score';Descending=$true},@{Expression={$_.record.createdAt};Descending=$true}|Select-Object -First 5|ForEach-Object {$_.record})
@@ -174,7 +215,7 @@ function Complete-KnowledgeTrial($Trial,$Feedback,[string]$Verdict,[string]$Outp
         $selected=$id -cin $Trial.loaded
         $loaded=$selected -and $Trial.deliveryConfirmed
         $match=@(if($loaded){$Feedback|Where-Object id -ceq $id})
-        $event=[pscustomobject]@{id=$id;returned=$true;selected=$selected;loaded=$loaded;used=if($match.Count -eq 1){$match[0].used}else{$null};effect=if($match.Count -eq 1){$match[0].effect}else{'unknown'}}
+        $event=[pscustomobject]@{id=$id;returned=$true;selected=$selected;loaded=$loaded;used=if($match.Count -eq 1){$match[0].used}else{$null};effect=if($match.Count -eq 1){$match[0].effect}else{'unknown'};createdAt=[datetime]::UtcNow.ToString('o')}
         Write-KnowledgeJsonOnce (Join-Path (Join-Path (Join-Path $Trial.root 'feedback') $id) "$($Trial.id).json") $event
         $event
     })

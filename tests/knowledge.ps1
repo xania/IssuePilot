@@ -42,6 +42,37 @@ try {
     if($report.Count -ne 2 -or @($report|Where-Object {$_.mode -eq 'retrieve' -and $_.helped -eq 1 -and $_.harmed -eq 1 -and $_.actualInputTokens -eq 100}).Count -ne 1 -or
         @($report|Where-Object {$_.mode -eq 'observe' -and $_.returned -eq 2 -and $_.loaded -eq 0}).Count -ne 1){throw 'Cohort telemetry incorrect'}
 
+    # Score all distinct genuine feedback, not just the most recent 100.
+    $retired=New-KnowledgeRecord $repo 'NU1900' $envKey $sha 4 'failed-attempt' 'Unhelpful audit observation.' @()
+    Save-KnowledgeRecord $root $retired
+    $dir=Join-Path (Join-Path $root 'feedback') $retired.id
+    foreach($i in 1..99){
+        Write-KnowledgeJsonOnce (Join-Path $dir "$(Get-KnowledgeHash "negative-$i").json") @{id=$retired.id;loaded=$true;used=$true;effect='no-effect'}
+    }
+    foreach($i in 1..105){
+        Write-KnowledgeJsonOnce (Join-Path $dir "$(Get-KnowledgeHash "unknown-$i").json") @{id=$retired.id;loaded=$true;used=$null;effect='unknown'}
+    }
+    Write-KnowledgeJsonOnce (Join-Path $dir "$(Get-KnowledgeHash 'returned-only').json") @{id=$retired.id;loaded=$false;used=$false;effect='unused'}
+    $stats=Get-KnowledgeUsefulness $root $retired.id
+    if($stats.assessed -ne 99 -or $stats.consulted -ne 204 -or $stats.unknown -ne 105 -or $stats.score -ne 0 -or $stats.disabled){throw 'Premature fact retirement or incorrect counts'}
+    if($retired.id -cnotin @(Find-KnowledgeRecords $root $repo 'NU1900' $envKey $sha {param($path) 'c'*40}|ForEach-Object id)){throw 'Active fact excluded before threshold'}
+    $last=Join-Path $dir "$(Get-KnowledgeHash 'negative-100').json"
+    Write-KnowledgeJsonOnce $last @{id=$retired.id;loaded=$true;used=$false;effect='unused'}
+    Write-KnowledgeJsonOnce $last @{id=$retired.id;loaded=$true;used=$true;effect='helped'}
+    $stats=Get-KnowledgeUsefulness $root $retired.id
+    if(!$stats.disabled -or $stats.assessed -ne 100 -or $stats.helped -ne 0){throw 'Threshold or idempotency failed'}
+    if($retired.id -cin @(Find-KnowledgeRecords $root $repo 'NU1900' $envKey $sha {param($path) 'c'*40}|ForEach-Object id)){throw 'Retired fact was retrieved'}
+    $facts=@(Get-KnowledgeFactReport $root)
+    $fact=@($facts|Where-Object id -ceq $retired.id)
+    if($fact.Count -ne 1 -or !$fact[0].disabled -or !$fact[0].reportedAt -or $fact[0].notHelpful -ne 100){throw 'Fact archive/report lost retired evidence'}
+    $dir=Join-Path (Join-Path $root 'feedback') $record.id
+    foreach($i in 1..101){
+        Write-KnowledgeJsonOnce (Join-Path $dir "$(Get-KnowledgeHash "earlier-useful-$i").json") @{id=$record.id;loaded=$true;used=$true;effect='no-effect'}
+    }
+    $stats=Get-KnowledgeUsefulness $root $record.id
+    if($stats.disabled -or $stats.helped -ne 1 -or $stats.assessed -ne 102 -or $stats.score -le 0){throw 'Earlier helpful evidence was forgotten'}
+    Write-KnowledgeJsonOnce (Join-Path (Join-Path (Join-Path $root 'feedback') $retired.id) "$(Get-KnowledgeHash 'late-helpful').json") @{id=$retired.id;loaded=$true;used=$true;effect='helped'}
+    if((Get-KnowledgeUsefulness $root $retired.id).disabled){throw 'Late in-flight positive feedback did not reactivate fact'}
     # Exercise the real error-triage entry point without any paid or GitHub call.
     . "$PSScriptRoot/../error-triage.ps1"
     $cfg=[pscustomobject]@{baseBranch='main';knowledgePilot='retrieve';codex=[pscustomobject]@{review=@{}}}

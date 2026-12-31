@@ -80,6 +80,18 @@ try {
     if(New-PhaseKnowledgeTrial $root ([pscustomobject]@{knowledgePilot='off'}) $repo $n $head $base 'review' $goal $paths 'off' $resolve 9){throw 'Disabled pilot not respected'}
     $recordOnly=New-PhaseKnowledgeTrial $root ([pscustomobject]@{knowledgePilot='off'}) $repo $n $head $base 'review' $goal $paths 'record' $resolve 9 -RecordOnlyWhenOff
     if($recordOnly.mode -cne 'record' -or $recordOnly.hints -or $recordOnly.returned.Count){throw 'Default recording enabled retrieval'}
+    # A retired fact must not sneak back through exact predecessor observations.
+    $retired=New-KnowledgeRecord $repo 'CODE_CONTEXT' (Get-PhaseEnvironment) $head 99 'observation' 'Retired synthetic fact.' @(@{path='src/a.ps1';blob=$blob})
+    Save-PhaseObservations $root @($retired)
+    $dir=Join-Path (Join-Path $root 'feedback') $retired.id
+    foreach($i in 1..100){
+        Write-KnowledgeJsonOnce (Join-Path $dir "$(Get-KnowledgeHash "phase-negative-$i").json") @{id=$retired.id;loaded=$true;used=$false;effect='unused'}
+    }
+    Save-PhaseHandover $root $repo 99 $head $base 'implementation' $goal $paths @($retired) 99 'published' -Verification 'clean-candidate'
+    $retiredTrial=New-PhaseKnowledgeTrial $root $config $repo 99 $head $base 'review' $goal $paths 'retired-review' $resolve 99
+    if($retired.id -cin $retiredTrial.loaded -or $retiredTrial.hints -match 'Retired synthetic fact'){throw 'Retired fact leaked via exact handover'}
+    if(!$retiredTrial.hints -or $retiredTrial.hints -notmatch 'clean-candidate'){throw 'Exact handover suppressed by retired fact'}
+    if($retired.id -cin @(Find-PhaseRecords $root $repo (Get-PhaseEnvironment) $paths[0] $head $resolve|ForEach-Object id)){throw 'Retired fact selected by indexed lookup'}
     # Multi-file facts have a single ID and canonical record, while either
     # index can retrieve them. Corrupt links or changed blobs return no hint.
     $otherPath='src/b.ps1'
