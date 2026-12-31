@@ -10,7 +10,7 @@ function Read-FixturePR($Id) {
     if ($Id -in '15','17','32','33','45') {
         $head = & $env:REAL_GIT -C "$dir/remote" rev-parse "refs/heads/$($p.headRefName)"
         $p.headRefOid=$head
-        $p | Add-Member -NotePropertyName baseRefOid -NotePropertyValue (& $env:REAL_GIT -C "$dir/remote" merge-base refs/heads/main $head) -Force
+        $p | Add-Member -NotePropertyName baseRefOid -NotePropertyValue (& $env:REAL_GIT -C "$dir/remote" rev-parse "refs/heads/$($p.baseRefName)") -Force
         if (!$p.PSObject.Properties['isDraft']) { $p | Add-Member -NotePropertyName isDraft -NotePropertyValue $true }
         $p | Add-Member -NotePropertyName mergeable -NotePropertyValue 'MERGEABLE' -Force
         $p | Add-Member -NotePropertyName mergeStateStatus -NotePropertyValue 'CLEAN' -Force
@@ -90,7 +90,7 @@ elseif ($args[0] -eq 'issue') {
 } elseif ($args[0] -eq 'pr') {
     $id = $args[2] -replace '^(?:pr|https://github.com/fixture/project/pull/)',''
     if ($args[1] -eq 'checks') {
-        if ($id -notin '15','17','33','45') {throw 'Unexpected checks fixture'}
+        if (!(Test-Path -LiteralPath "$dir/pr$id")) {throw 'Unexpected checks fixture'}
         if ($id -eq '33'){
             $status=Get-Content "$dir/checks33"
             if($status -eq 'pending'){
@@ -123,7 +123,8 @@ elseif ($args[0] -eq 'issue') {
         $sha = & $env:REAL_GIT -C "$dir/remote" rev-parse "refs/heads/$branch"
         & $env:REAL_GIT -C "$dir/remote" update-ref "refs/pull/$id/head" $sha
         $url="https://github.com/fixture/project/pull/$id"
-        @{number=[int]$id;body=$args[[array]::IndexOf($args,'--body')+1];state='OPEN';headRefOid=$sha;baseRefName='main';headRefName=$branch;url=$url;isCrossRepository=$false} | ConvertTo-Json -Compress | Set-Content "$dir/pr$id"
+        $fixtureBase=& $env:REAL_GIT -C "$dir/remote" rev-parse refs/heads/main
+        @{number=[int]$id;body=$args[[array]::IndexOf($args,'--body')+1];state='OPEN';headRefOid=$sha;baseRefName='main';baseRefOid=$fixtureBase;headRefName=$branch;url=$url;isCrossRepository=$false} | ConvertTo-Json -Compress | Set-Content "$dir/pr$id"
         $url
     } elseif ($args[1] -eq 'view') {
         if (Test-Path "$dir/archived$id") { Get-Content "$dir/archived$id" }

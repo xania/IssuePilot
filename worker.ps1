@@ -292,6 +292,7 @@ function Invoke-Review {
     $reviewTree = Join-Path $runDir 'review-tree'
     $null = Invoke-GuardedCheckoutGit $local @('fetch','--no-tags','--no-recurse-submodules','--no-write-fetch-head','origin',"refs/pull/$($pr.number)/head","refs/heads/${baseRef}:refs/remotes/origin/$baseRef")
     $reviewBase = Invoke-GuardedCheckoutGit $local @('rev-parse',"refs/remotes/origin/$baseRef")
+    if(!$pr.PSObject.Properties['baseRefOid'] -or $pr.baseRefOid -cnotmatch '^[a-f0-9]{40,64}$'){Request-Human 'PR target base identity unavailable; no independent approval recorded.';return}
     if ($reviewBase -cne $pr.baseRefOid) { Write-Host 'PR base changed before review. Requeued.'; return }
     $mergeBase = Invoke-Checked git @('-C',$local,'merge-base',$sha,$reviewBase)
     Open-GuardedDetachedWorktree $local $reviewTree $sha $cfg
