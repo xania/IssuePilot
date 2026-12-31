@@ -564,7 +564,15 @@ try {
                 throw (New-ImplementationIntegrationError $_.Exception.Message)
             }
             if (!$pr -or $pr.isCrossRepository -or $pr.headRefName -ne $branch) {
-                $url = Invoke-Checked gh @('pr','create','-R',$repo,'--base',$base,'--head',$branch,'--draft','--title',"Issue #$($n): $($issue.title)",'--body',"Closes #$n`n`nDraft for human review.")
+                $createArgs=@('pr','create','-R',$repo,'--base',$base,'--head',$branch,'--draft','--title',"Issue #$($n): $($issue.title)",'--body',"Closes #$n`n`nDraft for human review.")
+                if($repo -ceq 'xania/IssuePilot'){
+                    try {
+                        $proposal=@(Read-CiGroupRequest (Get-Content -LiteralPath $report -Raw))
+                        $names=@(ConvertTo-CiLabels $proposal)
+                        if($names.Count){Ensure-CiLabels $repo $names; $createArgs+=@($names|ForEach-Object {'--label';$_})}
+                    } catch {Write-Warning 'CI proposal not verified; full CI default retained.'}
+                }
+                $url = Invoke-Checked gh $createArgs
                 $pr = Get-ConflictPR $url
             }
             try {
