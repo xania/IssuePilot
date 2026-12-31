@@ -162,6 +162,15 @@ try {
     $script:posted='';Invoke-Review
     if($script:status -cne 'agent-review' -or $script:posted){throw 'Direct review trusted base metadata over the live branch'}
     $script:liveBase='cccccccccccccccccccccccccccccccccccccccc'
+    # Missing base identity, whether from a deserialized object or a fixture map, must fail before an agent runs.
+    $savedPR=$pr
+    $missing=$pr.Clone();$missing.Remove('baseRefOid')
+    foreach($pr in @($missing,[pscustomobject]$missing)) {
+        $script:case='FAIL';$script:posted='';$script:status=''
+        Invoke-Review
+        if($script:status -cne 'human-review' -or $script:posted -or $script:reason -notmatch 'base identity unavailable'){throw 'Missing base identity did not fail closed'}
+    }
+    $pr=$savedPR
     $script:failCleanup=$true
     $selectedProvider='Codex'; $script:case='APPROVED'; $script:status=''
     $runDir=Join-Path $root ([guid]::NewGuid().ToString('N')); $null=New-Item -ItemType Directory -Path $runDir
