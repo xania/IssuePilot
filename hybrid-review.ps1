@@ -327,6 +327,13 @@ function Invoke-HybridReview($ReviewPrompt,[string]$Sha,[string]$MergeBase,[swit
         $localFile=Join-Path $runDir 'local-review.md'
         $localTask=$ReviewPrompt+[Environment]::NewLine+(Get-LocalReviewInstructions)+[Environment]::NewLine+"Changed files (first 60):"+[Environment]::NewLine+$scope
         $localVerdict='HUMAN_REVIEW'; $report='Local review did not provide a valid conclusion. No runtime tests verified.'
+        # A preliminary invocation has no optional knowledge context, but is still a measured part of the review cost.
+        $reviewPhaseTrial=$null
+        try{
+            $phaseRoot=Join-Path (Split-Path $locks -Parent) 'knowledge-v1'
+            $phaseGoal=Get-KnowledgeHash "$($issue.title)|$($issue.body)"
+            $reviewPhaseTrial=New-PhaseKnowledgeTrial $phaseRoot ([pscustomobject]@{knowledgePilot='off'}) $repo $n $Sha $MergeBase 'review' $phaseGoal @() "$runDir/preliminary" {param($path)} $pr.number -RecordOnlyWhenOff
+        }catch{Write-Warning 'Optional preliminary review telemetry unavailable.'}
         try {
             if ($selectedProvider -eq 'Ollama') { Assert-LocalModelReady $localModel }
             Invoke-Codex $cfg.codex.review $localTask 'read-only' $localFile

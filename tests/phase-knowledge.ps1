@@ -138,6 +138,47 @@ try {
     $closed=Read-PhaseKnowledgeOutput @('APPROVED',$closedMarker) $secondReview $correctedResolve
     if($closed.findings[0].state -cne 'verified-closed' -or $closed.findings[0].id -cne $firstReview.findings[0].id -or
         $closed.findings[0].head -ceq $firstReview.findings[0].head){throw 'Distinct review heads lost stable finding identity'}
+    # Default record mode must carry same-issue finding identity while loading no optional facts.
+    $defaultConfig=[pscustomobject]@{knowledgePilot='off'}
+    $defaultCorrection=New-PhaseKnowledgeTrial $root $defaultConfig $repo $n $head $base 'implementation' $goal $paths 'record-correction' $resolve 9 -RecordOnlyWhenOff
+    if($defaultCorrection.loaded.Count -or $defaultCorrection.hints -or !$defaultCorrection.priorFindings.Count -or (Add-PhaseKnowledgePrompt 'Implement' $defaultCorrection) -notmatch 'isolation'){throw 'Default recording lost mandatory finding identity'}
+    $defaultScope=$defaultCorrection.PSObject.Copy();$defaultScope.head=$correctedHead
+    $defaultPending=Read-PhaseKnowledgeOutput @('COMPLETE',$finding.Replace('"open"','"corrected-pending-verification"')) $defaultScope $correctedResolve
+    if($defaultPending.findings[0].state -cne 'corrected-pending-verification'){throw 'Default correction did not preserve finding state'}
+    $defaultReview=New-PhaseKnowledgeTrial $root $defaultConfig $repo $n $correctedHead $base 'review' $goal $paths 'record-review' $correctedResolve 9 -RecordOnlyWhenOff
+    if($defaultReview.hints -or (Add-PhaseKnowledgePrompt 'Review' $defaultReview) -notmatch 'corrected-pending-verification'){throw 'Default reviewer missed mandatory historical finding'}
+    $defaultClosed=Read-PhaseKnowledgeOutput @('APPROVED',$closedMarker) $defaultReview $correctedResolve
+    if($defaultClosed.findings[0].state -cne 'verified-closed' -or $defaultClosed.findings[0].id -cne $firstReview.findings[0].id){throw 'Default recording lost stable finding lifecycle'}
+
+    # Per-invocation accounting survives incomplete reviews without a final trial, and
+    # counts retry usage without double-counting a later contextual trial.
+    $testTrial=New-PhaseKnowledgeTrial $root $config $repo 91 $head $base 'review' $goal @() 'retry-usage' $resolve 91
+    $record=New-PhaseInvocation $testTrial 'Codex' 'fixture-model' 'independent-review'
+    $record.launched=$true;Save-PhaseInvocation $root $record
+    $usagePath=Join-Path $root 'usage.txt'
+    '{"type":"turn.completed","usage":{"input_tokens":100,"cached_input_tokens":20,"output_tokens":10}}'|Set-Content "$usagePath.jsonl"
+    Complete-PhaseInvocation $root $record 'failed' $usagePath
+    $retry=New-PhaseInvocation $testTrial 'Codex' 'fixture-model' 'independent-review'
+    $retry.launched=$true;Save-PhaseInvocation $root $retry
+    '{"type":"turn.completed","usage":{"input_tokens":200,"cached_input_tokens":50,"output_tokens":30}}'|Set-Content "$usagePath.jsonl"
+    Complete-PhaseInvocation $root $retry 'returned' $usagePath
+    Complete-KnowledgeTrial $testTrial @() 'APPROVED' $usagePath
+    $abortedTrial=New-PhaseKnowledgeTrial $root $config $repo 91 $head $base 'review' $goal @() 'aborted-usage' $resolve 91
+    $aborted=New-PhaseInvocation $abortedTrial 'Codex' 'fixture-model' 'independent-review'
+    $aborted.launched=$true;Save-PhaseInvocation $root $aborted
+    $r=@(Get-KnowledgePilotReport $root -ByIssue|Where-Object issue -eq 91)
+    if($r.Count -ne 1 -or $r[0].reviewRounds -ne 2 -or $r[0].invocationAttempts -ne 3 -or $r[0].actualInputTokens -ne 300 -or $r[0].actualCachedTokens -ne 70 -or $r[0].actualUncachedTokens -ne 230 -or $r[0].actualOutputTokens -ne 40 -or $r[0].missingUsageSamples -ne 1 -or $r[0].partialUsageSamples -ne 1){throw 'Usage lost, double counted, or unknown treated as zero'}
+    $controlTrial=New-PhaseKnowledgeTrial $root $defaultConfig $repo 91 $head $base 'review' $goal @() 'record-control' $resolve 91 -RecordOnlyWhenOff
+    $control=New-PhaseInvocation $controlTrial 'Codex' 'fixture-model' 'independent-review'
+    $control.launched=$true;Save-PhaseInvocation $root $control;Complete-PhaseInvocation $root $control 'returned' $usagePath
+    $comparison=@(Get-KnowledgeBaselineComparison $root|Where-Object issue -eq 91)
+    if($comparison.Count -ne 1 -or $comparison[0].baseline.input -ne 200 -or $comparison[0].retrieve.input -ne 300 -or $comparison[0].comparableCompleteSamples){throw 'Baseline comparator lost incomplete-usage warning'}
+    $noPr=New-PhaseKnowledgeTrial $root $config $repo 91 $head $base 'implementation' $goal @() 'no-pr' $resolve 0
+    $noPrInvocation=New-PhaseInvocation $noPr 'Codex' 'fixture-model' 'implementation'
+    $noPrInvocation.launched=$true;Save-PhaseInvocation $root $noPrInvocation;Complete-PhaseInvocation $root $noPrInvocation 'returned' $usagePath
+    $totals=@(Get-KnowledgeInvocationReport $root -TotalsByIssue|Where-Object {$_.issue -eq 91 -and $_.mode -ceq 'retrieve'})
+    if($totals.Count -ne 1 -or $totals[0].metrics.input -ne 500 -or 0 -notin $totals[0].prs -or 91 -notin $totals[0].prs){throw 'End-to-end totals omitted initial PR=0'}
+
     $staleReview=New-PhaseKnowledgeTrial $root $config $repo $n $correctedHead $base 'review' $goal $paths 'stale-evidence' $resolve 9
     $unverified=Read-PhaseKnowledgeOutput @('APPROVED',$closedMarker) $staleReview $resolve
     if($unverified.findings.Count){throw 'Stale evidence was accepted as a verified finding transition'}

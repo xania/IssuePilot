@@ -377,6 +377,20 @@ try {
     'NEEDS_CLOUD','Strict MXC probe access denied (1101753)' | Set-Content -LiteralPath $report
     '{"type":"item.completed","item":{"type":"command_execution","command":"git status","exit_code":0,"aggregated_output":"clean"}}' | Set-Content -LiteralPath "$report.jsonl"
     if ((Get-ImplementationFallbackReason $report '') -ne 'infrastructure-or-verification') {throw 'Unrelated successful command suppressed terminal infrastructure evidence'}
+    # Valid private historical observations are not live diagnostics. Malformed
+    # private suffixes and real command/terminal diagnostics still fail closed.
+    'COMPLETE','PHASE_SUMMARY_JSON: {"approach":"Historical NU1301","decisions":"","contractImpact":"","openQuestions":""}','KNOWLEDGE_OBSERVATIONS_JSON: [{"context":"Earlier permission denied"}]'|Set-Content $report
+    '{"type":"turn.started"}','{"type":"turn.completed"}'|Set-Content "$report.jsonl"
+    if(Test-ImplementationVerificationBlocked $report){throw 'History incorrectly blocked implementation'}
+    if(Test-SelfMaintenanceEvidence $report ''){throw 'History incorrectly triggered self-maintenance denial'}
+    'COMPLETE','PHASE_SUMMARY_JSON: {','"openQuestions":"NU1301"}'|Set-Content $report
+    if(!(Test-ImplementationVerificationBlocked $report)){throw 'Malformed private suffix accepted'}
+    $malformed=$false;try{$null=Test-SelfMaintenanceEvidence $report ''}catch{$malformed=$true}
+    if(!$malformed){throw 'Self-maintenance accepted ambiguous private suffix'}
+    'COMPLETE','PHASE_SUMMARY_JSON: {"approach":"Historical NU1301","decisions":"","contractImpact":"","openQuestions":""}'|Set-Content $report
+    'NU1301'|Set-Content "$report.stderr"
+    if(!(Test-ImplementationVerificationBlocked $report) -or !(Test-SelfMaintenanceEvidence $report '')){throw 'Real stderr diagnostic was suppressed'}
+    Remove-Item -LiteralPath "$report.stderr"
     $cfg.codex.fallback.model=$null
     Reset-Test 'recover';'pending' | Set-Content $cloudFallbackMarker; . $implementation
     if (($calls -join ',') -ne 'Codex/workspace-write') {throw 'Recovered fallback repeated local model'}

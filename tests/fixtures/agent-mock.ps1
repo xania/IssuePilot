@@ -36,10 +36,16 @@ if ($prompt -notmatch 'Diagnose failed approved issue') {
 }
 
 if ($id -eq '46') {
+    if($args -contains 'read-only'){
+        'BLOCKED'|Set-Content $file
+        '{"type":"turn.completed","usage":{"input_tokens":90,"cached_input_tokens":10,"output_tokens":9}}'
+        exit 0
+    }
     if($prompt -notmatch 'IMPLEMENTATION_HANDOVER_JSON'){throw 'Attempt did not request a handover'}
     if(!(Test-Path "$env:FIXTURE/failed46")){
         'failed'|Set-Content "$env:FIXTURE/failed46"
         'INFRASTRUCTURE','IMPLEMENTATION_HANDOVER_JSON: {"summary":"Restore failed in sandbox.","next":"Try verified restore."}'|Set-Content $file
+        '{"type":"turn.completed","usage":{"input_tokens":175,"cached_input_tokens":25,"output_tokens":15}}'
     }else{
         if($prompt -notmatch 'Restore failed in sandbox' -or $prompt -notmatch 'Prior implementation attempt'){throw 'Retry lacked failed-attempt receipt'}
         'success'|Set-Content 'file46'

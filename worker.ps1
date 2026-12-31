@@ -56,6 +56,16 @@ function Invoke-Codex($Settings,$PromptText,$Sandbox,$OutputFile) {
         }catch{Write-Warning 'Could not persist implementation attempt start.'}
     }
     $receiptState='failed'
+    $usageTrial=if($attemptId){$trial}elseif($Sandbox -ceq 'read-only'){Get-Variable -Name reviewPhaseTrial -ValueOnly -ErrorAction SilentlyContinue}
+    $phaseInvocation=$null
+    if($usageTrial){
+        try{
+            $model=if($selectedProvider -ceq 'Ollama'){[string](Get-Variable localModel -ValueOnly -ErrorAction SilentlyContinue)}elseif($Settings -and $Settings.PSObject.Properties['model']){[string]$Settings.model}else{'unknown'}
+            $role=if($attemptId){'implementation'}elseif($OutputFile -like '*local-review.md'){'preliminary-review'}else{'independent-review'}
+            $phaseInvocation=New-PhaseInvocation $usageTrial $selectedProvider $model $role
+            Save-PhaseInvocation $usageTrial.root $phaseInvocation
+        }catch{Write-Warning 'Could not persist phase invocation start.'}
+    }
     try {
 
     Test-Cancellation
@@ -75,7 +85,7 @@ function Invoke-Codex($Settings,$PromptText,$Sandbox,$OutputFile) {
     $failureDiagnostic=''
     $prelaunchQuotaPause=$false
     try {
-        Invoke-CodexProcess $Settings $PromptText $Sandbox $OutputFile $authorization
+        Invoke-CodexProcess $Settings $PromptText $Sandbox $OutputFile $authorization $phaseInvocation $usageTrial
     } catch {
         $failureDiagnostic=$_.Exception.Message
         # Only the trusted reservation operation may certify that a quota
@@ -91,12 +101,14 @@ function Invoke-Codex($Settings,$PromptText,$Sandbox,$OutputFile) {
 
         $receiptState='returned'
     }catch{
-        if($attemptId){
-            if(Test-UsagePauseError $_){$receiptState='paused'}
-            elseif(Test-Path -LiteralPath $cancel){$receiptState='cancelled'}
-        }
+        if(Test-UsagePauseError $_){$receiptState='paused'}
+        elseif(Test-Path -LiteralPath $cancel){$receiptState='cancelled'}
+        if($phaseInvocation -and $_.Exception.Data['IssuePilotPrelaunchQuotaPause']){$phaseInvocation.launched=$false}
         throw
     }finally{
+        if($phaseInvocation){
+            try{Complete-PhaseInvocation $usageTrial.root $phaseInvocation $receiptState $OutputFile}catch{Write-Warning 'Could not persist phase invocation result.'}
+        }
         if($attemptId){
             try{Save-ImplementationReceipt $trial $phaseGoal $attemptId $receiptState $OutputFile}catch{Write-Warning 'Could not persist implementation attempt result.'}
         }
@@ -135,7 +147,7 @@ function Start-AuthorizedAgentProcess($Info,[string]$Tree,$Config,$Authorization
     }
     return [Diagnostics.Process]::Start($Info)
 }
-function Invoke-CodexProcess($Settings,$PromptText,$Sandbox,$OutputFile,$Authorization) {
+function Invoke-CodexProcess($Settings,$PromptText,$Sandbox,$OutputFile,$Authorization,$PhaseInvocation=$null,$UsageTrial=$null) {
     Set-RunStage $stage
     $a = Get-AgentArguments $Settings $Sandbox $OutputFile $worktree
     $request = "$OutputFile.request.json"
@@ -175,6 +187,10 @@ function Invoke-CodexProcess($Settings,$PromptText,$Sandbox,$OutputFile,$Authori
                 }
                 $proc = Start-AuthorizedAgentProcess $info $worktree $cfg $authorization -ProtectedAttempt:$protectedAttempt
             } finally { $gate.Dispose() }
+        }
+        if($PhaseInvocation){
+            $PhaseInvocation.launched=$true
+            try{Save-PhaseInvocation $UsageTrial.root $PhaseInvocation}catch{Write-Warning 'Could not persist invocation launch.'}
         }
         $conflictClock = if ($selectedProvider -eq 'Ollama' -and $stage -eq 'merge conflict repair') { [Diagnostics.Stopwatch]::StartNew() }
         $reviewClock = if ($selectedProvider -eq 'Ollama' -and $stage -eq 'review') { [Diagnostics.Stopwatch]::StartNew() }
@@ -466,7 +482,7 @@ try {
     } else {
         if ($labels.human -in $issue.labels.name -and (Test-Path $reason)) {
             $id = [int](Get-Content $reason -Raw)
-            $pr = Invoke-Checked gh @('pr','view',"$id",'-R',$repo,'--json','number,url,state,headRefOid,baseRefName') | ConvertFrom-Json
+            $pr = Invoke-Checked gh @('pr','view',"$id",'-R',$repo,'--json','number,url,state,headRefOid,headRefName,baseRefName,baseRefOid,isDraft,isCrossRepository,mergeable,mergeStateStatus') | ConvertFrom-Json
             if ($pr.state -ne 'OPEN') { return }
         } else {
             $pr = Get-OpenPR $repo $n

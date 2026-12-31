@@ -127,6 +127,12 @@ elseif ($args[0] -eq 'issue') {
         @{number=[int]$id;body=$args[[array]::IndexOf($args,'--body')+1];state='OPEN';headRefOid=$sha;baseRefName='main';baseRefOid=$fixtureBase;headRefName=$branch;url=$url;isCrossRepository=$false} | ConvertTo-Json -Compress | Set-Content "$dir/pr$id"
         $url
     } elseif ($args[1] -eq 'view') {
+        # The reopened worker's explicit --json lookup must request its exact
+        # base identity, not accidentally pass because this fixture overreturns.
+        if($id -eq '4' -and '-R' -in $args -and $args -contains '--json'){
+            $fields=$args[[array]::IndexOf($args,'--json')+1] -split ','
+            if('headRefOid' -in $fields -and 'baseRefName' -in $fields -and 'baseRefOid' -notin $fields){throw 'Reopened PR lookup omitted exact target base'}
+        }
         if (Test-Path "$dir/archived$id") { Get-Content "$dir/archived$id" }
         else { Read-FixturePR $id | ConvertTo-Json -Compress }
     } elseif ($args[1] -eq 'edit') {
