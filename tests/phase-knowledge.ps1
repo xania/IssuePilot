@@ -183,6 +183,31 @@ try {
     $unverified=Read-PhaseKnowledgeOutput @('APPROVED',$closedMarker) $staleReview $resolve
     if($unverified.findings.Count){throw 'Stale evidence was accepted as a verified finding transition'}
 
+    # The optional invocation receipt must not mask an underlying failure,
+    # including when classification fails. Exercise the real worker function.
+    $workerAst=[Management.Automation.Language.Parser]::ParseFile((Join-Path $PSScriptRoot '../worker.ps1'),[ref]$null,[ref]$null)
+    $invokeAst=$workerAst.Find({param($node) $node -is [Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -eq 'Invoke-Codex'},$true)
+    & {
+        . ([scriptblock]::Create($invokeAst.Extent.Text))
+        $worktree=$selfMaintenanceRoot=$implementationPhaseTrial=$null
+        $cancel=Join-Path $root 'no-cancel'
+        $selectedProvider='Codex'
+        $reviewPhaseTrial=New-PhaseKnowledgeTrial $root $config $repo 92 $head $base 'review' $goal @() 'failure-classification' $resolve 92
+        function Test-Cancellation {throw 'original boundary failure'}
+        function Test-UsagePauseError {throw 'optional classifier failed'}
+        foreach($tracked in @($true,$false)){
+            if(!$tracked){$reviewPhaseTrial=$null}
+            $caught=$false
+            try{Invoke-Codex @{} 'fixture' 'read-only' (Join-Path $root 'failure-report')}catch{
+                if($_.Exception.Message -cne 'original boundary failure'){throw}
+                $caught=$true
+            }
+            if(!$caught){throw 'Original failure suppressed'}
+        }
+        $receipts=@(Get-ChildItem (Join-Path $root 'phase-invocations') -File -Filter '*.json'|ForEach-Object {Get-Content $_.FullName -Raw|ConvertFrom-Json}|Where-Object issue -eq 92)
+        if($receipts.Count -ne 1 -or $receipts[0].state -cne 'failed'){throw 'Tracked failure was not persisted independently'}
+    }
+
     # Local correction lifecycle, no API or model call.
     $script:stored=$null
     $script:claimedHandoffs=@()

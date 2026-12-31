@@ -101,9 +101,16 @@ function Invoke-Codex($Settings,$PromptText,$Sandbox,$OutputFile) {
 
         $receiptState='returned'
     }catch{
-        if(Test-UsagePauseError $_){$receiptState='paused'}
-        elseif(Test-Path -LiteralPath $cancel){$receiptState='cancelled'}
-        if($phaseInvocation -and $_.Exception.Data['IssuePilotPrelaunchQuotaPause']){$phaseInvocation.launched=$false}
+        # Optional telemetry must never replace the original exception, in
+        # particular a terminal self-maintenance isolation failure.
+        if($attemptId -or $phaseInvocation){
+            $invocationFailure=$_
+            try{
+                if(Test-UsagePauseError $invocationFailure){$receiptState='paused'}
+                elseif($cancel -and (Test-Path -LiteralPath $cancel -ErrorAction Stop)){$receiptState='cancelled'}
+                if($phaseInvocation -and $invocationFailure.Exception.Data['IssuePilotPrelaunchQuotaPause']){$phaseInvocation.launched=$false}
+            }catch{Write-Warning 'Could not classify phase invocation failure.'}
+        }
         throw
     }finally{
         if($phaseInvocation){
