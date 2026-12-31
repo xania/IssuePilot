@@ -236,6 +236,19 @@ try {
     $unsafe=$sixMarker.Replace('One tenant.','password abc')
     $unsafeOut=Read-PhaseKnowledgeOutput @('COMPLETE',$unsafe) $observed $resolve
     if($unsafeOut.summary){throw 'Unsafe brief retained'}
+    # Mandatory six-field delivery must still fit the three-ID feedback contract
+    # when stale predecessor observations force an otherwise full fact lookup.
+    $changedResolve={param($path) if($path -ceq 'src/a.ps1'){'d'*40}elseif($path -ceq 'src/b.ps1'){'e'*40}else{throw 'Unknown path'}}
+    $staleFact=New-KnowledgeRecord $repo 'CODE_CONTEXT' (Get-PhaseEnvironment) $head 98 'observation' 'Old dependency.' @(@{path='src/a.ps1';blob=$blob})
+    foreach($i in 1..4){
+        $freshFact=New-KnowledgeRecord $repo 'CODE_CONTEXT' (Get-PhaseEnvironment) $head 98 'observation' "Fresh fact $i." @(@{path='src/b.ps1';blob='e'*40})
+        Save-PhaseObservations $root @($freshFact)
+    }
+    Save-PhaseHandover $root $repo 98 $head $base 'implementation' $goal @('src/b.ps1') @($staleFact) 98 'published' -Summary $phaseOut.summary
+    $full=New-PhaseKnowledgeTrial $root $config $repo 98 $head $base 'review' $goal @('src/b.ps1') 'full-brief-feedback' $changedResolve 98
+    if($full.loaded.Count -ne 3 -or $full.reviewBriefId -cnotin $full.loaded){throw 'Mandatory brief exceeded feedback ID bound'}
+    $fullFeedback=@($full.loaded|ForEach-Object {@{id=$_;used=$true;effect='helped'}})
+    if((Read-KnowledgeFeedback @('APPROVED',('KNOWLEDGE_FEEDBACK_JSON: '+(ConvertTo-Json -InputObject $fullFeedback -Compress))) $full.loaded).feedback.Count -ne 3){throw 'Bounded feedback was discarded'}
     # Local correction lifecycle, no API or model call.
     $script:stored=$null
     $script:claimedHandoffs=@()

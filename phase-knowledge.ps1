@@ -205,7 +205,7 @@ function New-PhaseKnowledgeTrial([string]$Root,$Config,[string]$Repository,[int]
     $candidates=@($candidates|Sort-Object id -Unique|Sort-Object -Property @{Expression={Get-KnowledgeScore $Root $_.id};Descending=$true},@{Expression={$_.createdAt};Descending=$true},id|Select-Object -First 5)
     $ids=@($candidates|ForEach-Object {$_.id})
     if($prior){$ids=@($prior.id)+$ids}
-    $selected=@()
+    $selected=@(if($reviewBriefId){$reviewBriefId})
     $hints=@()
     if($mode -ceq 'retrieve'){
         if($prior -and (Get-KnowledgeScore $Root $prior.id) -gt -3){
@@ -220,7 +220,7 @@ function New-PhaseKnowledgeTrial([string]$Root,$Config,[string]$Repository,[int]
             }
             if($prior.phase -ceq 'planning'){$summary.approvedPlan=$prior.evidence.requirements}
             $json=ConvertTo-Json -InputObject $summary -Depth 7 -Compress
-            if($json.Length -le 2500){$selected+=@($prior.id);$hints+=@($summary)}
+            if($json.Length -le 2500){if($prior.id -cnotin $selected){$selected+=@($prior.id)};$hints+=@($summary)}
         }
         foreach($candidate in $candidates){
             if($selected.Count -ge 3){break}
