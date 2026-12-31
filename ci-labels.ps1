@@ -71,8 +71,12 @@ function Request-CiExpansion([string[]]$Groups,[string]$Sha,[string]$BaseSha) {
     if ($repo -cne 'xania/IssuePilot' -or !$Groups.Count) {return}
     $current=Get-HybridPR
     if(!(Test-HybridPR $current $Sha $BaseSha)){throw 'PR changed before CI expansion'}
-    $requested=@(ConvertTo-CiLabels $Groups)
     $existing=@($current.labels | ForEach-Object {$_.name})
+    $ciLabels=@(Get-CiRequestedLabels $existing)
+    # No CI request means full regression. A reviewer must never narrow it
+    # by adding a targeted label; full already includes every proposed group.
+    if(!$ciLabels.Count -or 'ci:full-regression' -cin $ciLabels){return}
+    $requested=@(ConvertTo-CiLabels $Groups | Where-Object {$_ -cne 'ci:targeted'})
     $additional=@($requested|Where-Object {$_ -cnotin $existing})
     if(!$additional.Count){return}
     Ensure-CiLabels $repo $additional

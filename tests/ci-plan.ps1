@@ -86,4 +86,8 @@ if((Advance-CiExpansion $store.record $pull $sha $base) -cne 'requested' -or @($
 $before=$ops.Count
 try{Request-CiExpansion @('integration') ('c'*40) $base}catch{}
 if($ops.Count -ne $before){throw 'Stale head expansion wrote remote metadata'}
+$pull.labels=@()
+$before=$ops.Count
+Request-CiExpansion @('integration') $sha $base
+if($ops.Count -ne $before -or $pull.labels.Count){throw 'Review narrowed an implicit full-regression PR'}
 Write-Host 'Additive reviewer rerun fixtures passed.'
