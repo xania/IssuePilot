@@ -63,9 +63,11 @@ function Invoke-SubmoduleApiProcess(
         $process.StandardInput.Close()
         $stdout=$process.StandardOutput.ReadToEndAsync()
         while($true){
+            if($timer.ElapsedMilliseconds -ge $TimeoutMs){throw 'Submodule API command timed out.'}
             $lineTask=$process.StandardError.ReadLineAsync()
             $remaining=[int][Math]::Max(0,$TimeoutMs-$timer.ElapsedMilliseconds)
             if(!$lineTask.Wait($remaining)){throw 'Submodule API command timed out.'}
+            if($timer.ElapsedMilliseconds -ge $TimeoutMs){throw 'Submodule API command timed out.'}
             $line=$lineTask.GetAwaiter().GetResult()
             if($null -eq $line){break}
             Write-SubmoduleApiTrace $line $LogFile
@@ -76,6 +78,7 @@ function Invoke-SubmoduleApiProcess(
         if(!$stdout.Wait($remaining)){throw 'Submodule API output drain timed out.'}
         $exitCode=$process.ExitCode
         $output=$stdout.GetAwaiter().GetResult().TrimEnd([char]13,[char]10)
+        if($timer.ElapsedMilliseconds -ge $TimeoutMs){throw 'Submodule API command timed out.'}
         $completed=$true
         @{output=$output;exitCode=$exitCode}
     } finally {

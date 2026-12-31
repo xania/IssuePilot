@@ -133,6 +133,16 @@ try {
     try{Invoke-SubmoduleApiProcess $engine @('-NoProfile','-EncodedCommand',$encoded) 'repos/owner/module' $log 500|Out-Null}catch{if($_.Exception.Message -match 'timed out'){$timedOut=$true}else{throw}}
     if(!$timedOut -or $watch.ElapsedMilliseconds -gt 5000){throw 'API runner did not time out safely'}
     if((Get-Content -LiteralPath $log -Raw) -notmatch 'completed=False'){throw 'Missing timeout trace'}
+    # Even a constantly-ready stderr stream must not extend the deadline.
+    $originalTrace=(Get-Command Write-SubmoduleApiTrace).ScriptBlock
+    function Write-SubmoduleApiTrace([string]$Line,[string]$LogFile){Start-Sleep -Milliseconds 35}
+    try {
+        $encoded=[Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes('1..150|ForEach-Object{[Console]::Error.WriteLine("* Request took 1ms")};[Console]::Out.WriteLine("{}")'))
+        $watch=[Diagnostics.Stopwatch]::StartNew()
+        $timedOut=$false
+        try{Invoke-SubmoduleApiProcess $engine @('-NoProfile','-EncodedCommand',$encoded) 'repos/owner/module' $log 1200|Out-Null}catch{if($_.Exception.Message -match 'timed out'){$timedOut=$true}else{throw}}
+        if(!$timedOut -or $watch.ElapsedMilliseconds -gt 4000){throw 'Ready stderr stream overran the absolute deadline'}
+    } finally {Set-Item Function:Write-SubmoduleApiTrace -Value $originalTrace}
     'PASS: bounded submodule API trace with no raw headers or response body'
 } finally {
     if(Test-Path -LiteralPath $log){Remove-Item -LiteralPath $log -Force}

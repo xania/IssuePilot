@@ -44,6 +44,7 @@ function Invoke-PrivateGit([string[]]$Arguments,[string]$Index,[ValidateRange(10
         $remaining=[int][Math]::Max(0,$TimeoutMs-$timer.ElapsedMilliseconds)
         if(!$stderr.Wait($remaining)){throw 'Private Git output drain timed out.'}
         $output=$stdout.GetAwaiter().GetResult().TrimEnd([char]13,[char]10)
+        if($timer.ElapsedMilliseconds -ge $TimeoutMs){throw 'Private Git command timed out.'}
         $exitCode=$process.ExitCode
         $completed=$true
         return @{output=$output;exitCode=$exitCode}
