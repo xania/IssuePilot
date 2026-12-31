@@ -45,6 +45,7 @@ function Invoke-SubmoduleApiProcess(
     $start.CreateNoWindow=$true
     $start.RedirectStandardOutput=$true
     $start.RedirectStandardError=$true
+    $start.RedirectStandardInput=$true
     $start.StandardOutputEncoding=[Text.UTF8Encoding]::new($false,$true)
     $start.StandardErrorEncoding=[Text.UTF8Encoding]::new($false,$true)
     foreach($argument in $Arguments){$start.ArgumentList.Add($argument)}
@@ -59,6 +60,7 @@ function Invoke-SubmoduleApiProcess(
     try {
         if(!$process.Start()){throw 'Submodule API process did not start.'}
         $started=$true
+        $process.StandardInput.Close()
         $stdout=$process.StandardOutput.ReadToEndAsync()
         while($true){
             $lineTask=$process.StandardError.ReadLineAsync()

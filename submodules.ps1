@@ -1,27 +1,59 @@
 . "$PSScriptRoot/provenance.ps1"
 # Use a process-local index and never log potentially credential-bearing output.
-function Invoke-PrivateGit([string[]]$Arguments,[string]$Index) {
+function Get-PrivateGitOperation([string[]]$Arguments) {
+    if('ls-files' -cin $Arguments -and '--stage' -cin $Arguments -and '-z' -cin $Arguments){return 'ls-files --stage -z'}
+    if('ls-files' -cin $Arguments -and '-v' -cin $Arguments -and '-z' -cin $Arguments){return 'ls-files -v -z'}
+    if('ls-tree' -cin $Arguments -and '-z' -cin $Arguments){return 'ls-tree -r -z'}
+    if('config' -cin $Arguments -and '--null' -cin $Arguments){return 'config --null'}
+    if('submodule' -cin $Arguments -and 'update' -cin $Arguments){return 'submodule update'}
+    if('remote' -cin $Arguments -and 'get-url' -cin $Arguments){return 'remote get-url'}
+    if('ls-files' -cin $Arguments){return 'ls-files'}
+    'private git'
+}
+function Invoke-PrivateGit([string[]]$Arguments,[string]$Index,[ValidateRange(100,300000)][int]$TimeoutMs=90000) {
     $start=[Diagnostics.ProcessStartInfo]::new()
     $start.FileName=(Get-Command git -CommandType Application | Select-Object -First 1).Source
     $start.UseShellExecute=$false
     $start.CreateNoWindow=$true
     $start.RedirectStandardOutput=$true
     $start.RedirectStandardError=$true
+    $start.RedirectStandardInput=$true
     $start.StandardOutputEncoding=[Text.UTF8Encoding]::new($false,$true)
     $start.StandardErrorEncoding=[Text.UTF8Encoding]::new($false,$true)
     foreach($argument in @('--no-replace-objects','-c','core.hooksPath=/dev/null','-c','core.fsmonitor=false')+$Arguments){$start.ArgumentList.Add($argument)}
     if ($Index){$start.Environment['GIT_INDEX_FILE']=$Index}
     $process=[Diagnostics.Process]::new()
     $process.StartInfo=$start
+    $operation=Get-PrivateGitOperation $Arguments
+    $timer=[Diagnostics.Stopwatch]::StartNew()
+    $started=$false;$completed=$false;$exitCode=-1
+    $logVariable=Get-Variable LogFile -Scope Script -ErrorAction SilentlyContinue
+    $log=if($logVariable){[string]$logVariable.Value}else{''}
+    if($log){Add-Content -LiteralPath $log -Value ("[{0:o}] git {1} START timeout={2}ms" -f [datetime]::UtcNow,$operation,$TimeoutMs)}
     try {
         if (!$process.Start()){throw 'Private Git process did not start.'}
+        $started=$true
+        # An unattended PowerShell background job must never pass its open stdin pipe to Git.
+        $process.StandardInput.Close()
         $stdout=$process.StandardOutput.ReadToEndAsync()
         $stderr=$process.StandardError.ReadToEndAsync()
-        $process.WaitForExit()
+        $remaining=[int][Math]::Max(0,$TimeoutMs-$timer.ElapsedMilliseconds)
+        if(!$process.WaitForExit($remaining)){throw 'Private Git command timed out.'}
+        $remaining=[int][Math]::Max(0,$TimeoutMs-$timer.ElapsedMilliseconds)
+        if(!$stdout.Wait($remaining)){throw 'Private Git output drain timed out.'}
+        $remaining=[int][Math]::Max(0,$TimeoutMs-$timer.ElapsedMilliseconds)
+        if(!$stderr.Wait($remaining)){throw 'Private Git output drain timed out.'}
         $output=$stdout.GetAwaiter().GetResult().TrimEnd([char]13,[char]10)
-        $null=$stderr.GetAwaiter().GetResult()
-        return @{output=$output;exitCode=$process.ExitCode}
-    } finally {$process.Dispose()}
+        $exitCode=$process.ExitCode
+        $completed=$true
+        return @{output=$output;exitCode=$exitCode}
+    } finally {
+        if($started -and !$completed){
+            try{if(!$process.HasExited){$process.Kill($true);$null=$process.WaitForExit(2000)}}catch{}
+        }
+        $process.Dispose()
+        if($log){Add-Content -LiteralPath $log -Value ("[{0:o}] git {1} END completed={2} exit={3} elapsed={4}ms" -f [datetime]::UtcNow,$operation,$completed,$exitCode,$timer.ElapsedMilliseconds)}
+    }
 }
 function Assert-SubmoduleOrigin([string[]]$Git,[string]$Url) {
     $origin=Invoke-PrivateGit ($Git+@('remote','get-url','--all','origin'))
@@ -36,7 +68,7 @@ function Assert-RetainedSubmodule([string]$Child,[string[]]$Git,$Identity,[strin
     Assert-CompleteSubmoduleCheckout $Git -ChangingPin:($Current -cne $Pin)
 }
 function Get-SubmodulePins([string[]]$Git,[string]$Commit,[string]$Index) {
-    $entries=if ($Commit) {Invoke-NativeCaptured git ($Git+@('ls-tree','-r','-z',$Commit))} elseif ($Index){Invoke-PrivateGit ($Git+@('ls-files','--stage','-z')) $Index} else {Invoke-NativeCaptured git ($Git+@('ls-files','--stage','-z'))}
+    $entries=if ($Commit) {Invoke-PrivateGit ($Git+@('ls-tree','-r','-z',$Commit))} else {Invoke-PrivateGit ($Git+@('ls-files','--stage','-z')) $Index}
     if ($entries.exitCode) { throw 'Could not read the submodule index.' }
     foreach ($entry in $entries.output.Split([char]0,[StringSplitOptions]::RemoveEmptyEntries)) {
         if (!$entry.StartsWith('160000 ')) { continue }
@@ -91,8 +123,8 @@ function Assert-SafeSubmodulePath([string]$Relative) {
 function Get-SubmoduleDeclarations([string[]]$Git,[string]$Tree) {
     $null=Get-PlainAbsolutePath (Join-Path $Tree '.gitmodules')
     $query=@('--null','--get-regexp','^submodule\..*\.(path|url)$')
-    $indexed=Invoke-NativeCaptured git ($Git+@('config','--no-includes','--blob',':.gitmodules')+$query)
-    $working=Invoke-NativeCaptured git ($Git+@('config','--no-includes','--file','.gitmodules')+$query)
+    $indexed=Invoke-PrivateGit ($Git+@('config','--no-includes','--blob',':.gitmodules')+$query)
+    $working=Invoke-PrivateGit ($Git+@('config','--no-includes','--file','.gitmodules')+$query)
     if ($indexed.exitCode -or $working.exitCode -or $indexed.output -cne $working.output) {
         throw 'Submodule declarations must match the resolved index.'
     }
@@ -116,6 +148,8 @@ function New-SubmoduleProofFailure([string]$Pin,$Failure) {
         'Foreign submodule source.',
         'Submodule owner policy is absent or invalid.',
         'Submodule API command timed out.',
+        'Private Git command timed out.',
+        'Private Git output drain timed out.',
         'Submodule API output drain timed out.',
         'Unexpected submodule API endpoint.',
         'Submodule API process did not start.',
@@ -169,7 +203,7 @@ function Get-CommitSubmoduleSources([string]$Tree,[string]$Head,[string[]]$Appro
     Assert-SubmoduleGitConfig $git
     $pins=@(Get-SubmodulePins $git $Head)
     if (!$pins.Count){return}
-    $raw=Invoke-NativeCaptured git ($git+@('config','--no-includes','--blob',"${Head}:.gitmodules",'--null','--get-regexp','^submodule\..*\.(path|url)$'))
+    $raw=Invoke-PrivateGit ($git+@('config','--no-includes','--blob',"${Head}:.gitmodules",'--null','--get-regexp','^submodule\..*\.(path|url)$'))
     if ($raw.exitCode){throw 'Committed submodule declarations could not be read.'}
     $declarations=@(ConvertFrom-SubmoduleDeclarations $raw.output)
     foreach($pin in $pins){try {Get-SubmoduleSource $pin $declarations $ApprovedUrls -LocalFixture:$LocalFixture} catch {throw (New-SubmoduleProofFailure $pin.Commit $_)}}
@@ -235,7 +269,7 @@ function Assert-SubmoduleGitConfig([string[]]$Git) {
 function Assert-CompleteSubmoduleCheckout([string[]]$Git,[switch]$ChangingPin) {
     $status=@('status','--porcelain','--untracked-files=all','--ignore-submodules=all')
     if ($ChangingPin) { $status+='--ignored=matching' }
-    $files=Invoke-NativeCaptured git ($Git+@('ls-files','-v','-z'))
+    $files=Invoke-PrivateGit ($Git+@('ls-files','-v','-z'))
     if ($files.exitCode -or $files.output -cmatch '(^|\x00)[a-zS] ' -or (Invoke-Checked git ($Git+$status))) {
         throw 'Retained dirty or partial submodule checkout.'
     }

@@ -121,7 +121,7 @@ foreach($foreign in @($false,$true)){
 $log=Join-Path ([IO.Path]::GetTempPath()) ("issuepilot-api-trace-"+[guid]::NewGuid().ToString('N')+".log")
 $engine=(Get-Process -Id $PID).Path
 try {
-    $script='[Console]::Error.WriteLine("> GET /repos/owner/module HTTP/1.1"); [Console]::Error.WriteLine("Authorization: bearer synthetic-test-secret"); [Console]::Error.WriteLine("< HTTP/2.0 200 OK"); [Console]::Error.WriteLine("* Request took 1.25ms"); [Console]::Error.WriteLine("private-response-body"); [Console]::Out.WriteLine("{""answer"":42}")'
+    $script='$null=[Console]::In.ReadToEnd(); [Console]::Error.WriteLine("> GET /repos/owner/module HTTP/1.1"); [Console]::Error.WriteLine("Authorization: bearer synthetic-test-secret"); [Console]::Error.WriteLine("< HTTP/2.0 200 OK"); [Console]::Error.WriteLine("* Request took 1.25ms"); [Console]::Error.WriteLine("private-response-body"); [Console]::Out.WriteLine("{""answer"":42}")'
     $encoded=[Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($script))
     $r=Invoke-SubmoduleApiProcess $engine @('-NoProfile','-EncodedCommand',$encoded) 'repos/owner/module' $log 10000
     if($r.exitCode -ne 0 -or ($r.output|ConvertFrom-Json).answer -ne 42){throw 'API stdout was not kept intact'}
