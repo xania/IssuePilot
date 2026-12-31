@@ -114,3 +114,26 @@ foreach($foreign in @($false,$true)){
     try {Assert-RemoteSubmoduleChildren ([pscustomobject]@{Repository='owner/module';Tree=$treeId}) $owner 0 $metadata $snapshot} catch {$held=$true;if(!$foreign){throw}}
     if($held -ne $foreign -or $state.Calls -ne 1){throw 'Nested source proof failed'}
 }
+
+# Exercise the bounded API runner using a harmless local process. Its output
+# deliberately contains bogus secret-like headers/body that must never be logged.
+. "$PSScriptRoot/../native.ps1"
+$log=Join-Path ([IO.Path]::GetTempPath()) ("issuepilot-api-trace-"+[guid]::NewGuid().ToString('N')+".log")
+$engine=(Get-Process -Id $PID).Path
+try {
+    $script='[Console]::Error.WriteLine("> GET /repos/owner/module HTTP/1.1"); [Console]::Error.WriteLine("Authorization: bearer synthetic-test-secret"); [Console]::Error.WriteLine("< HTTP/2.0 200 OK"); [Console]::Error.WriteLine("* Request took 1.25ms"); [Console]::Error.WriteLine("private-response-body"); [Console]::Out.WriteLine("{""answer"":42}")'
+    $encoded=[Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($script))
+    $r=Invoke-SubmoduleApiProcess $engine @('-NoProfile','-EncodedCommand',$encoded) 'repos/owner/module' $log 10000
+    if($r.exitCode -ne 0 -or ($r.output|ConvertFrom-Json).answer -ne 42){throw 'API stdout was not kept intact'}
+    $trace=Get-Content -LiteralPath $log -Raw
+    if($trace -notmatch 'gh api --hostname github.com repos/owner/module START' -or $trace -notmatch 'HTTP response: 200' -or $trace -notmatch 'HTTP duration: 1.25ms' -or $trace -notmatch 'completed=True' -or $trace -match 'synthetic-test-secret|private-response-body|Authorization:'){throw 'Unsafe or incomplete API trace'}
+    $encoded=[Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes('Start-Sleep -Seconds 30'))
+    $watch=[Diagnostics.Stopwatch]::StartNew()
+    $timedOut=$false
+    try{Invoke-SubmoduleApiProcess $engine @('-NoProfile','-EncodedCommand',$encoded) 'repos/owner/module' $log 500|Out-Null}catch{if($_.Exception.Message -match 'timed out'){$timedOut=$true}else{throw}}
+    if(!$timedOut -or $watch.ElapsedMilliseconds -gt 5000){throw 'API runner did not time out safely'}
+    if((Get-Content -LiteralPath $log -Raw) -notmatch 'completed=False'){throw 'Missing timeout trace'}
+    'PASS: bounded submodule API trace with no raw headers or response body'
+} finally {
+    if(Test-Path -LiteralPath $log){Remove-Item -LiteralPath $log -Force}
+}

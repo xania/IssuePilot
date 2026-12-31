@@ -115,6 +115,10 @@ function New-SubmoduleProofFailure([string]$Pin,$Failure) {
     } elseif ($Failure.Exception.Message -cin @(
         'Foreign submodule source.',
         'Submodule owner policy is absent or invalid.',
+        'Submodule API command timed out.',
+        'Submodule API output drain timed out.',
+        'Unexpected submodule API endpoint.',
+        'Submodule API process did not start.',
         'Unsupported submodule source or pin. Use canonical GitHub HTTPS.',
         'Submodule default branch changed during authorization.',
         'Submodule ownership or default branch changed during authorization.',
