@@ -222,8 +222,8 @@ function New-Scenario([string]$Scenario) {
     $null=Invoke-Checked git @('-C',$source,'add','.')
     $null=Invoke-Checked git @('-C',$source,'commit','-qm','base')
     $baseSha=Invoke-Checked git @('-C',$source,'rev-parse','HEAD')
-    $null=Invoke-Checked git @('clone','-q','--no-hardlinks','--bare',$source,$remote)
-    $null=Invoke-Checked git @('clone','-q','--no-hardlinks',$remote,$clone)
+    $null=Invoke-Checked git @('clone','-q','--bare',$source,$remote)
+    $null=Invoke-Checked git @('clone','-q',$remote,$clone)
     $script:prFixture=[pscustomobject]@{number=1;url='https://github.com/fixture/project/pull/1';state='OPEN';headRefOid=$head;baseRefOid=$baseSha;headRefName='readypilot/issue-1';baseRefName='main';isCrossRepository=$false;mergeable='CONFLICTING';mergeStateStatus='DIRTY'}
     $script:issue=[pscustomobject]@{title='test';body='test';state='open';number=1;labels=@([pscustomobject]@{name=$labels.review})}
     Remove-Item (Join-Path $locks "$key.merge-conflict.json") -ErrorAction SilentlyContinue

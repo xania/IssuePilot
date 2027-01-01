@@ -573,6 +573,49 @@ try {
             }elseif($disposition -cne 'agent-review' -or $merges -or $next -cne 'review'){throw "$staleCase incorrectly retained approval"}
         }
     }
+    # Real Git tree-delta proof in a local synthetic repository; no remote
+    # transport is involved. The full merge-conflict fixture covers publication.
+    & {
+        $proofDir=Join-Path $root 'review-retention-git'
+        $null=New-Item -ItemType Directory $proofDir
+        . (Join-Path $PSScriptRoot '../native.ps1')
+        . (Join-Path $PSScriptRoot '../workspace.ps1')
+        . (Join-Path $PSScriptRoot '../merge-conflict.ps1')
+        function Invoke-Checked($File,$Arguments){
+            $r=Invoke-NativeCaptured $File $Arguments
+            if($r.exitCode -ne 0){throw "Fixture Git command failed: $($Arguments -join ' ')"}
+            return $r.output
+        }
+        $env:GIT_AUTHOR_NAME=$env:GIT_COMMITTER_NAME='Review fixture'
+        $env:GIT_AUTHOR_EMAIL=$env:GIT_COMMITTER_EMAIL='review@example.invalid'
+        $null=Invoke-Checked git @('init','-q','-b','main',$proofDir)
+        'initial'|Set-Content (Join-Path $proofDir 'feature.txt')
+        $null=Invoke-Checked git @('-C',$proofDir,'add','.')
+        $null=Invoke-Checked git @('-C',$proofDir,'commit','-qm','initial')
+        $oldBase=Invoke-Checked git @('-C',$proofDir,'rev-parse','HEAD')
+        $null=Invoke-Checked git @('-C',$proofDir,'switch','-qc','topic')
+        'topic'|Set-Content (Join-Path $proofDir 'feature.txt')
+        $null=Invoke-Checked git @('-C',$proofDir,'commit','-qam','topic')
+        $oldHead=Invoke-Checked git @('-C',$proofDir,'rev-parse','HEAD')
+        $null=Invoke-Checked git @('-C',$proofDir,'switch','-q','main')
+        'base'|Set-Content (Join-Path $proofDir 'base.txt')
+        $null=Invoke-Checked git @('-C',$proofDir,'add','.')
+        $null=Invoke-Checked git @('-C',$proofDir,'commit','-qm','base')
+        $newBase=Invoke-Checked git @('-C',$proofDir,'rev-parse','HEAD')
+        $null=Invoke-Checked git @('-C',$proofDir,'switch','-q','topic')
+        $null=Invoke-GuardedCheckoutGit $proofDir @('merge','--no-edit','--no-ff',$newBase)
+        $newHead=Invoke-Checked git @('-C',$proofDir,'rev-parse','HEAD')
+        $expectedTree=Invoke-Checked git @('-C',$proofDir,'rev-parse',($newHead+'^{tree}'))
+        if(!(Test-UnchangedReviewIntegration $proofDir $oldBase $oldHead $newBase $newHead $expectedTree)){throw 'Real unchanged feature delta did not retain'}
+        if(Test-UnchangedReviewIntegration $proofDir $oldBase $oldHead $newBase $newHead ('f'*40)){throw 'Wrong merge tree retained'}
+        # Create a two-parent commit with a changed feature blob using the
+        # same exact parents; the raw tree delta must reject that candidate.
+        'altered topic'|Set-Content (Join-Path $proofDir 'feature.txt')
+        $null=Invoke-Checked git @('-C',$proofDir,'add','--','feature.txt')
+        $changedTree=Invoke-Checked git @('-C',$proofDir,'write-tree')
+        $changedHead=Invoke-Checked git @('-C',$proofDir,'commit-tree',$changedTree,'-p',$oldHead,'-p',$newBase,'-m','changed delta')
+        if(Test-UnchangedReviewIntegration $proofDir $oldBase $oldHead $newBase $changedHead $changedTree){throw 'Changed feature delta retained'}
+    }
     Reset-Test 'stale-approval'
     '44:previous-head' | Set-Content (Join-Path $locks "$key.approved")
     Invoke-HybridAutoMerge 'head' 'base'

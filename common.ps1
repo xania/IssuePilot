@@ -613,8 +613,12 @@ function Get-RetainableReviewApproval([string]$Key,$Pull,$Item,$Labels,[string]$
     if(!$record -or $record.pr -ne $Pull.number -or $record.url -cne $Pull.url -or
         $record.sha -cne $Sha -or $record.base -cne $BaseSha -or
         !$record.PSObject.Properties['reviewedAt'] -or !$record.reviewedAt){return}
+    # ConvertFrom-Json may deserialize the original ISO timestamp as DateTime.
+    # Do not round-trip it through a culture-dependent string conversion.
     $reviewTime=[datetimeoffset]::MinValue
-    if(![datetimeoffset]::TryParse([string]$record.reviewedAt,[ref]$reviewTime)){return}
+    if($record.reviewedAt -isnot [datetime] -and $record.reviewedAt -isnot [datetimeoffset] -and
+        ($record.reviewedAt -isnot [string] -or
+            ![datetimeoffset]::TryParse($record.reviewedAt,[Globalization.CultureInfo]::InvariantCulture,[Globalization.DateTimeStyles]::None,[ref]$reviewTime))){return}
     $marker=Join-Path $locks "$Key.approved"
     if(!(Test-Path -LiteralPath $marker) -or (Get-Content -LiteralPath $marker -Raw).Trim() -cne "$($Pull.number):$Sha"){return}
     return $record
