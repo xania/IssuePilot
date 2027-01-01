@@ -53,6 +53,47 @@ try{
     Assert-Throws {Add-IssueExecutionEvent $newOwner $one $actor $fence}
     Assert-Throws {Write-IssueExecutionState $root $released $advanced.revision $actor}
     if($newOwner.fence -ne $fence+1){throw 'Claim fencing did not advance.'}
+    # Real cross-process race: both contenders read revision zero before
+    # either claim is persisted. Exactly one compare-and-replace succeeds.
+    $module=(Resolve-Path -LiteralPath "$PSScriptRoot/../issue-execution.ps1").Path
+    $go=Join-Path $root 'go'
+    $contenders=@(New-IssueExecutionActorId;New-IssueExecutionActorId)
+    $jobs=@(foreach($id in $contenders){
+        Start-Job -ArgumentList $module,$root,$id,$go -ScriptBlock {
+            param($ModulePath,$Root,$Id,$Go)
+            $ErrorActionPreference='Stop'
+            Set-StrictMode -Version Latest
+            . $ModulePath
+            function Move-StateFileWithRetry($Source,$Destination){[IO.File]::Move($Source,$Destination,$true)}
+            $initial=Read-IssueExecutionState $Root 'fixture/race' 77
+            $candidate=Claim-IssueExecutionState $initial $Id
+            [IO.File]::WriteAllText((Join-Path $Root "$Id.ready"),'ready')
+            $deadline=[datetime]::UtcNow.AddSeconds(30)
+            while(!(Test-Path -LiteralPath $Go)){
+                if([datetime]::UtcNow -gt $deadline){throw 'Race barrier timed out.'}
+                Start-Sleep -Milliseconds 25
+            }
+            try { Write-IssueExecutionState $Root $candidate 0 $Id; "WON:$Id" }
+            catch { "LOST:$Id" }
+        }
+    })
+    try{
+        $deadline=[datetime]::UtcNow.AddSeconds(30)
+        while(@($contenders|Where-Object {Test-Path -LiteralPath (Join-Path $root "$_.ready")}).Count -ne 2){
+            if([datetime]::UtcNow -gt $deadline -or @($jobs|Where-Object State -in 'Failed','Stopped').Count){throw 'Race contenders did not reach barrier.'}
+            Start-Sleep -Milliseconds 25
+        }
+        [IO.File]::WriteAllText($go,'go')
+        $null=$jobs|Wait-Job -Timeout 30
+        if(@($jobs|Where-Object State -ne 'Completed').Count){throw 'Race test job incomplete.'}
+        $results=@($jobs|Receive-Job)
+        $winner=@($results|Where-Object {$_ -like 'WON:*'})
+        if($winner.Count -ne 1 -or @($results|Where-Object {$_ -like 'LOST:*'}).Count -ne 1){throw 'Cross-process claim did not have exactly one winner.'}
+        $claimed=Read-IssueExecutionState $root 'fixture/race' 77
+        if($claimed.claim.actor -cne $winner[0].Substring(4) -or $claimed.fence -ne 1 -or $claimed.revision -ne 1){throw 'Durable claim does not match race winner.'}
+    }finally{
+        foreach($job in $jobs){if($job.State -in 'Running','NotStarted'){Stop-Job $job};Remove-Job $job}
+    }
     'PASS: per-issue durable events, cursor, idempotent replay, exact task identity, scope isolation and atomic revisions.'
 }finally{
     $resolved=(Resolve-Path -LiteralPath $root).Path
