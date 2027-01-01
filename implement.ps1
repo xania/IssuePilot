@@ -100,6 +100,13 @@ function Find-Issues {
         } while ($true)
     }
 }
+# Both maps are owned by this dispatcher invocation, not shared with workers.
+# One request per issue bounds deferred refresh storage even during long pauses.
+function Register-IssueRefresh([hashtable]$Requests,$Items) {
+    foreach($item in @($Items)){
+        if($item -and $item.Key){$Requests[$item.Key]=$item}
+    }
+}
 function Find-FollowOnIssues($FinishedItems) {
     foreach ($item in $FinishedItems | Sort-Object Key -Unique) {
         try {
@@ -143,7 +150,8 @@ $nextScan = [datetime]::MinValue
 $scanNotBefore = [datetime]::MinValue
 $refresh = [datetime]::MinValue
 $deferred = $false
-$followOn = @()
+$followOn = @{}
+$pausedCandidates = @{}
 $settledThisRun=@{}
 $lastPause = $null
 $interactive = !$DryRun -and ![Console]::IsInputRedirected -and ![Console]::IsOutputRedirected
@@ -174,7 +182,7 @@ try {
                 if ($entry.Job.State -ne 'Completed') { throw $entry.Job.State }
                 if (Test-Path -LiteralPath (Join-Path $entry.Dir 'paused')) {
                     $deferred = $true
-                    $followOn += $entry.Item; $reconsider=$true
+                    Register-IssueRefresh $followOn $entry.Item; $reconsider=$true
                 }
                 else {
                     $completed++
@@ -182,7 +190,7 @@ try {
                         $next = Get-Content -LiteralPath (Join-Path $entry.Dir 'pipeline-next') -TotalCount 1
                         if ($next -eq 'rescan' -or $Mode -eq 'Pipeline' -or ($Mode -in 'Implement','All' -and $next -in 'error-repair','error-triage') -or ($Mode -in 'Review','All' -and $next -in 'cloud-review','review','ci-gate')) {
                             $deferred = $true
-                            $followOn += $entry.Item; $reconsider=$true
+                            Register-IssueRefresh $followOn $entry.Item; $reconsider=$true
                         }
                     }
                 }
@@ -190,18 +198,18 @@ try {
                 $failed++; Write-Warning "$id failed: $_"
                 if ($allowErrorTriage -and (Test-Path -LiteralPath (Join-Path $entry.Dir 'pipeline-next')) -and (Get-Content -LiteralPath (Join-Path $entry.Dir 'pipeline-next') -TotalCount 1) -eq 'error-triage') {
                     $deferred = $true
-                    $followOn += $entry.Item; $reconsider=$true
+                    Register-IssueRefresh $followOn $entry.Item; $reconsider=$true
                 }
             }
-            if(!$Watch -and !$reconsider){
-                $settledThisRun[$entry.Item.Key]=$entry.Item
+            if(!$reconsider){
+                $settledThisRun[$entry.Item.Key]=@{Item=$entry.Item;RetryAfter=[datetime]::UtcNow.AddSeconds([Math]::Max(5,[int]$cfg.pollSeconds))}
             }
             Remove-Job $entry.Job
             $active.Remove($id)
             # A completed worker frees capacity. Refresh all waiting issue labels
             # directly before selecting again, not just the completed issue.
             if($queue.Count -and !$signals){
-                $followOn += @($queue.ToArray())
+                Register-IssueRefresh $followOn $queue.ToArray()
                 $deferred=$true
             }
         }
@@ -215,16 +223,27 @@ try {
             if ($notice -ne $lastPause) { Write-Host $notice; $lastPause = $notice }
         } elseif ($lastPause) {
             Write-Host 'Codex quota pause elapsed; resuming pending work.'
+            Register-IssueRefresh $followOn (@($queue.ToArray())+@($pausedCandidates.Values))
+            $pausedCandidates.Clear()
+            $deferred=$true
+            $scanNotBefore=[datetime]::MinValue
+            $nextScan=[datetime]::UtcNow
             $lastPause = $null
         }
         if (!$signals -and [datetime]::UtcNow -ge $scanNotBefore -and ((!$pauseAllModelWork -and ($deferred -or [datetime]::UtcNow -ge $nextScan)) -or
             ($pauseAllModelWork -and $allowAutoMerge -and [datetime]::UtcNow -ge $nextScan))) {
             try {
-                $candidates = @(Get-Queue $followOn)
-                if (!$pause) { $followOn = @() }
+                $candidates = @(Get-Queue @($followOn.Values))
+                $followOn.Clear()
+                # Retrying an unchanged, unready issue forever starves the next
+                # runnable issue. Watch mode retries after a bounded poll delay;
+                # changed priority or phase remains eligible immediately.
+                if($Watch){foreach($key in @($settledThisRun.Keys)){
+                    if([datetime]::UtcNow -ge $settledThisRun[$key].RetryAfter){$settledThisRun.Remove($key)}
+                }}
                 $items = @(Sort-IssueQueue @($candidates | Where-Object {
-                    !$_.Reason -and ($Watch -or !$settledThisRun.ContainsKey($_.Key) -or
-                        $settledThisRun[$_.Key].Kind -cne $_.Kind -or $settledThisRun[$_.Key].Priority -cne $_.Priority)
+                    !$_.Reason -and (!$settledThisRun.ContainsKey($_.Key) -or
+                        $settledThisRun[$_.Key].Item.Kind -cne $_.Kind -or $settledThisRun[$_.Key].Item.Priority -cne $_.Priority)
                 }))
                 $previewPause = if ($DryRun) { Test-UsagePause (Read-UsagePause) }
                 $deferred = $pauseAllModelWork
@@ -240,7 +259,7 @@ try {
                 $previewDiagnosisWaiting=''
                 $previewGlobalCapacity=@{}
                 foreach ($item in $items) {
-                    if ($pauseAllModelWork -and (Test-JobUsesPaidModel $item.Kind $selectedProvider $item.PendingCloudFallback)) { continue }
+                    if ($pauseAllModelWork -and (Test-JobUsesPaidModel $item.Kind $selectedProvider $item.PendingCloudFallback)) { Register-IssueRefresh $pausedCandidates $item; continue }
                     if($DryRun){
                         $previewReason=Get-StartDeferral $item $previewActive $selectedProvider $cfg.maxAgents $maxTriageAgents ([bool]$previewPause) $previewHighWaiting $allowCloudFallback $previewDiagnosisWaiting
                         if(!$previewReason){
@@ -295,13 +314,16 @@ try {
                     # External capacity can change between scans. Never start a
                     # waiting worker or keep an old ordering until it frees.
                     if($item.Priority -eq 'high'){$highWaiting=$true}
-                    $followOn += @($item)+@($queue.ToArray())
+                    Register-IssueRefresh $followOn (@($item)+@($queue.ToArray()))
                     $deferred=$true
                     $scanNotBefore=[datetime]::UtcNow.AddSeconds(2)
                     continue
                 }
             }
-            if ($reason -eq 'Codex quota paused' -and $selectedProvider -eq 'Codex') { $deferred = $true; continue }
+            if ($reason -eq 'Codex quota paused') {
+                Register-IssueRefresh $pausedCandidates $item
+                if ($selectedProvider -eq 'Codex') { $deferred = $true; continue }
+            }
             if ($reason) {
                 if ($reason -ne 'Codex quota paused' -and $item.Priority -eq 'high' -and $item.Kind -notin 'ci-gate','closed') { $highWaiting = $true }
                 if ($reason -eq 'same-priority diagnosis active' -and !$diagnosisWaitingPriority) { $diagnosisWaitingPriority = $item.Priority }

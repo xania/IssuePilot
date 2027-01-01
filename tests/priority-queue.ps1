@@ -204,15 +204,34 @@ try {
     $commonText.Replace($appData,'(Join-Path $env:PRIORITY_DISPATCHER_FIXTURE appdata)')|Set-Content -LiteralPath $commonFile
     @'
 function Assert-LocalSandboxReady { param([switch]$IncludeCodex) }
-function Get-BlockingUsagePause { return $null }
+function Get-BlockingUsagePause {
+    $dir=$env:PRIORITY_DISPATCHER_FIXTURE
+    if((Test-Path (Join-Path $dir 'quota-fixture')) -and !(Test-Path (Join-Path $dir 'quota-resumed'))){
+        return @{resumeAt=[DateTimeOffset]::UtcNow.ToUnixTimeSeconds()+60;probe=$false}
+    }
+    return $null
+}
+function Start-Sleep([int]$Milliseconds) {
+    $dir=$env:PRIORITY_DISPATCHER_FIXTURE
+    if((Test-Path (Join-Path $dir 'quota-fixture')) -and !(Test-Path (Join-Path $dir 'quota-resumed'))){
+        'yes'|Set-Content -LiteralPath (Join-Path $dir 'quota-resumed')
+    }
+    if(Test-Path (Join-Path $dir 'watch-deferral')){
+        $started=@(Get-Content -LiteralPath (Join-Path $dir 'started-order') -ErrorAction SilentlyContinue)
+        if($started.Count -gt 4){throw 'Fixture watch repeatedly retried deferred issue'}
+        if((Test-Path (Join-Path $dir 'done-6')) -and $active.Count -eq 0){throw 'Fixture watch completed'}
+        if([datetime]::UtcNow -gt [datetime]::Parse((Get-Content -LiteralPath (Join-Path $dir 'watch-deferral')))){throw 'Fixture watch exceeded bounded wait'}
+    }
+    Microsoft.PowerShell.Utility\Start-Sleep -Milliseconds $Milliseconds
+}
 function Read-UsagePause { return $null }
 function Test-Blocked { return $false }
 function Get-JobKind($Item,$Name) { if($Item.state -eq 'open'){return $Item.fixtureKind} }
 function Get-PriorityFixtureIssue([int]$Number,[switch]$Direct) {
     $dir=$env:PRIORITY_DISPATCHER_FIXTURE
-    $phase=if($Number -in 4,5){'cloud-review'}else{'implement'}
+    $phase=if($Number -in 4,5,7){'cloud-review'}elseif($Number -eq 6){'review'}else{'implement'}
     # Search intentionally lags the directly observed owner promotion.
-    $label=if($Number -in 1,4 -or ($Direct -and $Number -eq 3 -and (Test-Path (Join-Path $dir 'promoted')))){'priority-high'}elseif($Number -eq 3){'priority-low'}else{'normal'}
+    $label=if($Number -in 1,4 -or ($Direct -and $Number -eq 3 -and (Test-Path (Join-Path $dir 'promoted'))) -or ($Direct -and $Number -eq 7 -and (Test-Path (Join-Path $dir 'quota-resumed')))){'priority-high'}elseif($Number -in 3,7){'priority-low'}else{'normal'}
     $status=if(Test-Path (Join-Path $dir "done-$Number")){'closed'}else{'open'}
     [pscustomobject]@{repository_url='https://api.github.com/repos/fixture/project';number=$Number;title="Job $Number";body='Fixture';state=$status;labels=@([pscustomobject]@{name=$label});created_at=[datetime]::new(2026,1,1).AddDays($Number);fixtureKind=$phase}
 }
@@ -220,7 +239,7 @@ function Invoke-Checked([string]$File,[string[]]$Arguments) {
     if($File -ne 'gh'){throw 'Unexpected fixture external command'}
     if($Arguments[1] -match '^repos/fixture/project/issues/(\d+)$'){return (Get-PriorityFixtureIssue ([int]$Matches[1]) -Direct | ConvertTo-Json -Depth 5 -Compress)}
     if($Arguments -contains 'search/issues'){
-        $numbers=if(Test-Path (Join-Path $env:PRIORITY_DISPATCHER_FIXTURE 'dryrun')){4,5}else{1,2,3}
+        $numbers=if(Test-Path (Join-Path $env:PRIORITY_DISPATCHER_FIXTURE 'dryrun')){4,5}elseif(Test-Path (Join-Path $env:PRIORITY_DISPATCHER_FIXTURE 'watch-deferral')){1,6}elseif(Test-Path (Join-Path $env:PRIORITY_DISPATCHER_FIXTURE 'quota-fixture')){5,7}else{1,2,3}
         $items=@($numbers|ForEach-Object {Get-PriorityFixtureIssue $_}|Where-Object state -eq 'open')
         return (ConvertTo-Json -InputObject @(@{items=$items;incomplete_results=$false;total_count=$items.Count}) -Depth 6 -Compress)
     }
@@ -234,9 +253,10 @@ $dir=$env:PRIORITY_DISPATCHER_FIXTURE
 $null=New-Item -ItemType Directory $RunDir -Force
 $slot=$null
 try {
-    if($Number -in 4,5){
+    if($Number -in 4,5,7){
         if($Number -eq 4){Start-Sleep -Milliseconds 700}
-        $slot=[IO.File]::Open((Join-Path $dir 'appdata/IssuePilot/locks/triage-agent-3.lock'),'OpenOrCreate','ReadWrite','None')
+        $slotNumber=if($Number -eq 7){1}else{3}
+        $slot=[IO.File]::Open((Join-Path $dir "appdata/IssuePilot/locks/triage-agent-$slotNumber.lock"),'OpenOrCreate','ReadWrite','None')
         'acquired'|Set-Content -LiteralPath (Join-Path $RunDir 'workflow-slot-acquired')
     }
     $Number|Add-Content -LiteralPath (Join-Path $dir 'started-order')
@@ -267,7 +287,26 @@ try {
     'yes'|Set-Content -LiteralPath "$fixtureRoot/simulate-deferral"
     & "$fixtureScripts/implement.ps1" -Repo fixture/project -ConfigPath "$fixtureRoot/config.json" -Mode Implement
     if(((Get-Content -LiteralPath "$fixtureRoot/started-order") -join ',') -cne '1,3,2'){throw 'Ordinary unchanged deferral was immediately scheduled again'}
-    'PASS: real dispatcher partial shared slot dry run and direct refresh of promoted queued issue'
+    Remove-Item -LiteralPath "$fixtureRoot/started-order","$fixtureRoot/promoted","$fixtureRoot/done-2","$fixtureRoot/done-3"
+    [datetime]::UtcNow.AddSeconds(25).ToString('o')|Set-Content -LiteralPath "$fixtureRoot/watch-deferral"
+    $config.pollSeconds=60;$config|ConvertTo-Json -Depth 8|Set-Content -LiteralPath "$fixtureRoot/config.json"
+    try {
+        & "$fixtureScripts/implement.ps1" -Repo fixture/project -ConfigPath "$fixtureRoot/config.json" -Mode Pipeline -Watch
+        throw 'Watch fixture exited without expected completion sentinel'
+    } catch {if($_.Exception.Message -ne 'Fixture watch completed'){throw}}
+    if(((Get-Content -LiteralPath "$fixtureRoot/started-order") -join ',') -cne '1,6'){throw 'Unchanged high-priority deferral starved runnable normal review'}
+    Remove-Item -LiteralPath "$fixtureRoot/started-order","$fixtureRoot/watch-deferral","$fixtureRoot/simulate-deferral","$fixtureRoot/promoted","$fixtureRoot/done-6","$fixtureRoot/done-5"
+    'yes'|Set-Content -LiteralPath "$fixtureRoot/quota-fixture"
+    $config.provider='Ollama';$config|ConvertTo-Json -Depth 8|Set-Content -LiteralPath "$fixtureRoot/config.json"
+    & "$fixtureScripts/implement.ps1" -Repo fixture/project -ConfigPath "$fixtureRoot/config.json" -Mode Pipeline
+    if(((Get-Content -LiteralPath "$fixtureRoot/started-order") -join ',') -cne '7,5'){throw 'Mixed quota resume did not refresh promoted candidate before starting work'}
+    $ast=[Management.Automation.Language.Parser]::ParseFile("$PSScriptRoot/../implement.ps1",[ref]$null,[ref]$null)
+    $definition=$ast.Find({param($node)$node -is [Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -eq 'Register-IssueRefresh'},$true)
+    . ([scriptblock]::Create($definition.Extent.Text))
+    $requests=@{}
+    foreach($i in 1..200){Register-IssueRefresh $requests @([pscustomobject]@{Key='one';Number=$i},[pscustomobject]@{Key='two';Number=2})}
+    if($requests.Count -ne 2 -or $requests['one'].Number -ne 200){throw 'Refresh bookkeeping grows with repeated observations or loses latest candidate'}
+    'PASS: real dispatcher partial shared slot, direct promotion, watch deferral, quota recovery and bounded refresh bookkeeping'
 }finally{
     $env:PRIORITY_DISPATCHER_FIXTURE=$previousFixture
     if((Resolve-Path -LiteralPath $fixtureRoot).Path -eq $fixtureRoot -and $fixtureRoot.StartsWith((Join-Path ([IO.Path]::GetTempPath()) 'issuepilot-priority-dispatcher-'))){Remove-Item -LiteralPath $fixtureRoot -Recurse -Force}
