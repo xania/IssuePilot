@@ -479,7 +479,7 @@ try {
         $script:paidReview='HUMAN_REVIEW'
         $script:diagnostic="Fix fixture source.`nPHASE_SUMMARY_JSON: {`n""approach"":""private fixture detail""`n}"
         Invoke-HybridReview ("Review fixture." + [Environment]::NewLine + (Get-CodingStandards)) 'head' 'base' -CloudOnly
-        if($disposition -cne 'human-review' -or $comment -or $reason -match 'private fixture detail'){throw 'Hybrid review published an ambiguous report'}
+        if($disposition -cne 'technical-retry' -or $comment -or $reason -match 'private fixture detail'){throw 'Hybrid review published an ambiguous report'}
     }
     foreach($cloud in $false,$true) {
         Reset-Test "launch-infrastructure-$cloud"
