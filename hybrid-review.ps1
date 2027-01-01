@@ -213,10 +213,12 @@ function Confirm-MergeSubmoduleSnapshot([string]$Sha,[string]$BaseSha) {
     $null=Invoke-GuardedCheckoutGit $checkout @('fetch','--no-tags','--no-recurse-submodules','--no-write-fetch-head','origin',"refs/pull/$($pr.number)/head")
     # Keep this basename no longer than review-tree: Git for Windows can reject
     # a long GIT_DIR when normal worktree removal launches git status.
+    $reachable=@(Get-MergeSubmoduleReachability $checkout $Sha $cfg)
     $tree=Join-Path $runDir 'merge-tree'
     Open-GuardedDetachedWorktree $checkout $tree $Sha $cfg
     Prepare-WorktreeSubmodules $tree $cfg $Sha -VerifyOnly
     $null=Remove-WorktreeSafely $checkout $tree
+    return $reachable
 }
 function Invoke-HybridAutoMerge([string]$Sha,[string]$BaseSha,[switch]$Wait) {
     $approval=Join-Path $locks "$key.approved"
@@ -267,7 +269,8 @@ function Invoke-HybridAutoMerge([string]$Sha,[string]$BaseSha,[switch]$Wait) {
                         Write-Host 'Issue approval or dependencies changed; merge withheld.'
                         return
                     }
-                    Confirm-MergeSubmoduleSnapshot $Sha $BaseSha
+                    $reachable=@(Confirm-MergeSubmoduleSnapshot $Sha $BaseSha)
+                    Assert-MergeSubmoduleDefaultsCurrent $reachable $cfg
                     $last=Get-HybridPR
                     if(!(Test-HybridPR $last $Sha $BaseSha)){Requeue-StaleReview $last $Sha $BaseSha;return}
                     $null=Invoke-Checked gh @('pr','merge',$pr.url,'--squash','--match-head-commit',$Sha)
@@ -277,6 +280,14 @@ function Invoke-HybridAutoMerge([string]$Sha,[string]$BaseSha,[switch]$Wait) {
                     return
                 }
             } catch {
+                if(Test-SubmoduleMergePending $_){
+                    Set-RunStage 'waiting for submodule default branch'
+                    Write-Host $_.Exception.Message
+                    # Keep the exact code approval and let status-only scans
+                    # resume once dependency ancestry is verified.
+                    if(!$Wait){Set-Content -LiteralPath (Join-Path $runDir 'pipeline-next') 'ci-gate'}
+                    return
+                }
                 if (Test-SubmoduleInfrastructureError $_) {
                     $_.Exception.Message | Set-Content -LiteralPath (Join-Path $locks "$key.integration-hold") -ErrorAction Stop
                     Request-Human (Get-SubmodulePublicReason $_ $repo $branch); return
