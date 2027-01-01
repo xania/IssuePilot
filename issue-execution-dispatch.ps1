@@ -8,6 +8,24 @@ function Publish-IssueExecutionEvent([string]$Root,$State,$Event,[string]$Actor)
     if($updated.revision -ne $next.revision){Write-IssueExecutionState $Root $updated $next.revision $Actor}
     $updated
 }
+function Repair-IssueExecutionOwnedClaim([string]$Root,$State,[string]$Actor) {
+    # Caller holds the ordinary worker issue lock and has no active job for
+    # this issue. Releasing invalidates any orphan that has not yet started;
+    # its worker checks the persisted claim/fence under that same lock.
+    Assert-IssueExecutionClaim $State $Actor $State.fence
+    if($State.claim.machine -ine [Environment]::MachineName -or $State.claim.processId -ne $PID -or
+       $State.claim.processStartTicks -ne (Get-Process -Id $PID -ErrorAction Stop).StartTime.ToUniversalTime().Ticks){throw 'Claim is not owned by this dispatcher process.'}
+    $replayed=Advance-IssueExecutionCursor $State $Actor $State.fence
+    if($replayed.revision -ne $State.revision){Write-IssueExecutionState $Root $replayed $State.revision $Actor}
+    $state=$replayed
+    foreach($old in @(Get-IssueExecutionOpenTasks $state|Where-Object status -ceq 'claimed')){
+        $event=New-IssueTaskEvent ([guid]::NewGuid().ToString('N')) $old.id $old.phase cancelled $old.priority $old.head $old.base 'Interrupted dispatcher persistence recovered; remote state rechecked before scheduling.'
+        $state=Publish-IssueExecutionEvent $Root $state $event $Actor
+    }
+    $released=Release-IssueExecutionState $state $Actor $state.fence
+    Write-IssueExecutionState $Root $released $state.revision $Actor
+    $released
+}
 function Prepare-IssueExecutionTask([string]$Root,[string]$Repository,[int]$Issue,[string]$Phase,[string]$Priority,[string]$Actor,[string]$Head='', [string]$Base='') {
     # Discovery imports the currently eligible task into durable local state
     # before selection. An unchanged discovery replay does not add events.

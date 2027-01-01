@@ -2,7 +2,11 @@ $ErrorActionPreference='Stop'
 Set-StrictMode -Version Latest
 . "$PSScriptRoot/../issue-execution.ps1"
 . "$PSScriptRoot/../issue-execution-dispatch.ps1"
-function Move-StateFileWithRetry($Source,$Destination){[IO.File]::Move($Source,$Destination,$true)}
+$script:failAt=0
+function Move-StateFileWithRetry($Source,$Destination){
+    if($script:failAt -gt 0){$script:failAt--;if($script:failAt -eq 0){throw 'injected atomic persistence failure'}}
+    [IO.File]::Move($Source,$Destination,$true)
+}
 function Assert-Throws([scriptblock]$Action){$caught=$false;try{& $Action|Out-Null}catch{$caught=$true};if(!$caught){throw 'Expected rejection.'}}
 $root=Join-Path ([IO.Path]::GetTempPath()) ('issue-execution-test-'+[guid]::NewGuid().ToString('N'))
 $null=New-Item -ItemType Directory $root
@@ -65,7 +69,11 @@ try{
             $ErrorActionPreference='Stop'
             Set-StrictMode -Version Latest
             . $ModulePath
-            function Move-StateFileWithRetry($Source,$Destination){[IO.File]::Move($Source,$Destination,$true)}
+            $script:failAt=0
+function Move-StateFileWithRetry($Source,$Destination){
+    if($script:failAt -gt 0){$script:failAt--;if($script:failAt -eq 0){throw 'injected atomic persistence failure'}}
+    [IO.File]::Move($Source,$Destination,$true)
+}
             $initial=Read-IssueExecutionState $Root 'fixture/race' 77
             $candidate=Claim-IssueExecutionState $initial $Id
             [IO.File]::WriteAllText((Join-Path $Root "$Id.ready"),'ready')
@@ -116,7 +124,11 @@ try{
         $ErrorActionPreference='Stop'
         . $ModulePath
         . $DispatcherPath
-        function Move-StateFileWithRetry($Source,$Destination){[IO.File]::Move($Source,$Destination,$true)}
+        $script:failAt=0
+function Move-StateFileWithRetry($Source,$Destination){
+    if($script:failAt -gt 0){$script:failAt--;if($script:failAt -eq 0){throw 'injected atomic persistence failure'}}
+    [IO.File]::Move($Source,$Destination,$true)
+}
         $id=New-IssueExecutionActorId
         Open-IssueExecutionAttempt $Root 'fixture/dead' 17 implementation high $id
     }
@@ -167,6 +179,30 @@ try{
     if((Get-IssueExecutionMilestone $observed $labels) -cne 'ambiguous'){throw 'Conflicting milestone not distinguished.'}
     $observed.state='closed'
     if((Get-IssueExecutionMilestone $observed $labels) -cne 'closed'){throw 'Closed issue not recognized.'}
+    $script:failAt=2
+    Assert-Throws {Prepare-IssueExecutionTask $root 'fixture/fault' 70 implementation normal $actor}
+    $stranded=Read-IssueExecutionState $root 'fixture/fault' 70
+    if(!$stranded.claim -or $stranded.claim.actor -cne $actor){throw 'Fault did not strand own claim.'}
+    Assert-Throws {Repair-IssueExecutionOwnedClaim $root $stranded $other}
+    $repaired=Repair-IssueExecutionOwnedClaim $root $stranded $actor
+    if($repaired.claim){throw 'Own claim not safely released.'}
+    $attempt=Open-IssueExecutionAttempt $root 'fixture/fault' 70 implementation normal $actor
+    $script:failAt=2
+    Assert-Throws {Close-IssueExecutionAttempt $root $attempt completed}
+    $stranded=Read-IssueExecutionState $root 'fixture/fault' 70
+    if($stranded.cursor -ge $stranded.events.Count){throw 'Fault did not leave unapplied outcome.'}
+    $repaired=Repair-IssueExecutionOwnedClaim $root $stranded $actor
+    if($repaired.claim -or $repaired.cursor -ne $repaired.events.Count -or $repaired.tasks[-1].status -cne 'completed'){throw 'Completed outcome lost during own recovery.'}
+    Assert-Throws {Close-IssueExecutionAttempt $root $attempt completed}
+    $bad=Copy-IssueExecutionState $open
+    $bad.openTasks=@()
+    Assert-Throws {Get-IssueExecutionOpenTasks $bad}
+    $bad=Copy-IssueExecutionState $open
+    $bad.openTasks[0].priority='low'
+    Assert-Throws {Get-IssueExecutionOpenTasks $bad}
+    $bad=Copy-IssueExecutionState $open
+    $bad.openTasks+=@($bad.openTasks[0])
+    Assert-Throws {Get-IssueExecutionOpenTasks $bad}
     'PASS: per-issue durable events, cursor, idempotent replay, exact task identity, scope isolation and atomic revisions.'
 }finally{
     $resolved=(Resolve-Path -LiteralPath $root).Path

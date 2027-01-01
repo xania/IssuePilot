@@ -138,9 +138,16 @@ function Get-IssueExecutionOpenTasks($State) {
         return @($State.tasks|Where-Object status -in 'queued','deferred','claimed')
     }
     if($State.openTasks -isnot [array]){throw 'Invalid open-task projection.'}
+    $expected=@($State.tasks|Where-Object status -in 'queued','deferred','claimed')
+    if($expected.Count -ne $State.openTasks.Count){throw 'Open-task projection incomplete.'}
     $seen=[Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
     foreach($task in $State.openTasks){
         if(!$task.id -or !$seen.Add([string]$task.id) -or $task.status -cnotin 'queued','deferred','claimed' -or $task.lastEvent -gt $State.cursor){throw 'Invalid open-task projection.'}
+        $canonical=@($expected|Where-Object id -ceq $task.id)
+        if($canonical.Count -ne 1){throw 'Open-task projection identity mismatch.'}
+        foreach($field in 'id','phase','priority','head','base','status','summary','lastEvent'){
+            if($task.$field -cne $canonical[0].$field){throw 'Open-task projection differs from materialized task.'}
+        }
         $task
     }
 }

@@ -180,6 +180,23 @@ function Get-Queue($FinishedItems) {
     }
 }
 
+$executionRetries=@{}
+function Register-ExecutionPersistenceRetry($Item) {
+    $key=$Item.Key
+    $count=if($executionRetries.ContainsKey($key)){[int]$executionRetries[$key]+1}else{1}
+    $executionRetries[$key]=$count
+    if($count -le 1){
+        $settledThisRun.Remove($key)
+        Register-IssueRefresh $followOn $Item
+        $script:deferred=$true
+        $script:scanNotBefore=[datetime]::UtcNow.AddSeconds(2)
+    }else{
+        # A persistent filesystem failure must not trap the whole dispatcher.
+        # A watch-mode poll or a new invocation may retry the retained claim.
+        $settledThisRun[$key]=@{Item=$Item;RetryAfter=[datetime]::UtcNow.AddSeconds([Math]::Max(5,[int]$cfg.pollSeconds))}
+        $executionRetries.Remove($key)
+    }
+}
 $active = @{}
 $queue = [Collections.Generic.Queue[object]]::new()
 $completed = $failed = $signals = 0
@@ -254,7 +271,7 @@ try {
                     }catch{Write-Warning 'Remote milestone could not be observed; local attempt outcome is retained.'}
                     $null=Close-IssueExecutionAttempt $executionRoot $entry.Execution $attemptOutcome $milestone
                 }
-                catch { $failed++; Write-Warning "Local execution state could not record $id : $_" }
+                catch { $failed++; Write-Warning "Local execution state could not record $id : $_"; Register-ExecutionPersistenceRetry $entry.Item }
             }
             Remove-Job $entry.Job
             $active.Remove($id)
@@ -343,6 +360,9 @@ try {
                                     $head=$pull.headRefOid;$base=$pull.baseRefOid
                                 }
                                 $existing=Read-IssueExecutionState $executionRoot $item.Repo $item.Number
+                                if($existing.claim -and $existing.claim.actor -ceq $executionActor -and !$active.ContainsKey($item.Key)){
+                                    $existing=Repair-IssueExecutionOwnedClaim $executionRoot $existing $executionActor
+                                }
                                 if($existing.claim){
                                     if(!(Test-AbandonedIssueExecutionClaim $existing.claim)){continue}
                                     # Recovery is performed at safe dispatch under the worker lock.
@@ -350,7 +370,7 @@ try {
                                     $prepared=Prepare-IssueExecutionTask $executionRoot $item.Repo $item.Number $phase $item.Priority $executionActor $head $base
                                     $item|Add-Member NoteProperty PreparedTask $prepared.task -Force
                                 }
-                            }catch{Write-Warning "Local queue preparation deferred $($item.Key): $_";continue}
+                            }catch{Write-Warning "Local queue preparation deferred $($item.Key): $_";Register-ExecutionPersistenceRetry $item;continue}
                             finally{$prepareLock.Dispose()}
                         }
                     }
@@ -440,15 +460,19 @@ try {
                         finally {$workerLock.Dispose()}
                         $claimContext=ConvertTo-Json -InputObject @{actor=$execution.actor;fence=$execution.fence} -Compress
                         $taskContext=ConvertTo-Json -InputObject $execution.context -Compress
-                    }catch{Write-Warning "Local execution claim deferred $($item.Key): $_";continue}
+                    }catch{Write-Warning "Local execution claim deferred $($item.Key): $_";Register-ExecutionPersistenceRetry $item;continue}
                 }
             }
             try {
                 $job = Start-Job -ScriptBlock { param($scriptFile) & $scriptFile @args } -ArgumentList "$PSScriptRoot/worker.ps1",$ConfigPath,$item.Repo,$item.Number,$checkout,$dir,$cancel,$selectedProvider,$Mode,$allowCloudFallback,$allowHybridReview,$allowAutoMerge,$allowErrorTriage,$maxTriageAgents,$allowPaidReview,$item.Kind,$item.Priority,$taskContext,$claimContext
             }catch{
-                if($execution){$null=Close-IssueExecutionAttempt $executionRoot $execution 'failed'}
+                if($execution){
+                    try{$null=Close-IssueExecutionAttempt $executionRoot $execution 'failed'}
+                    catch{Write-Warning "Local execution persistence after launch failure: $_";Register-ExecutionPersistenceRetry $item}
+                }
                 throw
             }
+            $executionRetries.Remove($item.Key)
             $active[$item.Key] = @{Job=$job; Item=$item; Dir=$dir; Start=[datetime]::UtcNow;Execution=$execution}
             Write-Host "Started $($item.Repo)#$($item.Number) | $dir"
         }
