@@ -296,7 +296,8 @@ function Invoke-DispatcherOwnedProvenanceCommit([string]$Tree,$ParentSnapshot,[s
     if($MergeParent){$parents+=@($MergeParent)}
     # No arbitrary receipt signing function is exposed: the caller cannot
     # supply a post-commit SHA. Only the guarded Git commit below produces it.
-    $null=Invoke-GuardedCheckoutGit $path @('commit','-m',$Message)
+    # The detached receipt is the signature; never run a configured Git GPG/SSH helper.
+    $null=Invoke-GuardedCheckoutGit $path @('commit','--no-gpg-sign','-m',$Message)
     $head=Invoke-GuardedCheckoutGit $path @('rev-parse','HEAD')
     $actualParents=@((Invoke-GuardedCheckoutGit $path @('show','--no-notes','-s','--format=%P',$head)) -split ' '|Where-Object {$_})
     if($head -cnotmatch '^[a-f0-9]{40}$' -or $head -ceq $prior -or

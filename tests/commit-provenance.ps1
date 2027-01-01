@@ -181,20 +181,35 @@ try {
     $parentSnapshot=[pscustomobject]@{Repository='owner/ordinary';RepositoryId=17;Base=$realBase;Head=$realHead;Tree=$realTree;Commits=@($realSide,$realTopic,$realHead)}
     $null=Invoke-Checked git @('-C',$repoRoot,'config','user.name','Fixture')
     $null=Invoke-Checked git @('-C',$repoRoot,'config','user.email','fixture@example.invalid')
-    $null=Invoke-Checked git @('-C',$repoRoot,'config','commit.gpgsign','false')
+    # A harmless fixture helper is enabled as a positive control: ordinary
+    # Git signing tries to invoke it, but detached-receipt commit creation
+    # must explicitly disable Git signing and never execute the helper.
+    $helper=Join-Path $root 'fixture-sign-helper'
+    $sentinel="$helper.called"
+    [IO.File]::WriteAllText($helper,('#!/bin/sh'+[char]10+'printf fixture > "$0.called"'+[char]10+'exit 1'+[char]10),[Text.UTF8Encoding]::new($false))
+    if(!$IsWindows){$null=Invoke-Checked chmod @('+x',$helper)}
+    $null=Invoke-Checked git @('-C',$repoRoot,'config','gpg.format','openpgp')
+    $null=Invoke-Checked git @('-C',$repoRoot,'config','gpg.program',$helper)
+    $null=Invoke-Checked git @('-C',$repoRoot,'config','user.signingkey','fixture-signing-key')
+    $null=Invoke-Checked git @('-C',$repoRoot,'config','commit.gpgsign','true')
     'trusted dispatcher fixture'|Add-Content -LiteralPath (Join-Path $repoRoot 'fixture.txt')
     $null=Invoke-Checked git @('-C',$repoRoot,'add','fixture.txt')
     $nextTree=Invoke-Checked git @('-C',$repoRoot,'write-tree')
+    $positive=Invoke-NativeCaptured git @('-C',$repoRoot,'commit','--gpg-sign','-m','fixture positive control')
+    if(!$positive.exitCode -or !(Test-Path -LiteralPath $sentinel -PathType Leaf) -or
+        (Invoke-Checked git @('-C',$repoRoot,'rev-parse','HEAD')) -cne $realHead){throw 'Configured fixture signing helper was not exercised by positive control.'}
+    Remove-Item -LiteralPath $sentinel -Force
     Assert-Rejected {Invoke-DispatcherOwnedProvenanceCommit $repoRoot $parentSnapshot ('e'*40) '' 'implementation' 'fixture' $owner $policy $signer} 'arbitrary staged tree'
     if($counter.Calls -ne 0 -or (Invoke-Checked git @('-C',$repoRoot,'rev-parse','HEAD')) -cne $realHead){throw 'Unverified operation reached signing or commit creation.'}
     $created=Invoke-DispatcherOwnedProvenanceCommit $repoRoot $parentSnapshot $nextTree '' 'implementation' 'fixture' $owner $policy $signer
     if($counter.Calls -ne 1 -or $created -cne (Invoke-Checked git @('-C',$repoRoot,'rev-parse','HEAD'))){throw 'Trusted commit receipt not created.'}
+    if(Test-Path -LiteralPath $sentinel){throw 'Dispatcher inherited configurable Git signing helper.'}
     $createdProof=Get-DispatcherCommitReceipt $policy $created 17
     $createdRecord=[pscustomobject]@{sha=$created;commit=[pscustomobject]@{tree=[pscustomobject]@{sha=$nextTree}};parents=@([pscustomobject]@{sha=$realHead})}
     Assert-DispatcherCommitReceipt $createdProof $createdRecord $owner 'owner/ordinary' 17 $policy
     Assert-Rejected {Invoke-DispatcherOwnedProvenanceCommit $repoRoot $parentSnapshot $nextTree '' 'implementation' 'fixture' $owner $policy $signer} 'stale prior head'
     if($counter.Calls -ne 1){throw 'Stale request reached protected signing callback.'}
-    'PASS: trusted commit operation creates exact new commit and receipt; arbitrary staged tree and stale parent never reach fixture signer.'
+    'PASS: trusted commit creates exact receipt; stale requests never reach signer, inherited Git signing helper never executes.'
 
 
 }finally{
