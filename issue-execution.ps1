@@ -73,7 +73,7 @@ function Release-IssueExecutionState($State,[string]$Actor,[long]$Fence) {
 function New-IssueTaskEvent([string]$Id,[string]$Task,[string]$Phase,[string]$Kind,[string]$Priority='normal',[string]$Head='', [string]$Base='', [string]$Summary='') {
     if($Id -cnotmatch '\A[a-zA-Z0-9_-]{1,80}\z' -or $Task -cnotmatch '\A[a-zA-Z0-9_-]{1,80}\z' -or
         $Phase -cnotin 'planning','implementation','verification','review','repair','merge' -or
-        $Kind -cnotin 'queued','claimed','completed','failed','deferred','cancelled' -or $Priority -cnotin 'high','normal','low'){
+        $Kind -cnotin 'queued','claimed','completed','failed','deferred','cancelled','technical-deferred','technical-blocked' -or $Priority -cnotin 'high','normal','low'){
         throw 'Invalid task event.'
     }
     if(($Head -or $Base) -and ($Head -cnotmatch '\A[a-f0-9]{40}\z' -or $Base -cnotmatch '\A[a-f0-9]{40}\z')){throw 'Invalid exact commit pair.'}
@@ -124,11 +124,11 @@ function Apply-IssueTaskEvent($Tasks,$Event) {
     $allowed= switch ($previous.status) {
         'queued' { 'claimed','cancelled' }
         'deferred' { 'claimed','cancelled' }
-        'claimed' { 'completed','failed','deferred','cancelled' }
+        'claimed' { 'completed','failed','deferred','cancelled','technical-deferred','technical-blocked' }
         default { @() }
     }
     if($Event.kind -cnotin @($allowed)){throw 'Invalid task transition.'}
-    $updated=[pscustomobject]@{id=$previous.id;phase=$previous.phase;priority=$Event.priority;head=$previous.head;base=$previous.base;status=$Event.kind;summary=$Event.summary;lastEvent=$Event.sequence}
+    $updated=[pscustomobject]@{id=$previous.id;phase=$previous.phase;priority=$Event.priority;head=$previous.head;base=$previous.base;status=$(if($Event.kind -ceq 'technical-deferred'){'deferred'}else{$Event.kind});summary=$Event.summary;lastEvent=$Event.sequence}
     @($next|ForEach-Object {if($_.id -ceq $previous.id){$updated}else{$_}})
 }
 function Get-IssueExecutionOpenTasks($State) {
@@ -160,7 +160,7 @@ function Advance-IssueExecutionCursor($State,[string]$Actor,[long]$Fence) {
     foreach($event in $pending){
         $projection=@(Apply-IssueTaskEvent $projection $event)
         $open=@($open|Where-Object id -cne $event.task)
-        if($event.kind -cin 'queued','claimed','deferred'){
+        if($event.kind -cin 'queued','claimed','deferred','technical-deferred'){
             $open+=@($projection|Where-Object id -ceq $event.task)
         }
     }

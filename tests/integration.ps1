@@ -108,8 +108,15 @@ try {
         $file = Join-Path $locks "$key.running"
         @{pid=$PID;started=(Get-Process -Id $PID).StartTime.ToUniversalTime().Ticks} | ConvertTo-Json | Set-Content $file
         if (Get-JobKind $item $name) { throw 'Active session reclaimed' }
+        # A zero start identity is ambiguous, not evidence of an abandoned
+        # process. A reused PID with an actual positive differing start is.
         @{pid=$PID;started=0} | ConvertTo-Json | Set-Content $file
-        if ((Get-JobKind $item $name) -ne 'recover') { throw 'Abandoned session ignored' }
+        $ambiguous=$false
+        try{$null=Get-JobKind $item $name}catch{$ambiguous=$true}
+        if(!$ambiguous){throw 'Ambiguous legacy marker allowed recovery'}
+        $differentStart=(Get-Process -Id $PID).StartTime.ToUniversalTime().Ticks-1L
+        @{pid=$PID;started=$differentStart} | ConvertTo-Json | Set-Content $file
+        if ((Get-JobKind $item $name) -ne 'recover') { throw 'Proven reused PID ignored' }
     } finally {
         Remove-Item -LiteralPath $file -ErrorAction SilentlyContinue
         $held.Dispose()
