@@ -25,6 +25,7 @@ Start your final response with one status on its own line. Use REVIEW if a human
         $implementationPhaseTrial.contextBytes=$phasePrompt.evidence.contextBytes
         $implementationPhaseTrial.estimatedContextTokens=$phasePrompt.evidence.estimatedContextTokens
     }
+    if(Get-Command Get-RepositoryMeasurementInstructions -ErrorAction SilentlyContinue){$prompt+=[Environment]::NewLine+(Get-RepositoryMeasurementInstructions $cfg $repo $baseSha)}
     $correctionHandoff = Get-LocalCorrectionHandoff
     $repair=Get-Variable -Name errorRepairPrompt -ValueOnly -ErrorAction SilentlyContinue
     if ($repair) { $prompt += [Environment]::NewLine + $repair }
