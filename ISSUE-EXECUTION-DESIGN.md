@@ -1,0 +1,12 @@
+# Issue-scoped execution state: implementation design
+GitHub remains the human input and high-level status surface and the authoritative remote PR/CI/provenance source. IssuePilot owns internal tasks, claims, attempts and bounded handovers. Filesystem only; no SQLite or database. One versioned JSON file per canonical issue holds its task projection, ordered events, processed cursor, actor claim, fencing revision and atomic storage revision. Agent sees only its scoped task and selected validated evidence; the dispatcher owns global priority ordering.
+
+The per-issue cursor advances only when pending events are successfully projected. Writes use a short exclusive filesystem lock and atomic replacement, expected revision, current actor ID and fencing generation. Actor ownership persists independently of the short OS lock. An abandoned claim must be recovered only with verified dispatcher identity and proof of no active worker; elapsed time alone cannot authorize takeover. Agents do not get arbitrary filesystem write access to dispatcher state. Existing worktree, provenance, CI, independent review and merge gates are not replaced.
+
+## Next integration work
+1. Persist canonical task event from approved issue input and existing classification. Resume local unprocessed events and retain queue priority/phase and dependencies.
+2. Create explicit dispatcher-owned task claims and terminal events from verified worker outcomes, not model-selected states. Recover from crash between claim, worker launch and completion. Keep legacy workflow migration and current safety gates.
+3. Select scoped structured local handover before model invocation, avoid rereading full communications. Reuse existing validated local knowledge and correction records; retain verified human decisions.
+4. Deliver only concise start, significant progress/blocker, review outcome and completed milestones with durable outbox/idempotency; no raw agent handovers on remote comments. Separate internal task authority from external PR/CI gates.
+5. Measure received versus selected context bytes and estimated tokens, actual model input/cache/output, and avoided full history retrieval. Compare same phase/repository and exact evidence, no claims before observation.
+6. Full regression: two dispatcher processes competing, stale owner and crash replay, atomic failed writes, one issue multiple tasks/priority, changed human revision, scope isolation, exact commit binding and ordinary end-to-end read-only model flows.
