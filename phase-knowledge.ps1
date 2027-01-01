@@ -72,7 +72,7 @@ function Test-PhaseSummary($Summary) {
 function Test-LegacyPhaseSummary($Summary) {
     if(!$Summary -or $Summary -is [array] -or $Summary -isnot [pscustomobject] -or @($Summary.PSObject.Properties).Count -ne 4){return $false}
     foreach($name in 'approach','decisions','contractImpact','openQuestions'){
-        if(!$Summary.PSObject.Properties[$name] -or $Summary.$name -isnot [string] -or !(Test-ImplementationReceiptText $Summary.$name)){return $false}
+        if(!$Summary.PSObject.Properties[$name] -or $Summary.$name -isnot [string] -or !(Test-ImplementationReceiptText $Summary.$name -LegacyPunctuation)){return $false}
     }
     return $true
 }
@@ -186,7 +186,7 @@ function Read-PhaseHandover([string]$Root,[string]$Repository,[int]$Issue,[strin
             $r.head -cne $Head -or $r.base -cne $Base -or $r.phase -cne $Phase -or $r.goalHash -cne $GoalHash -or
             $r.verification -cnotin 'unavailable','clean-candidate','passed','audit-pending','pending','failed','stale','unverified' -or
             $r.outcome -cnotin 'planned','published','APPROVED','CHANGES_REQUESTED','HUMAN_REVIEW' -or
-            ($null -ne $r.agentSummary -and !(Test-PhaseSummary $r.agentSummary)) -or
+            # Summary is optional advisory content; validate it independently after the receipt.
             $r.evidence.requirements -cne $links.requirements -or $r.evidence.comparison -cne $links.comparison -or $r.evidence.checks -cne $links.checks -or
             $r.paths -isnot [array] -or $r.observations -isnot [array] -or $r.findings -isnot [array] -or
             @($r.paths).Count -gt 30 -or @($r.observations).Count -gt 2){return}
@@ -211,7 +211,13 @@ function Read-PhaseHandover([string]$Root,[string]$Repository,[int]$Issue,[strin
             if($check.id -cne $o.id){return}
         }
         if($r.PSObject.Properties['reviewHistory'] -and !(Test-PhaseReviewHistory $r.reviewHistory)){return}
-        $r
+        if($null -ne $r.agentSummary -and !(Test-PhaseSummary $r.agentSummary)){
+            # Do not discard verified identity, findings, or review history merely
+            # because old optional prose no longer satisfies the advisory filter.
+            $sanitized=$r.PSObject.Copy()
+            $sanitized.agentSummary=$null
+            $sanitized
+        }else{$r}
     } catch {return}
 }
 function New-PhaseKnowledgeTrial([string]$Root,$Config,[string]$Repository,[int]$Issue,[string]$Head,[string]$Base,[string]$Phase,[string]$GoalHash,[string[]]$Paths,[string]$RunId,[scriptblock]$ResolveBlob,[int]$Pull,[switch]$RecordOnlyWhenOff) {
@@ -473,13 +479,21 @@ function Get-ImplementationReceiptFolder([string]$Root,[string]$Repository,[int]
     if($Repository -notmatch '^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$' -or $Issue -le 0 -or $Pull -lt 0){throw 'Invalid implementation receipt scope'}
     Join-Path (Join-Path $Root 'implementation-attempts') (Get-KnowledgeHash "$($Repository.ToLowerInvariant())|$Issue|$Pull")
 }
-function Test-ImplementationReceiptText([string]$Text) {
-    $Text.Length -le 240 -and $Text -cmatch '\A[A-Za-z0-9 .,''_/-]*\z' -and
+function Test-ImplementationReceiptText([string]$Text,[switch]$LegacyPunctuation) {
+    # Prior four-field summaries allowed parentheses. They remain ordinary
+    # prose, not syntax authorizing a command, and use the same command checks.
+    $allowed=if($LegacyPunctuation){'\A[A-Za-z0-9 .,()''_/-]*\z'}else{'\A[A-Za-z0-9 .,''_/-]*\z'}
+    $Text.Length -le 240 -and $Text -cmatch $allowed -and
+        # Short shell aliases and relative command paths are unsafe even when
+        # embedded in prose, not just as the first token of a field.
+        $Text -notmatch '(?i)(?<![A-Za-z0-9_-])(?:ac|clc|clhy|cli|clp|cls|clv|cnsn|cp|cpi|cpp|cvpa|dbp|dnsn|ebp|epal|epcsv|etsn|exsn|fc|fhx|fl|ft|fw|gal|gbp|gc|gci|gcm|gcs|gdr|gerr|ghy|gi|gjb|gl|gm|gmo|gp|gps|gpv|gsn|gsv|gu|gv|icm|iex|ihy|ii|ipal|ipcsv|ipmo|irm|iwr|md|mi|mp|nal|ndr|ni|nmo|nsn|nv|ogv|oh|ps|pwd|rbp|rcjb|rcsn|rd|rdr|ren|ri|rjb|rmo|rni|rnp|rp|rsn|rv|rvpa|sajb|sal|saps|sasv|sbp|shcm|si|sl|sls|sp|spjb|spps|spsv|sv|wjb)(?=\s|[.,)]|\z)' -and
+        $Text -notmatch '(?i)(?<![A-Za-z0-9_])\.{1,2}/\S|(?<![A-Za-z0-9_.-])(?:\.{1,2}/|/|[A-Za-z0-9_-]+/)*[A-Za-z0-9_.-]+\.(?:ps1|psm1|exe|com|bat|cmd|sh|bash|py|js|mjs|vbs|wsf)(?=\s|[.,)]|\z)' -and
+        $Text -notmatch '(?i)\b(?:run|execute|invoke|launch|call|please) +(?:the +)?(?:git|gh|dotnet|pwsh|powershell|cmd|bash|sh|curl|wget|sudo|ssh|scp|rm|del|mv|chmod|chown|docker|kubectl|npm|pnpm|yarn|pip|python|node|terraform|az|rg|grep|echo|cat|ls|cd|mkdir|touch|clear|compare|copy|group|history|mount|move|measure|select|set|sleep|sort|start|type|where|write|dir|erase|kill|man|net|reg|sc|schtasks|taskkill|cmdkey|whoami|shutdown|tee)\b' -and
         # A brief is prose, never an executable instruction. Reject command-shaped
         # fields even with no arguments, PowerShell aliases at sentence start,
         # and executable/script paths. The consumer must still treat it as data.
-        $Text -notmatch '(?i)(?:\A|[.(] +)\s*(?:git|gh|dotnet|pwsh|powershell|cmd|bash|sh|curl|wget|sudo|ssh|scp|rm|del|mv|chmod|chown|docker|kubectl|npm|pnpm|yarn|pip|python|node|terraform|az|rg|grep|echo|cat|ls|cd|mkdir|touch|ac|chdir|clc|clhy|cli|clp|cls|clv|cnsn|cp|cpi|cpp|cvpa|dbp|diff|dir|dnsn|ebp|epal|epcsv|erase|etsn|exsn|fc|fhx|fl|ft|fw|gal|gbp|gc|gci|gcm|gcs|gdr|gerr|ghy|gi|gjb|gl|gm|gmo|gp|gps|gpv|gsn|gsv|gu|gv|icm|iex|ihy|ii|ipal|ipcsv|ipmo|irm|iwr|kill|man|md|mi|mp|nal|ndr|ni|nmo|nsn|nv|ogv|oh|popd|ps|pushd|pwd|rbp|rcjb|rcsn|rd|rdr|ren|ri|rjb|rmdir|rmo|rni|rnp|rp|rsn|rv|rvpa|sajb|sal|saps|sasv|sbp|shcm|si|sl|sls|sp|spjb|spps|spsv|sv|tee|wjb|clear|compare|copy|group|history|h|mount|move|measure|r|select|set|sleep|sort|start|type|where|write)(?:\.exe)?(?=\s|[.,)]|\z)' -and
-        $Text -notmatch '(?i)(?:\A|[.(] +)\s*(?:\.{1,2}/|/|[A-Za-z0-9_-]+/)*[A-Za-z0-9_.-]+\.(?:ps1|psm1|exe|com|bat|cmd|sh|bash|py|js|mjs|vbs|wsf)(?=\s|[.,)]|\z)' -and
+        $Text -notmatch '(?i)(?:\A|[.(]\s*)\s*(?:git|gh|dotnet|pwsh|powershell|cmd|bash|sh|curl|wget|sudo|ssh|scp|rm|del|mv|chmod|chown|docker|kubectl|npm|pnpm|yarn|pip|python|node|terraform|az|rg|grep|echo|cat|ls|cd|mkdir|touch|ac|chdir|clc|clhy|cli|clp|cls|clv|cnsn|cp|cpi|cpp|cvpa|dbp|diff|dir|dnsn|ebp|epal|epcsv|erase|etsn|exsn|fc|fhx|fl|ft|fw|gal|gbp|gc|gci|gcm|gcs|gdr|gerr|ghy|gi|gjb|gl|gm|gmo|gp|gps|gpv|gsn|gsv|gu|gv|icm|iex|ihy|ii|ipal|ipcsv|ipmo|irm|iwr|kill|man|md|mi|mp|nal|ndr|ni|nmo|nsn|nv|ogv|oh|popd|ps|pushd|pwd|rbp|rcjb|rcsn|rd|rdr|ren|ri|rjb|rmdir|rmo|rni|rnp|rp|rsn|rv|rvpa|sajb|sal|saps|sasv|sbp|shcm|si|sl|sls|sp|spjb|spps|spsv|sv|tee|wjb|clear|compare|copy|group|history|h|mount|move|measure|r|select|set|sleep|sort|start|type|where|write)(?:\.exe)?(?=\s|[.,)]|\z)' -and
+        $Text -notmatch '(?i)(?:\A|[.(]\s*)\s*(?:\.{1,2}/|/|[A-Za-z0-9_-]+/)*[A-Za-z0-9_.-]+\.(?:ps1|psm1|exe|com|bat|cmd|sh|bash|py|js|mjs|vbs|wsf)(?=\s|[.,)]|\z)' -and
         $Text -notmatch '(?i)\b(?:Add|Approve|Assert|Backup|Block|Build|Checkpoint|Clear|Close|Compare|Complete|Compress|Confirm|Connect|Convert|ConvertFrom|ConvertTo|Copy|Debug|Deny|Deploy|Disable|Disconnect|Dismount|Edit|Enable|Enter|Exit|Expand|Export|Find|Format|Get|Grant|Group|Hide|Import|Initialize|Install|Invoke|Join|Limit|Lock|Measure|Merge|Mount|Move|New|Open|Optimize|Out|Ping|Pop|Protect|Publish|Push|Read|Receive|Redo|Register|Remove|Rename|Repair|Request|Reset|Resize|Resolve|Restart|Restore|Resume|Revoke|Save|Search|Select|Send|Set|Show|Skip|Split|Start|Step|Stop|Submit|Suspend|Switch|Sync|Test|Trace|Unblock|Undo|Uninstall|Unlock|Unprotect|Unpublish|Unregister|Update|Use|Wait|Watch|Write)-(?!only\b|driven\b|before\b|after\b|time\b|based\b|specific\b|level\b|bound\b|case\b|sensitive\b|insensitive\b)[A-Za-z][A-Za-z0-9-]*\b(?=\s*(?:\z|[.,)]))' -and
         # Keep prose about verification, not runnable shell invocations.
         $Text -notmatch '(?i)\b(?:git|gh|dotnet|pwsh|powershell|cmd|bash|sh|curl|wget|sudo|ssh|scp|rm|del|mv|chmod|chown|docker|kubectl|npm|pnpm|yarn|pip|python|node|terraform|az|rg|grep|echo|cat|ls|cd|mkdir|touch)(?:\.exe)?[ ]+\S|\b(?:Invoke-Expression|Invoke-Command|Invoke-WebRequest|Start-Process|Remove-Item|Set-Content|Get-Content|Add-Content|Copy-Item|Move-Item|New-Item|Stop-Process)\b|\b(?:Add|Approve|Assert|Backup|Block|Build|Clear|Close|Compare|Complete|Compress|Confirm|Connect|Convert|Copy|Debug|Deny|Disable|Disconnect|Dismount|Edit|Enable|Enter|Exit|Expand|Export|Find|Format|Get|Grant|Group|Hide|Import|Initialize|Install|Invoke|Join|Limit|Lock|Measure|Merge|Mount|Move|New|Open|Optimize|Out|Protect|Publish|Push|Read|Receive|Redo|Register|Remove|Rename|Repair|Reset|Resize|Resolve|Restart|Restore|Resume|Revoke|Save|Search|Select|Send|Set|Show|Skip|Sort|Split|Start|Stop|Submit|Suspend|Switch|Sync|Test|Trace|Unblock|Undo|Uninstall|Unlock|Unprotect|Unpublish|Unregister|Update|Use|Wait|Watch|Write)-(?!only\b|driven\b|before\b|after\b|time\b)[A-Za-z][A-Za-z0-9-]*[ ]+\S' -and

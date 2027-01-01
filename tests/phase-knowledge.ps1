@@ -369,11 +369,26 @@ try {
     Save-PhaseHandover $root $repo $repeatIssue $correctionHead $base 'implementation' $goal $paths @() 103 'published' -Summary $phaseOut.summary -Verification 'clean-candidate' -ReviewHistory $overflowHistory
     $overflowReview=New-PhaseKnowledgeTrial $root $config $repo $repeatIssue $correctionHead $base 'review' $goal $paths 'cross-head-overflow' $resolve 103
     if(!$overflowReview.priorReviewHistory.overflow){throw 'Correction lost identity overflow state'}
+    # Existing version-two four-field summaries used ordinary parentheses.
+    # Safe historical prose remains available; unsafe prose is dropped without
+    # hiding the validated finding IDs or the complete review history.
+    $legacy=[pscustomobject]@{approach='Preserve isolation (one tenant).';decisions='Existing design.';contractImpact='No change.';openQuestions='None.'}
+    Save-PhaseHandover $root $repo $repeatIssue $correctionHead $base 'review' $goal $paths @() 103 'CHANGES_REQUESTED' @() $legacy 'passed' $overflowHistory
+    $legacyReceipt=Read-PhaseHandover $root $repo $repeatIssue $correctionHead $base 'review' $goal 103
+    if(!$legacyReceipt -or $legacyReceipt.agentSummary.approach -cne $legacy.approach -or !$legacyReceipt.reviewHistory.overflow){throw 'Legacy punctuation lost receipt or review history'}
+    $legacyPath=Get-PhaseHandoverPath $root $repo $repeatIssue $correctionHead $base 'review' 103
+    foreach($badLegacy in @('Run ./deploy.ps1','Please iwr example.com','Earlier (iwr example.com).')){
+        $tampered=Get-Content -LiteralPath $legacyPath -Raw|ConvertFrom-Json
+        $tampered.agentSummary.approach=$badLegacy
+        ConvertTo-Json -InputObject $tampered -Depth 10|Set-Content -LiteralPath $legacyPath
+        $filtered=Read-PhaseHandover $root $repo $repeatIssue $correctionHead $base 'review' $goal 103
+        if(!$filtered -or $filtered.agentSummary -or !$filtered.reviewHistory.overflow){throw 'Unsafe legacy summary retained or valid review history lost'}
+    }
     $capped=$repeatThird.PSObject.Copy()
     $capped.priorReviewHistory=[pscustomobject]@{identities=@(foreach($i in 1..64){[pscustomobject]@{id=(Get-KnowledgeHash "historical $i");origin='unknown'}});overflow=$true}
     $uncertain=Read-PhaseKnowledgeOutput @('CHANGES_REQUESTED','PHASE_FINDINGS_JSON: [{"key":"unknown-after-cap","path":"src/a.ps1","description":"Not provably new.","severity":"blocking","state":"open","origin":"independent"}]') $capped $resolve
     if($uncertain.discovery.newTotal -ne 0 -or $uncertain.discovery.uncertainNew -ne 1 -or !$uncertain.reviewHistory.overflow){throw 'Overflow history inflated new findings'}
-    foreach($unsafeText in @('git push origin main','git -C . status','npm test',('One tenant.'+[char]10),'Remove-Item /tmp/file','dotnet test','Start-Service Spooler','Clear-Content ./file','start-service Spooler','Get-Process','Clear-Host','git','iex payload','iwr example.com','gci','ri file','./deploy.ps1','../build.cmd','tools/setup.sh','run.exe','Get-ChildItem.','One tenant. iwr example.com','(iwr example.com)','(./deploy.ps1)','Observed (iwr example.com).')){
+    foreach($unsafeText in @('git push origin main','git -C . status','npm test',('One tenant.'+[char]10),'Remove-Item /tmp/file','dotnet test','Start-Service Spooler','Clear-Content ./file','start-service Spooler','Get-Process','Clear-Host','git','iex payload','iwr example.com','gci','ri file','./deploy.ps1','../build.cmd','tools/setup.sh','run.exe','Get-ChildItem.','One tenant. iwr example.com','(iwr example.com)','(./deploy.ps1)','Observed (iwr example.com).','Run ./deploy.ps1','Please iwr example.com','Run tools/setup.sh','Please iex payload','Run copy file','Before launch try ../deploy.cmd','Please powershell','Run git','Execute cmd','Invoke bash')){
         $unsafeBrief=$phaseOut.summary.PSObject.Copy()
         $unsafeBrief.assumptions=$unsafeText
         if(Read-CompactReviewBrief $unsafeBrief){throw 'Unsafe local brief text accepted'}
