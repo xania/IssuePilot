@@ -496,23 +496,32 @@ function Get-IssuePriority([string[]]$IssueLabels) {
 function Get-PhaseRank([string]$Kind) {
     switch ($Kind) { 'triage' { return -3 }; 'repair' { return -2 }; 'repair-recover' { return -2 }; 'merge-conflict' { return -1.5 }; 'cloud-review' {return -1}; 'ci-gate' {return -0.5}; 'review' {return 0}; default { return 1 } }
 }
+function Get-IssuePriorityRank([string]$Priority) {
+    return @('high','normal','low').IndexOf($Priority)
+}
 function Sort-IssueQueue($Candidates) {
-    $Candidates | Sort-Object @{Expression={@('high','normal','low').IndexOf($_.Priority)}},
+    $Candidates | Sort-Object @{Expression={Get-IssuePriorityRank $_.Priority}},
         @{Expression={Get-PhaseRank $_.Kind}},Created,@{Expression={$_.Repo.ToLowerInvariant()}},Number
 }
 function Test-JobUsesPaidModel([string]$Kind,[string]$Provider) {
     return ($Kind -notin 'ci-gate','closed' -and ($Provider -eq 'Codex' -or $Kind -in 'triage','review','cloud-review'))
 }
 function Get-StartDeferral($Candidate,$ActiveItems,[string]$Provider,[int]$MaxAgents,[int]$MaxTriageAgents,
-    [bool]$QuotaPaused,[bool]$HigherPriorityWaiting,[bool]$AllowCloudFallback=$false) {
+    [bool]$QuotaPaused,[bool]$HigherPriorityWaiting,[bool]$AllowCloudFallback=$false,[string]$DiagnosisWaitingPriority) {
     $paid = Test-JobUsesPaidModel $Candidate.Kind $Provider
-    if ($QuotaPaused -and $Provider -eq 'Codex' -and $paid) { return 'Codex quota paused' }
+    if ($QuotaPaused -and $paid) { return 'Codex quota paused' }
     $activeKinds = @($ActiveItems | ForEach-Object Kind)
     if (!(Test-JobCapacity $Candidate.Kind $activeKinds $Provider $MaxAgents $MaxTriageAgents)) { return 'capacity occupied' }
     # Let diagnosis produce a repair before implementation at the same priority.
     if (!$QuotaPaused -and $Candidate.Kind -in 'implement','recover','merge-conflict' -and
         @($ActiveItems | Where-Object { $_.Kind -eq 'triage' -and $_.Priority -eq $Candidate.Priority }).Count) {
         return 'same-priority diagnosis active'
+    }
+    # Reserve the slot for an earlier implementation waiting on diagnosis.
+    $usesReservedSlot = (Test-ImplementationKind $Candidate.Kind) -or ($Provider -eq 'Ollama' -and $Candidate.Kind -eq 'review')
+    if ($usesReservedSlot -and $DiagnosisWaitingPriority -and
+        (Get-IssuePriorityRank $Candidate.Priority) -gt (Get-IssuePriorityRank $DiagnosisWaitingPriority)) {
+        return 'higher-priority implementation waiting for diagnosis'
     }
     $mayFallback = $AllowCloudFallback -and $Candidate.Kind -in 'implement','recover'
     if ($Candidate.Priority -eq 'low' -and $HigherPriorityWaiting -and ($paid -or $mayFallback)) {

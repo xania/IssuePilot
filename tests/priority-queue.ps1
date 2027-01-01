@@ -3,7 +3,7 @@ Set-StrictMode -Version Latest
 
 # Load scheduling functions without starting a dispatcher or loading live config.
 $sources = @{
-    'common.ps1' = @('Assert-Repository','Get-Key','Get-IssuePriority','Get-PhaseRank','Sort-IssueQueue',
+    'common.ps1' = @('Assert-Repository','Get-Key','Get-IssuePriority','Get-PhaseRank','Get-IssuePriorityRank','Sort-IssueQueue',
         'Test-JobMode','Test-ImplementationKind','Test-CloudTriageKind','Test-JobCapacity',
         'Test-JobUsesPaidModel','Get-StartDeferral')
     'implement.ps1' = @('Find-FollowOnIssues','Get-Queue')
@@ -95,6 +95,17 @@ if ((Get-StartDeferral $high $triage Codex 2 1 $false $false) -or
     (Get-StartDeferral ($ordered | Where-Object Number -eq 4) $triage Codex 2 1 $false $false) -ne 'same-priority diagnosis active') {
     throw 'Diagnosis delayed higher-priority work or lost its existing preference at equal priority'
 }
+$highTriage = @([pscustomobject]@{Kind='triage';Priority='high'})
+$normalImplementation = $ordered | Where-Object Number -eq 4
+$highDeferral = Get-StartDeferral $high $highTriage Codex 2 1 $false $false
+if ($highDeferral -ne 'same-priority diagnosis active' -or
+    (Get-StartDeferral $normalImplementation $highTriage Codex 2 1 $false $true $false $high.Priority) -ne 'higher-priority implementation waiting for diagnosis' -or
+    (Get-StartDeferral $normal $highTriage Codex 2 1 $false $true $false $high.Priority) -or
+    (Get-StartDeferral $normal $highTriage Ollama 1 1 $false $true $false $high.Priority) -ne 'higher-priority implementation waiting for diagnosis' -or
+    (Get-StartDeferral $normalImplementation $highTriage Codex 2 1 $false $false) -or
+    (Get-StartDeferral $high @() Codex 2 1 $false $false)) {
+    throw 'Diagnosis must reserve the implementation slot for eligible higher-priority work while leaving independent slots usable'
+}
 $gate = [pscustomobject]@{Kind='ci-gate';Priority='low'}
 $localFollowup = [pscustomobject]@{Kind='implement';Priority='low'}
 if ((Get-StartDeferral $localFollowup @() Ollama 1 1 $false $true) -or
@@ -105,5 +116,20 @@ if ((Get-StartDeferral $high @() Codex 2 1 $true $false) -ne 'Codex quota paused
     (Get-StartDeferral $gate @() Codex 2 1 $true $true) -or
     (Get-StartDeferral $high @() Ollama 1 1 $true $false)) {
     throw 'Quota deferral affected model-free maintenance or local work'
+}
+$highReview = $ordered | Where-Object Number -eq 2
+foreach ($paidKind in 'review','cloud-review','triage') {
+    $paidCandidate = [pscustomobject]@{Kind=$paidKind;Priority='high'}
+    if ((Get-StartDeferral $paidCandidate @() Ollama 1 1 $true $false) -ne 'Codex quota paused' -or
+        (Get-StartDeferral $paidCandidate @() Ollama 1 1 $false $false)) {
+        throw "Mixed-provider pause or recovery failed for $paidKind"
+    }
+}
+$mixedOrder = @(Sort-IssueQueue @($normalImplementation,$highReview))
+$duringPause = @($mixedOrder | Where-Object { !(Get-StartDeferral $_ @() Ollama 1 1 $true $false) })
+$afterPause = @($mixedOrder | Where-Object { !(Get-StartDeferral $_ @() Ollama 1 1 $false $false) })
+if (($duringPause.Number -join ',') -ne '4' -or ($afterPause.Number -join ',') -ne '2,4' -or
+    (Get-StartDeferral $highReview @($normalImplementation) Ollama 1 1 $false $false) -ne 'capacity occupied') {
+    throw 'Paid review must yield to local work while paused and regain priority after recovery without preempting active work'
 }
 'PASS: issue priority across scopes and phases, scheduler gates, capacity and quota deferrals'

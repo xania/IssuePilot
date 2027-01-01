@@ -193,10 +193,11 @@ try {
             Remove-Job $entry.Job
             $active.Remove($id)
         }
-        $pause = if ($selectedProvider -eq 'Codex' -and !$DryRun -and !$signals) { Get-BlockingUsagePause }
+        $pause = if (!$DryRun -and !$signals) { Get-BlockingUsagePause }
+        $pauseAllModelWork = $pause -and $selectedProvider -eq 'Codex'
         if ($pause) {
-            if(!$lastPause -and $allowAutoMerge){$nextScan=[datetime]::UtcNow}
-            $deferred = $true
+            if (!$lastPause -and $allowAutoMerge) { $nextScan = [datetime]::UtcNow }
+            if ($pauseAllModelWork) { $deferred = $true }
             $notice = if (Test-UsageProbe $pause) { 'Waiting for the single quota recovery probe.' }
                 else { "Codex paused until $([DateTimeOffset]::FromUnixTimeSeconds($pause.resumeAt).ToLocalTime().ToString('f'))." }
             if ($notice -ne $lastPause) { Write-Host $notice; $lastPause = $notice }
@@ -204,14 +205,14 @@ try {
             Write-Host 'Codex quota pause elapsed; resuming pending work.'
             $lastPause = $null
         }
-        if (!$signals -and ((!$pause -and ($deferred -or [datetime]::UtcNow -ge $nextScan)) -or
-            ($pause -and $allowAutoMerge -and [datetime]::UtcNow -ge $nextScan))) {
+        if (!$signals -and ((!$pauseAllModelWork -and ($deferred -or [datetime]::UtcNow -ge $nextScan)) -or
+            ($pauseAllModelWork -and $allowAutoMerge -and [datetime]::UtcNow -ge $nextScan))) {
             try {
                 $candidates = @(Get-Queue $followOn)
                 if (!$pause) { $followOn = @() }
                 $items = @(Sort-IssueQueue @($candidates | Where-Object { !$_.Reason }))
                 $previewPause = if ($DryRun) { Test-UsagePause (Read-UsagePause) }
-                $deferred = [bool]$pause
+                $deferred = $pauseAllModelWork
                 $queue.Clear()
                 foreach ($candidate in $candidates | Where-Object Reason) {
                     if ($DryRun -or $candidate.Priority -eq 'conflict' -or $candidate.Reason -eq 'open dependencies') {
@@ -220,7 +221,7 @@ try {
                     }
                 }
                 foreach ($item in $items) {
-                    if($pause -and $item.Kind -notin 'ci-gate','closed'){continue}
+                    if ($pauseAllModelWork -and (Test-JobUsesPaidModel $item.Kind $selectedProvider)) { continue }
                     if ($previewPause -and (Test-JobUsesPaidModel $item.Kind $selectedProvider)) {
                         Write-Host "Deferred $($item.Repo)#$($item.Number) priority=$($item.Priority) phase=$($item.Kind) | Codex quota paused"
                         continue
@@ -235,15 +236,17 @@ try {
         }
         $remaining=$queue.Count
         $highWaiting = $false
+        $diagnosisWaitingPriority = ''
+        $quotaPaused = [bool]$pause
         while (!$signals -and $queue.Count -and $remaining -gt 0) {
             $remaining--
             $item = $queue.Dequeue()
-            $quotaPaused = [bool](Get-BlockingUsagePause)
             $activeItems = @($active.Values | ForEach-Object Item)
-            $reason = Get-StartDeferral $item $activeItems $selectedProvider $cfg.maxAgents $maxTriageAgents $quotaPaused $highWaiting $allowCloudFallback
-            if ($reason -eq 'Codex quota paused') { $deferred = $true; continue }
+            $reason = Get-StartDeferral $item $activeItems $selectedProvider $cfg.maxAgents $maxTriageAgents $quotaPaused $highWaiting $allowCloudFallback $diagnosisWaitingPriority
+            if ($reason -eq 'Codex quota paused' -and $selectedProvider -eq 'Codex') { $deferred = $true; continue }
             if ($reason) {
-                if ($item.Priority -eq 'high' -and $item.Kind -notin 'ci-gate','closed') { $highWaiting = $true }
+                if ($reason -ne 'Codex quota paused' -and $item.Priority -eq 'high' -and $item.Kind -notin 'ci-gate','closed') { $highWaiting = $true }
+                if ($reason -eq 'same-priority diagnosis active' -and !$diagnosisWaitingPriority) { $diagnosisWaitingPriority = $item.Priority }
                 $queue.Enqueue($item)
                 continue
             }
@@ -266,7 +269,7 @@ try {
             }
             $refresh = [datetime]::UtcNow.AddSeconds(1)
         }
-        if ($active.Count -or (!$signals -and ($deferred -or $Watch))) { Start-Sleep -Milliseconds 200 }
+        if ($active.Count -or (!$signals -and ($queue.Count -or $deferred -or $Watch))) { Start-Sleep -Milliseconds 200 }
     } while ($active.Count -or (!$signals -and ($queue.Count -or $deferred -or $Watch)))
 } finally {
     if ($interactive) { [Console]::TreatControlCAsInput = $previous }

@@ -439,7 +439,7 @@ try {
         }
         return
     }
-    if ($selectedProvider -eq 'Codex' -and (Get-BlockingUsagePause)) { throw (New-UsagePauseError) }
+    if ((Test-JobUsesPaidModel $kind $selectedProvider) -and (Get-BlockingUsagePause)) { throw (New-UsagePauseError) }
     if ((Test-ImplementationKind $kind) -or (Test-CloudTriageKind $kind)) {
         if ((Test-CloudTriageKind $kind) -and ($MaxTriageAgents -notin 1..5)) { throw 'Invalid triage capacity.' }
         while (!$workflowSlot) {
