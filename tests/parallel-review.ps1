@@ -61,9 +61,12 @@ try {
         try {
             & "$fixture/implement.ps1" -ConfigPath "$dir/config.json" -Repo fixture/project -Mode Review -IssueNumber 33
             if($DirectRecovery){
-                # Direct reviewer records approval but does not set pipeline-next.
-                # The next watcher scan picks the existing CI-only gate.
+                # Direct config intentionally disables autoMerge. Enable the
+                # fixture's existing hybrid/autoMerge config for a later scan,
+                # proving the exact direct approval is reused without a model.
                 Assert-True ((Get-Content "$dir/33") -ceq 'agent-approved') 'Direct retry did not retain approval'
+                $cfg.hybridReview=$true
+                $cfg|ConvertTo-Json -Depth 9|Set-Content "$dir/config.json"
                 & "$fixture/implement.ps1" -ConfigPath "$dir/config.json" -Repo fixture/project -Mode Review -IssueNumber 33
             }
             $job|Wait-Job -Timeout 5|Out-Null
