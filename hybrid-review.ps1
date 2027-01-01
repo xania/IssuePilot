@@ -226,6 +226,11 @@ function Invoke-HybridAutoMerge([string]$Sha,[string]$BaseSha,[switch]$Wait) {
         Request-Human 'No exact independent code-review approval for this candidate.'
         return
     }
+    $strictPolicy=Get-Variable -Name strictVerificationPolicy -ValueOnly -ErrorAction SilentlyContinue
+    if($strictPolicy -and !(Test-StrictVerificationRecord (Read-HybridRecord "strict-verification-$Sha") $strictPolicy $Sha $BaseSha -Passed)){
+        Request-Human 'Automatic merge withheld: exact independent strict MXC verification evidence is missing or invalid.'
+        return
+    }
     # One status-only check from a paid-review worker. A separate, bounded
     # status-only job can wait for CI and later scans reuse this same approval.
     $policy=Get-Variable -Name verificationPolicy -ValueOnly -ErrorAction SilentlyContinue

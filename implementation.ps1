@@ -19,6 +19,9 @@ Start your final response with one status on its own line. Use REVIEW if a human
     if (Get-Variable -Name verificationPolicy -ValueOnly -ErrorAction SilentlyContinue) {
         $prompt += [Environment]::NewLine + 'The trusted dispatcher independently runs the required repository build and tests in strict isolation on the final commit. Leave that verification to the dispatcher. Report COMPLETE for completed implementation work and describe only checks you actually ran.'
     }
+    if (Get-Variable -Name strictVerificationPolicy -ValueOnly -ErrorAction SilentlyContinue) {
+        $prompt += [Environment]::NewLine + 'The owner configured an independent dispatcher strict MXC verification fixture. Do not launch nested sandboxes or try to change permissions. Complete the candidate and ordinary applicable checks; the dispatcher runs the fixture independently on the exact candidate before review and merge. Report only evidence you actually observed, and leave this dispatcher-owned check pending.'
+    }
     if(Get-Variable -Name implementationPhaseTrial -ValueOnly -ErrorAction SilentlyContinue){
         $phasePrompt=New-PhaseKnowledgePrompt $prompt $implementationPhaseTrial
         $prompt=$phasePrompt.prompt

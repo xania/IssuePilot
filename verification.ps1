@@ -307,3 +307,132 @@ function Publish-PersistedVerificationWarnings($Policy,[string]$Repository,[stri
         Write-Warning "Verification warning reporting deferred in $Repository."
     }
 }
+
+# Strict independent verification fixtures are owner-installed and allowlisted
+# by exact repository and issue. Issue text and model output cannot select a
+# command or modify the configured requirement/test identities.
+function Get-StrictVerificationFixture($Config,[string]$Repository,[int]$Issue) {
+    if(!$Config.PSObject.Properties['strictVerificationFixtures'] -or !$Config.strictVerificationFixtures){return}
+    $entry=$Config.strictVerificationFixtures.PSObject.Properties["$Repository#$Issue"]
+    if(!$entry){return}
+    $policy=$entry.Value
+    if(!$policy -or @('script','sha256','requirements','tests'|Where-Object{!$policy.PSObject.Properties[$_]}).Count -or
+        $policy.script -isnot [string] -or ![IO.Path]::IsPathFullyQualified($policy.script) -or
+        [IO.Path]::GetExtension($policy.script) -ine '.ps1' -or $policy.sha256 -cnotmatch '^[a-f0-9]{64}$'){
+        throw 'Invalid trusted strict verification fixture policy.'
+    }
+    foreach($group in @('requirements','tests')){
+        $items=$policy.$group
+        if($items -isnot [array] -or !$items.Count -or $items.Count -gt 32 -or
+            @($items|Where-Object{$_ -isnot [string] -or $_ -cnotmatch '^[a-z][a-z0-9-]{0,63}$'}).Count -or
+            @($items|Sort-Object -Unique).Count -ne $items.Count){throw 'Invalid trusted strict verification identifiers.'}
+    }
+    return $policy
+}
+function Get-StrictVerificationInput($Policy,[string]$Head,[string]$BaseSha) {
+    if($Head -cnotmatch '^[a-f0-9]{40}$' -or $BaseSha -cnotmatch '^[a-f0-9]{40}$'){throw 'Invalid strict verification candidate identity.'}
+    $canonical=@($Head,$BaseSha,$Policy.sha256,([IO.Path]::GetFullPath($Policy.script)),($Policy.requirements -join ','),($Policy.tests -join ',')) -join "|"
+    return [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData([Text.Encoding]::UTF8.GetBytes($canonical))).ToLowerInvariant()
+}
+function ConvertFrom-StrictVerificationEvidence($Capture,$Policy,[string]$Head) {
+    if($Capture.ExitCode -ne 0 -or $Capture.Diagnostic.Trim() -or $Capture.Output.Length -gt 16384){throw 'Strict verification process failed or output invalid.'}
+    $document=[System.Text.Json.JsonDocument]::Parse($Capture.Output)
+    try{
+        $json=$document.RootElement
+        if($json.ValueKind -ne 'Object' -or @($json.EnumerateObject()).Count -ne 4 -or
+            $json.GetProperty('version').GetInt32() -ne 1 -or $json.GetProperty('head').GetString() -cne $Head){
+            throw 'Strict verification evidence did not match candidate.'
+        }
+        $status=$json.GetProperty('status').GetString()
+        if($status -cnotin 'passed','failed'){throw 'Invalid strict verification status.'}
+        $items=$json.GetProperty('tests')
+        if($items.ValueKind -ne 'Array' -or $items.GetArrayLength() -ne $Policy.tests.Count){throw 'Strict verification test evidence incomplete.'}
+        $tests=@(foreach($item in $items.EnumerateArray()){
+            if($item.ValueKind -ne 'Object' -or @($item.EnumerateObject()).Count -ne 3){throw 'Invalid strict verification test evidence.'}
+            $id=$item.GetProperty('id').GetString()
+            $exitCode=$item.GetProperty('exitCode').GetInt32()
+            $durationMs=$item.GetProperty('durationMs').GetInt64()
+            if($id -cnotin $Policy.tests -or $durationMs -lt 0 -or $durationMs -gt 1200000){throw 'Invalid strict verification test metrics.'}
+            [pscustomobject]@{id=$id;exitCode=$exitCode;durationMs=$durationMs}
+        })
+        if(@($tests.id|Sort-Object -Unique).Count -ne $Policy.tests.Count -or
+            ($status -ceq 'passed') -ne (@($tests|Where-Object exitCode -ne 0).Count -eq 0)){
+            throw 'Strict verification verdict inconsistent with test evidence.'
+        }
+        return [pscustomobject]@{status=$status;tests=$tests}
+    }finally{$document.Dispose()}
+}
+function Test-StrictVerificationRecord($Record,$Policy,[string]$Head,[string]$BaseSha,[switch]$Passed) {
+    if(!$Record -or $Record.version -ne 1 -or $Record.input -cne (Get-StrictVerificationInput $Policy $Head $BaseSha) -or
+        $Record.head -cne $Head -or $Record.base -cne $BaseSha -or $Record.status -cnotin 'passed','failed','error'){return $false}
+    if(!$Passed){return $true}
+    return ($Record.status -ceq 'passed' -and @($Record.tests).Count -eq $Policy.tests.Count -and
+        @($Record.tests.id|Sort-Object -Unique).Count -eq $Policy.tests.Count -and
+        !@($Record.tests|Where-Object {$_.id -cnotin $Policy.tests -or $_.exitCode -isnot [int] -or $_.exitCode -ne 0 -or
+            $_.durationMs -lt 0 -or $_.durationMs -gt 1200000}).Count)
+}
+function Invoke-StrictVerificationPhase($Policy,[string]$Tree,[string]$Head,[string]$BaseSha) {
+    $inputKey=Get-StrictVerificationInput $Policy $Head $BaseSha
+    $suffix="strict-verification-$Head"
+    $record=Read-HybridRecord $suffix
+    $preflightAlreadyVerified=$false
+    if(Test-StrictVerificationRecord $record $Policy $Head $BaseSha){
+        if($record.status -cne 'error' -or $record.reason -cne 'preflight'){return $record}
+        # A specifically requeued infrastructure preflight may recover. Do not
+        # repeat a failed fixture or an unsafe adapter for unchanged inputs.
+        try{
+            if(!$IsWindows -or (Get-ConfiguredWindowsSandbox $cfg) -cne 'mxc'){return $record}
+            foreach($profile in @(':read-only',':workspace')){Invoke-WindowsSandboxProbe $selectedProvider $profile}
+            $preflightAlreadyVerified=$true
+        }catch{return $record}
+    }
+    $record=[ordered]@{version=1;input=$inputKey;head=$Head;base=$BaseSha;status='error';requirements=@($Policy.requirements);tests=@();reason='preflight';processExitCode=$null}
+    try {
+        Test-Cancellation
+        if(!$IsWindows -or (Get-ConfiguredWindowsSandbox $cfg) -cne 'mxc'){throw 'Strict MXC required.'}
+        $record.reason='authorization'
+        $adapter=Assert-TrustedVerificationScript $Policy @($Tree,$state,$root)
+        $authorization=New-AgentCheckoutAuthorization $Tree $Head
+        Assert-AgentWorktreeSubmodules $Tree $cfg $authorization
+        if((Invoke-GuardedCheckoutGit $Tree @('rev-parse','HEAD')) -cne $Head -or
+            (Invoke-GuardedCheckoutGit $Tree @('status','--porcelain','--untracked-files=all','--ignore-submodules=all'))){throw 'Exact clean candidate required.'}
+        # Both probes are no-model commands under existing managed profiles.
+        $record.reason='preflight'
+        if(!$preflightAlreadyVerified){
+            foreach($profile in @(':read-only',':workspace')){Invoke-WindowsSandboxProbe $selectedProvider $profile}
+        }
+        $record.reason='fixture'
+        $arguments=@('sandbox','--permission-profile',':workspace','--include-managed-config')
+        $arguments+=@(Get-WindowsSandboxArguments $selectedProvider)
+        if($selectedProvider -eq 'Codex' -and $cfg.codex.profile){$arguments+=@('-p',$cfg.codex.profile)}
+        $arguments+=@('-C',$Tree,'--',(Get-LocalAgentShell),'-NoProfile','-NonInteractive','-File',$adapter,$Tree,$Head)
+        $capture=Invoke-SandboxProbeProcess $selectedProvider $arguments -TimeoutSeconds 1200 -CheckCancellation {Test-Cancellation} -BeforeStart {
+            Test-Cancellation
+            Assert-AgentWorktreeSubmodules $Tree $cfg $authorization
+            $null=Assert-TrustedVerificationScript $Policy @($Tree,$state,$root)
+        }
+        Test-Cancellation
+        $record.processExitCode=$capture.ExitCode
+        $result=ConvertFrom-StrictVerificationEvidence $capture $Policy $Head
+        $record.reason='candidate-changed'
+        Assert-AgentWorktreeSubmodules $Tree $cfg $authorization
+        if((Invoke-GuardedCheckoutGit $Tree @('rev-parse','HEAD')) -cne $Head -or
+            (Invoke-GuardedCheckoutGit $Tree @('status','--porcelain','--untracked-files=all','--ignore-submodules=all'))){throw 'Strict verification changed candidate.'}
+        $record.status=$result.status
+        $record.tests=@($result.tests)
+        $record.reason=if($result.status -ceq 'passed'){'verified'}else{'test-failed'}
+    }catch{
+        Test-Cancellation
+        # Do not promote logs or untrusted diagnostics into the reviewer prompt.
+        # A failed same-input record must not cause an unbounded retry loop.
+        if($record.reason -ceq 'fixture' -and $_.Exception.Message -ceq 'MXC command timed out.'){$record.reason='timeout'}
+        Write-Warning "Strict fixture verification stopped at $($record.reason)."
+    }
+    Write-HybridRecord $suffix $record
+    return [pscustomobject]$record
+}
+function Get-StrictVerificationReviewEvidence($Record,$Policy,[string]$Head,[string]$BaseSha) {
+    if(!(Test-StrictVerificationRecord $Record $Policy $Head $BaseSha -Passed)){throw 'Missing exact strict verification evidence.'}
+    $tests=($Record.tests|ForEach-Object{"$($_.id): exit 0, $($_.durationMs) ms"}) -join '; '
+    return "Dispatcher strict MXC verification passed for $Head. Requirements: $($Policy.requirements -join ', '). Tests: $tests."
+}
