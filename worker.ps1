@@ -439,7 +439,8 @@ try {
         }
         return
     }
-    if ((Test-JobUsesPaidModel $kind $selectedProvider) -and (Get-BlockingUsagePause)) { throw (New-UsagePauseError) }
+    $pendingPaidRecovery = Test-PendingPaidRecovery $kind $selectedProvider $AllowCloudFallback $locks $key
+    if ((Test-JobUsesPaidModel $kind $selectedProvider $pendingPaidRecovery) -and (Get-BlockingUsagePause)) { throw (New-UsagePauseError) }
     if ((Test-ImplementationKind $kind) -or (Test-CloudTriageKind $kind)) {
         if ((Test-CloudTriageKind $kind) -and ($MaxTriageAgents -notin 1..5)) { throw 'Invalid triage capacity.' }
         while (!$workflowSlot) {
@@ -476,6 +477,7 @@ try {
     if ($selectedProvider -eq 'Ollama' -and $kind -in 'implement','recover','repair','repair-recover') {
         $resumeCloud = $kind -eq 'recover' -and $AllowCloudFallback -and
             (Test-Path -LiteralPath $cloudFallbackMarker) -and !(Get-LocalCorrectionHandoff)
+        if ($resumeCloud -and (Get-BlockingUsagePause)) { throw (New-UsagePauseError) }
         if (!$resumeCloud) {
             try { Assert-LocalModelReady $localModel }
             catch {

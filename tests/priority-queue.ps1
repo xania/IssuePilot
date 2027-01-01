@@ -5,7 +5,7 @@ Set-StrictMode -Version Latest
 $sources = @{
     'common.ps1' = @('Assert-Repository','Get-Key','Get-IssuePriority','Get-PhaseRank','Get-IssuePriorityRank','Sort-IssueQueue',
         'Test-JobMode','Test-ImplementationKind','Test-CloudTriageKind','Test-JobCapacity',
-        'Test-JobUsesPaidModel','Get-StartDeferral')
+        'Test-JobUsesPaidModel','Test-PendingPaidRecovery','Get-StartDeferral')
     'implement.ps1' = @('Find-FollowOnIssues','Get-Queue')
 }
 foreach ($source in $sources.Keys) {
@@ -50,6 +50,8 @@ function Invoke-Checked($File,$Arguments) {
 }
 
 $DryRun = $true
+$selectedProvider = 'Codex'
+$allowCloudFallback = $false
 $Mode = 'Pipeline'
 $AllowErrorTriage = $true
 $Repo = ''
@@ -132,4 +134,26 @@ if (($duringPause.Number -join ',') -ne '4' -or ($afterPause.Number -join ',') -
     (Get-StartDeferral $highReview @($normalImplementation) Ollama 1 1 $false $false) -ne 'capacity occupied') {
     throw 'Paid review must yield to local work while paused and regain priority after recovery without preempting active work'
 }
+# Reserve the shared slot only when a lower-priority review would consume the last one.
+if ((Get-StartDeferral $normal $highTriage Codex 1 1 $false $true $false 'high') -ne 'higher-priority implementation waiting for diagnosis' -or
+    (Get-StartDeferral $normal @($highTriage + @([pscustomobject]@{Kind='review';Priority='normal'})) Codex 2 1 $false $true $false 'high') -ne 'higher-priority implementation waiting for diagnosis' -or
+    (Get-StartDeferral $normal @($highTriage + @([pscustomobject]@{Kind='review';Priority='normal'})) Codex 3 1 $false $true $false 'high')) {
+    throw 'Shared review capacity consumed the final slot reserved for high-priority implementation'
+}
+$fixtureDir=Join-Path ([IO.Path]::GetTempPath()) ('issuepilot-priority-recovery-'+[guid]::NewGuid().ToString('N'))
+$null=New-Item -ItemType Directory $fixtureDir
+try {
+    $recoveryKey='fixture!alpha!1'
+    'pending'|Set-Content (Join-Path $fixtureDir "$recoveryKey.cloud-fallback")
+    $paidRecovery=Test-PendingPaidRecovery 'recover' 'Ollama' $true $fixtureDir $recoveryKey
+    $paidCandidate=[pscustomobject]@{Kind='recover';Priority='high';PendingCloudFallback=$paidRecovery}
+    if (!$paidRecovery -or (Get-StartDeferral $paidCandidate @() Ollama 1 1 $true $false) -ne 'Codex quota paused' -or
+        (Get-StartDeferral $paidCandidate @() Ollama 1 1 $false $false) -or
+        (Test-PendingPaidRecovery 'recover' 'Ollama' $false $fixtureDir $recoveryKey) -or
+        (Test-PendingPaidRecovery 'implement' 'Ollama' $true $fixtureDir $recoveryKey)) {
+        throw 'Queued paid recovery was not deferred correctly'
+    }
+    '{"state":"pending"}'|Set-Content (Join-Path $fixtureDir "$recoveryKey.correction.json")
+    if (Test-PendingPaidRecovery 'recover' 'Ollama' $true $fixtureDir $recoveryKey) {throw 'Local correction was misclassified as paid recovery'}
+} finally { Remove-Item -LiteralPath (Join-Path $fixtureDir "$recoveryKey.cloud-fallback"),(Join-Path $fixtureDir "$recoveryKey.correction.json") -ErrorAction SilentlyContinue; Remove-Item -LiteralPath $fixtureDir -ErrorAction SilentlyContinue }
 'PASS: issue priority across scopes and phases, scheduler gates, capacity and quota deferrals'

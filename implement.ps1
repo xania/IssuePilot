@@ -131,7 +131,7 @@ function Get-Queue($FinishedItems) {
                 elseif (!(Test-JobMode $kind $Mode)) { "excluded by $Mode mode or configuration" }
                 elseif ($kind -ne 'closed' -and (Test-Blocked $item $name)) { 'open dependencies' }
             [pscustomobject]@{Key=$key; Repo=$name; Number=[int]$item.number; Title=$item.title; Kind=$kind
-                Priority=$priority; Created=[datetime]$item.created_at; Reason=$reason}
+                Priority=$priority; Created=[datetime]$item.created_at; Reason=$reason; PendingCloudFallback=(Test-PendingPaidRecovery $kind $selectedProvider $allowCloudFallback $locks $key)}
         } catch { Write-Warning "$name#$($item.number) skipped: $_"; $script:failed++ }
     }
 }
@@ -221,8 +221,8 @@ try {
                     }
                 }
                 foreach ($item in $items) {
-                    if ($pauseAllModelWork -and (Test-JobUsesPaidModel $item.Kind $selectedProvider)) { continue }
-                    if ($previewPause -and (Test-JobUsesPaidModel $item.Kind $selectedProvider)) {
+                    if ($pauseAllModelWork -and (Test-JobUsesPaidModel $item.Kind $selectedProvider $item.PendingCloudFallback)) { continue }
+                    if ($previewPause -and (Test-JobUsesPaidModel $item.Kind $selectedProvider $item.PendingCloudFallback)) {
                         Write-Host "Deferred $($item.Repo)#$($item.Number) priority=$($item.Priority) phase=$($item.Kind) | Codex quota paused"
                         continue
                     }
@@ -241,6 +241,7 @@ try {
         while (!$signals -and $queue.Count -and $remaining -gt 0) {
             $remaining--
             $item = $queue.Dequeue()
+            $item.PendingCloudFallback = Test-PendingPaidRecovery $item.Kind $selectedProvider $allowCloudFallback $locks $item.Key
             $activeItems = @($active.Values | ForEach-Object Item)
             $reason = Get-StartDeferral $item $activeItems $selectedProvider $cfg.maxAgents $maxTriageAgents $quotaPaused $highWaiting $allowCloudFallback $diagnosisWaitingPriority
             if ($reason -eq 'Codex quota paused' -and $selectedProvider -eq 'Codex') { $deferred = $true; continue }

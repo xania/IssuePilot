@@ -503,12 +503,27 @@ function Sort-IssueQueue($Candidates) {
     $Candidates | Sort-Object @{Expression={Get-IssuePriorityRank $_.Priority}},
         @{Expression={Get-PhaseRank $_.Kind}},Created,@{Expression={$_.Repo.ToLowerInvariant()}},Number
 }
-function Test-JobUsesPaidModel([string]$Kind,[string]$Provider) {
-    return ($Kind -notin 'ci-gate','closed' -and ($Provider -eq 'Codex' -or $Kind -in 'triage','review','cloud-review'))
+function Test-PendingPaidRecovery([string]$Kind,[string]$Provider,[bool]$AllowCloudFallback,[string]$LockDirectory,[string]$Key) {
+    if ($Kind -ne 'recover' -or $Provider -ne 'Ollama' -or !$AllowCloudFallback) { return $false }
+    if (!(Test-Path -LiteralPath (Join-Path $LockDirectory "$Key.cloud-fallback"))) { return $false }
+    # A saved review correction uses the local provider. Its exact PR identity
+    # is still verified by the worker under the issue lock before claim.
+    $correctionPath = Join-Path $LockDirectory "$Key.correction.json"
+    if (Test-Path -LiteralPath $correctionPath) {
+        try {
+            $correction = Get-Content -LiteralPath $correctionPath -Raw | ConvertFrom-Json -ErrorAction Stop
+            if ($correction -and (!$correction.PSObject.Properties['state'] -or $correction.state -in 'pending','claimed')) { return $false }
+        } catch { return $true }
+    }
+    return $true
+}
+function Test-JobUsesPaidModel([string]$Kind,[string]$Provider,[bool]$PendingCloudFallback=$false) {
+    return ($Kind -notin 'ci-gate','closed' -and ($Provider -eq 'Codex' -or $Kind -in 'triage','review','cloud-review' -or ($Kind -eq 'recover' -and $PendingCloudFallback)))
 }
 function Get-StartDeferral($Candidate,$ActiveItems,[string]$Provider,[int]$MaxAgents,[int]$MaxTriageAgents,
     [bool]$QuotaPaused,[bool]$HigherPriorityWaiting,[bool]$AllowCloudFallback=$false,[string]$DiagnosisWaitingPriority) {
-    $paid = Test-JobUsesPaidModel $Candidate.Kind $Provider
+    $pendingFallback = $Candidate.PSObject.Properties['PendingCloudFallback'] -and $Candidate.PendingCloudFallback
+    $paid = Test-JobUsesPaidModel $Candidate.Kind $Provider $pendingFallback
     if ($QuotaPaused -and $paid) { return 'Codex quota paused' }
     $activeKinds = @($ActiveItems | ForEach-Object Kind)
     if (!(Test-JobCapacity $Candidate.Kind $activeKinds $Provider $MaxAgents $MaxTriageAgents)) { return 'capacity occupied' }
@@ -518,7 +533,9 @@ function Get-StartDeferral($Candidate,$ActiveItems,[string]$Provider,[int]$MaxAg
         return 'same-priority diagnosis active'
     }
     # Reserve the slot for an earlier implementation waiting on diagnosis.
-    $usesReservedSlot = (Test-ImplementationKind $Candidate.Kind) -or ($Provider -eq 'Ollama' -and $Candidate.Kind -eq 'review')
+    $nonTriageCount = @($activeKinds | Where-Object {$_ -ne 'ci-gate' -and !(Test-CloudTriageKind $_)}).Count
+    $capacity = if ($Provider -eq 'Ollama') {1} else {$MaxAgents}
+    $usesReservedSlot = (Test-ImplementationKind $Candidate.Kind) -or ($Candidate.Kind -eq 'review' -and $nonTriageCount -ge ($capacity-1))
     if ($usesReservedSlot -and $DiagnosisWaitingPriority -and
         (Get-IssuePriorityRank $Candidate.Priority) -gt (Get-IssuePriorityRank $DiagnosisWaitingPriority)) {
         return 'higher-priority implementation waiting for diagnosis'
