@@ -90,8 +90,11 @@ try {
     if(@($attemptFiles|Sort-Object id -Unique).Count -ne 2 -or @($attemptFiles|Where-Object state -eq 'incomplete').Count -ne 1 -or !@($attemptFiles|Where-Object {$_.state -eq 'published' -and $_.pr -eq 46}).Count){throw 'Attempt outcomes not preserved independently'}
     $failedInvocations=@(Get-ChildItem (Join-Path $kb 'phase-invocations') -File -Filter '*.json'|ForEach-Object {Get-Content $_.FullName -Raw|ConvertFrom-Json}|Where-Object issue -eq 46)
     if($failedInvocations.Count -ne 2 -or @($failedInvocations|Where-Object {$_.launched -ne $true}).Count -or @($failedInvocations|Where-Object {$null -eq $_.usage}).Count -ne 1 -or @($failedInvocations|Where-Object {$_.usage.input -eq 175}).Count -ne 1){throw 'Failed and retried invocation usage did not survive independently'}
+    $priorComments=if(Test-Path "$dir/comments46"){Get-Content "$dir/comments46" -Raw}else{''}
     & $dispatcher -Mode Review -ConfigPath "$dir/config.json" -Repo fixture/project -IssueNumber 46
-    if((Get-Content "$dir/46") -cne 'human-review'){throw 'Expected invalid review to escalate'}
+    if((Get-Content "$dir/46") -cne 'error'){throw 'Expected invalid review to be a technical error without ledger pilot'}
+    $afterComments=if(Test-Path "$dir/comments46"){Get-Content "$dir/comments46" -Raw}else{''}
+    if($afterComments -cne $priorComments -or (Test-Path "$dir/public-review46")){throw 'Invalid review attempted public publication'}
     $invalidReview=@(Get-ChildItem (Join-Path $kb 'phase-invocations') -File -Filter '*.json'|ForEach-Object {Get-Content $_.FullName -Raw|ConvertFrom-Json}|Where-Object {$_.issue -eq 46 -and $_.role -ceq 'independent-review'})
     if($invalidReview.Count -ne 1 -or $invalidReview[0].usage.input -ne 90){throw 'Invalid review discarded measured usage'}
     'PASS: real dispatcher ordinary phase handover and exact-head review correction without extra model calls'

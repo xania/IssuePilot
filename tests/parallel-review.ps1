@@ -1,4 +1,4 @@
-param([switch]$ExecutionLedger)
+param([switch]$ExecutionLedger,[switch]$DirectRecovery)
 
 # Real disposable repository and actual dispatcher, with mocked GitHub and
 # model. A separate fixture process completes CI after code approval.
@@ -17,9 +17,22 @@ $s=Get-Content $common -Raw
 $s.Replace('([Environment]::GetFolderPath(''LocalApplicationData''))','(Join-Path $env:FIXTURE appdata)')|Set-Content $common
 $cfg=Get-Content "$PSScriptRoot/../implement.example.json" -Raw|ConvertFrom-Json
 $cfg.provider='Codex';$cfg.owners=@('fixture');$cfg.cloneRoot="$dir/clones";$cfg.stateDirectory="$dir/state";$cfg.codex.executable="$PSScriptRoot/fixtures/agent-mock.ps1"
-$cfg.cloudFallback=$false;$cfg.hybridReview=$true;$cfg.errorTriage=$false;$cfg.autoMerge=$true
+$cfg.cloudFallback=$false;$cfg.hybridReview=!$DirectRecovery;$cfg.errorTriage=$false;$cfg.autoMerge=$true
 $cfg.executionStatePilot=[bool]$ExecutionLedger
 if($ExecutionLedger){'yes'|Set-Content "$dir/expect-execution-context"}
+if($DirectRecovery){
+    if(!$ExecutionLedger){throw 'Direct recovery fixture requires ledger'}
+    'yes'|Set-Content "$dir/direct-recovery"
+    # Simulate abrupt worker exit before changing the original implement label.
+    # Only the disposable fixture copy is modified, after param binding.
+    $worker=Join-Path $fixture 'worker.ps1'
+    $body=Get-Content -LiteralPath $worker -Raw
+    $anchor='. "$PSScriptRoot/review-policy.ps1"'
+    $crash='if(!(Test-Path "$env:FIXTURE/preclaim-crash")){ "crashed"|Set-Content "$env:FIXTURE/preclaim-crash"; throw "Fixture abruptly exited before claim label" }'
+    if(!$body.Contains($anchor)){throw 'Fixture worker anchor missing'}
+    $body=$body.Replace($anchor,$crash+[Environment]::NewLine+$anchor)
+    Set-Content -LiteralPath $worker -Value $body -NoNewline
+}
 $cfg|ConvertTo-Json -Depth 9|Set-Content "$dir/config.json"
 function G([string[]]$Arguments){$o=& $env:REAL_GIT @Arguments;if($LASTEXITCODE){throw 'Fixture Git command failed'};return $o}
 function Assert-True($Condition,$Message){if(!$Condition){throw $Message}}
@@ -34,6 +47,26 @@ try {
         & "$fixture/implement.ps1" -ConfigPath "$dir/config.json" -Repo fixture/project -Mode Implement -IssueNumber 33
         Assert-True ((Get-Content "$dir/33") -ceq 'agent-review') 'Implementation did not queue review'
         $head=G @('-C',"$dir/remote",'rev-parse','refs/heads/readypilot/issue-33')
+        if($DirectRecovery){
+            & "$fixture/implement.ps1" -ConfigPath "$dir/config.json" -Repo fixture/project -Mode Review -IssueNumber 33
+            Assert-True ((Get-Content "$dir/33") -ceq 'agent-approved') 'Direct retry did not retain approval'
+            Assert-True (!(Test-Path "$dir/merged33")) 'Direct configuration unexpectedly enabled automatic merge'
+            $file=Join-Path $dir 'appdata/IssuePilot/issue-execution-v1/fixture!project!33.json'
+            $ledger=Get-Content -LiteralPath $file -Raw|ConvertFrom-Json
+            Assert-True (!$ledger.claim -and $ledger.cursor -eq 10 -and $ledger.tasks.Count -eq 2) 'Direct recovery did not preserve two durable task identities'
+            Assert-True (@($ledger.tasks|Where-Object status -ne 'completed').Count -eq 0) 'Direct completion not persisted'
+            Assert-True ((@($ledger.tasks.phase) -join ',') -ceq 'implementation,review') 'Direct task phases changed'
+            foreach($task in $ledger.tasks){
+                Assert-True (@($ledger.events|Where-Object {$_.task -ceq $task.id -and $_.kind -ceq 'claimed'}).Count -eq 2) 'Interrupted task identity was replaced'
+                Assert-True (@($ledger.events|Where-Object {$_.task -ceq $task.id -and $_.kind -ceq 'technical-deferred'}).Count -eq 1) 'Technical failure was not recorded exactly once'
+            }
+            Assert-True ($ledger.tasks[1].head -ceq $head) 'Direct review lost exact candidate head'
+            Assert-True ((@(Get-Content "$dir/codex33") -join ',') -ceq 'implementation,review,review') 'Unexpected model calls after recovery'
+            Assert-True (@(Get-Content "$dir/review-task-ids"|Sort-Object -Unique).Count -eq 1) 'Direct review created a different task'
+            Assert-True (Test-Path "$dir/preclaim-crash") 'Preclaim crash did not execute'
+            'PASS: preclaim implementation crash and direct reviewer process failure retry same task; one implementation, two reviews, exact approval, no automatic merge in direct config'
+            return
+        }
         $job=Start-Job -ArgumentList $dir -ScriptBlock {
             param($Directory)
             $deadline=[datetime]::UtcNow.AddSeconds(90)
@@ -53,16 +86,19 @@ try {
         } finally {$job|Remove-Job -Force}
         Assert-True ((Get-Content "$dir/33") -ceq 'closed') 'CI gate did not merge same reviewed head'
         Assert-True ((Get-Content "$dir/merged33") -ceq $head) 'Wrong head merged'
-        Assert-True ((@(Get-Content "$dir/codex33") -join ',') -ceq 'implementation,review') 'CI-only gate invoked another agent'
+        Assert-True ((@(Get-Content "$dir/codex33") -join ',') -ceq $(if($ExecutionLedger){'implementation,review,review'}else{'implementation,review'})) 'CI-only gate invoked another agent'
         Assert-True ((Get-Content "$dir/required33" -Tail 1) -ceq $head) 'Required CI not checked on merged head'
         Assert-True (@(G @('-C',"$dir/clones/fixture/project",'worktree','list')).Count -eq 1) 'Resumed CI-gate left a verification worktree registered in the separate repository'
         if($ExecutionLedger){
             $file=Join-Path $dir 'appdata/IssuePilot/issue-execution-v1/fixture!project!33.json'
             $ledger=Get-Content -LiteralPath $file -Raw|ConvertFrom-Json
-            Assert-True (!$ledger.claim -and $ledger.cursor -eq 9 -and $ledger.tasks.Count -eq 3) 'Execution ledger missed tasks or failed to release dispatcher claim'
+            Assert-True (!$ledger.claim -and $ledger.cursor -eq 11 -and $ledger.tasks.Count -eq 3) 'Execution ledger missed tasks or failed to release dispatcher claim'
             Assert-True ((@($ledger.tasks.phase) -join ',') -ceq 'implementation,review,merge') 'Wrong durable task ordering'
             Assert-True (@($ledger.tasks|Where-Object status -ne 'completed').Count -eq 0) 'Attempt completion not persisted'
-            Assert-True ((@(Get-Content "$dir/execution-contexts") -join ',') -ceq 'implementation,review') 'Agent did not receive only the selected issue-scoped context'
+            Assert-True ((@(Get-Content "$dir/execution-contexts") -join ',') -ceq 'implementation,review,review') 'Agent did not receive only the selected issue-scoped context'
+            Assert-True (@(Get-Content "$dir/review-task-ids"|Sort-Object -Unique).Count -eq 1) 'Malformed review was retried with a new task identity'
+            Assert-True (@($ledger.events|Where-Object kind -ceq 'technical-deferred').Count -eq 1) 'Technical interruption not durably recorded'
+
         }
         'PASS: independent review starts while CI pending; stored approval survives, status-only gate merges same head without re-review'
     } finally {Pop-Location}

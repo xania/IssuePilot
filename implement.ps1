@@ -231,13 +231,19 @@ try {
         }
         foreach ($id in @($active.Keys)) {
             $entry = $active[$id]
-            if ($entry.Job.State -in 'Running','NotStarted') { continue }
+            if ($entry.Job.State -in 'Running','NotStarted') { Inspect-ActiveIssueHeartbeat $entry $id $locks; continue }
             $attemptOutcome='completed'
             $reconsider=$false
             try {
                 Receive-Job $entry.Job -ErrorAction Stop | Out-Host
                 if ($entry.Job.State -ne 'Completed') { throw $entry.Job.State }
-                if (Test-Path -LiteralPath (Join-Path $entry.Dir 'paused')) {
+                if ($entry.Execution -and (Test-Path -LiteralPath (Join-Path $entry.Dir 'technical-interruption'))) {
+                    $attemptOutcome='interrupted'
+                    $failed++
+                    $deferred=$true
+                    Register-IssueRefresh $followOn $entry.Item; $reconsider=$true
+                }
+                elseif (Test-Path -LiteralPath (Join-Path $entry.Dir 'paused')) {
                     $attemptOutcome='deferred'
                     $deferred = $true
                     Register-IssueRefresh $followOn $entry.Item; $reconsider=$true
@@ -271,6 +277,15 @@ try {
                         $observed=Invoke-Checked gh @('api',"repos/$($entry.Item.Repo)/issues/$($entry.Item.Number)",'--jq','{state,labels: [.labels[]|{name}]}')|ConvertFrom-Json
                         $milestone=Get-IssueExecutionMilestone $observed $labels
                     }catch{Write-Warning 'Remote milestone could not be observed; local attempt outcome is retained.'}
+                    # A vanished worker can leave the same exact remote phase
+                    # eligible. Existing candidate/lock gates still run before
+                    # any resumed model. An advanced phase is never replayed.
+                    if($attemptOutcome -ceq 'failed' -and (($entry.Execution.context.phase -ceq 'implementation' -and $milestone -cin 'implement','inProgress') -or ($entry.Execution.context.phase -ceq 'review' -and $milestone -ceq 'review'))){
+                        $attemptOutcome='interrupted'
+                        $settledThisRun.Remove($entry.Item.Key)
+                        Register-IssueRefresh $followOn $entry.Item
+                        $deferred=$true
+                    }
                     $null=Close-IssueExecutionAttempt $executionRoot $entry.Execution $attemptOutcome $milestone
                 }
                 catch {

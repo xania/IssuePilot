@@ -29,9 +29,18 @@ $worker = Join-Path $PSScriptRoot '../worker.ps1'
 $tokenList = $null; $parseErrors = $null
 $ast = [System.Management.Automation.Language.Parser]::ParseFile($worker,[ref]$tokenList,[ref]$parseErrors)
 if ($parseErrors.Count) { throw ($parseErrors | Out-String) }
-$def = $ast.Find({param($node) $node -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -eq 'Invoke-Review'},$true)
-if (!$def) { throw 'Invoke-Review function missing' }
-. ([scriptblock]::Create($def.Extent.Text))
+foreach($name in 'Invoke-Review','Request-TechnicalReviewRetry'){
+    $def=$ast.Find({param($node) $node -is [Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -eq $name},$true)
+    if(!$def){throw "Worker function missing: $name"}
+    . ([scriptblock]::Create($def.Extent.Text))
+}
+# Direct invocation catch preserves the real tagged security exceptions.
+foreach($source in @(@('handoff.ps1','Test-HandoffVerificationError'),@('merge-conflict.ps1','Test-ImplementationIntegrationError'))){
+    $guardAst=[Management.Automation.Language.Parser]::ParseFile((Join-Path $PSScriptRoot "../$($source[0])"),[ref]$null,[ref]$null)
+    $guard=$guardAst.Find({param($node) $node -is [Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -eq $source[1]},$true)
+    if(!$guard){throw "Guard classifier missing: $($source[1])"}
+    . ([scriptblock]::Create($guard.Extent.Text))
+}
 $root = Join-Path ([IO.Path]::GetTempPath()) ('issuepilot-review-policy-' + [guid]::NewGuid().ToString('N'))
 $root = (New-Item -ItemType Directory -Path $root).FullName
 function Test-Cancellation {}
@@ -122,7 +131,8 @@ $repo='fixture/project'
 $issue = @{title='Fixture';body='Tests required'}
 $cfg = @{codex=@{review=@{}}}
 $AllowPaidReview=$true; $AllowHybridReview=$false
-$labels = @{human='human-review';approved='agent-approved';changes='changes-requested';review='agent-review'}
+$labels = @{human='human-review';approved='agent-approved';changes='changes-requested';review='agent-review';error='error'}
+$executionTask=$null
 $local=$root
 $locks=(New-Item -ItemType Directory (Join-Path $root 'locks')).FullName
 $key='fixture'
@@ -131,9 +141,9 @@ $script:LogFile=Join-Path $root 'run.log'
 try {
     $script:failCleanup=$false
     foreach ($c in @(
-        @{provider='Ollama';response='MISSING';expected='human-review'},
-        @{provider='Ollama';response='TIMEOUT';expected='human-review'},
-        @{provider='Ollama';response='COMPLETE';expected='human-review'},
+        @{provider='Ollama';response='MISSING';expected='error'},
+        @{provider='Ollama';response='TIMEOUT';expected='error'},
+        @{provider='Ollama';response='COMPLETE';expected='error'},
         @{provider='Ollama';response='CHANGES_REQUESTED';expected='changes-requested'},
         @{provider='Ollama';response='APPROVED';expected='agent-approved'},
         @{provider='Codex';response='APPROVED';expected='agent-approved'},
@@ -143,11 +153,10 @@ try {
         $runDir=Join-Path $root ([guid]::NewGuid().ToString('N'))
         $null=New-Item -ItemType Directory -Path $runDir
         $script:status='';$script:reason='';$script:posted=''
-        Invoke-Review
+        $reviewOutput=@(Invoke-Review 3>&1)
         if ($script:status -ne $c.expected) { throw "Wrong review disposition for $($c.provider) / $($c.response): $script:status" }
         if ($c.provider -eq 'Ollama' -and $c.response -eq 'APPROVED' -and $script:posted -notmatch '^APPROVED') { throw 'Cloud verdict not published' }
-
-        if ($c.response -in 'MISSING','TIMEOUT','COMPLETE' -and $script:reason -notmatch 'Existing draft') { throw 'Existing draft not preserved in human-review reason' }
+        if ($c.response -in 'MISSING','TIMEOUT','COMPLETE' -and (($reviewOutput -join ' ') -notmatch 'Existing draft' -or $script:posted -or $script:reason)) { throw 'Technical review failure did not preserve draft without public output or human request' }
     }
     # Independent direct review: optional diagnostics never weaken a blocking verdict.
     $repo='fixture/project'; $labels.implement='implement'
@@ -164,12 +173,12 @@ try {
         if($script:status -cne $expected -or $script:directFollowups -ne 1){throw "Direct optional follow-up changed $v disposition"}
     }
     $script:case="APPROVED`nFOLLOW_UPS_JSON: [{`"code`":`"CRITICAL`",`"location`":`"src/File.cs`",`"message`":`"Security defect.`"}]"
-    $script:directFollowups=0;$script:status='';$runDir=Join-Path $root ([guid]::NewGuid().ToString('N'));$null=New-Item -ItemType Directory -Path $runDir
-    Invoke-Review
-    if($script:status -cne 'human-review' -or $script:directFollowups){throw 'Invalid critical optional finding approved directly'}
+    $script:directFollowups=0;$script:status='';$script:posted='';$script:reason='';$runDir=Join-Path $root ([guid]::NewGuid().ToString('N'));$null=New-Item -ItemType Directory -Path $runDir
+    $malformedOutput=@(Invoke-Review 3>&1)
+    if($script:status -cne 'error' -or $script:directFollowups -or $script:posted -or $script:reason -or ($malformedOutput -join ' ') -notmatch 'malformed finding evidence'){throw 'Invalid critical optional finding did not fail closed technically'}
     $script:case="HUMAN_REVIEW`nPublic question.`nPHASE_FINDINGS_JSON: [`n{""description"":""private payload""}`n]"
-    $script:posted='';Invoke-Review
-    if($script:status -cne 'human-review' -or $script:posted -or $script:reason -match 'private payload'){throw 'Multiline private data escaped direct review'}
+    $script:posted='';$script:reason='';$malformedOutput=@(Invoke-Review 3>&1)
+    if($script:status -cne 'error' -or $script:posted -or $script:reason -or ($malformedOutput -join ' ') -match 'private payload'){throw 'Multiline private data escaped direct review'}
     $approved=Read-CiReviewApproval $key
     if(!(Test-CiReviewApproval $approved $script:latest)){throw 'Direct review did not record the exact target base'}
     foreach($changed in 'baseRefOid','headRefOid'){
@@ -250,8 +259,14 @@ try {
     if ($script:status -ne 'agent-approved') { throw 'Successful review outcome lost during cleanup' }
     $script:case='FAIL'; $script:status=''
     $runDir=Join-Path $root ([guid]::NewGuid().ToString('N')); $null=New-Item -ItemType Directory -Path $runDir
-    $message=''; try { Invoke-Review } catch { $message=$_.Exception.Message }
-    if ($message -ne 'Actual review failed') { throw "Cleanup masked genuine review failure: $message" }
+    $script:posted='';$script:reason='';$reviewFailure=@(Invoke-Review 3>&1)
+    if($script:status -cne 'error' -or $script:posted -or $script:reason -or ($reviewFailure -join ' ') -notmatch 'Cloud review could not complete' -or (Get-Content -LiteralPath $script:LogFile -Raw) -notmatch 'Actual review failed'){throw 'Cleanup masked genuine technical review failure'}
+    $executionTask=@{phase='review'}
+    $script:case='FAIL';$script:status='agent-review';$script:posted='';$script:reason=''
+    $runDir=Join-Path $root ([guid]::NewGuid().ToString('N'));$null=New-Item -ItemType Directory -Path $runDir
+    Invoke-Review
+    if($script:status -cne 'agent-review' -or $script:posted -or $script:reason -or !(Test-Path -LiteralPath (Join-Path $runDir 'technical-interruption'))){throw 'Ledger-enabled failure did not produce private technical retry marker'}
+    $executionTask=$null
     $script:case='GUARD'; $script:failCleanup=$false; $retained=$false
     $runDir=Join-Path $root ([guid]::NewGuid().ToString('N')); $null=New-Item -ItemType Directory -Path $runDir
     $retained=& {

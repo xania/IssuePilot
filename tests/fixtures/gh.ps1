@@ -101,6 +101,8 @@ elseif ($args[0] -eq 'issue') {
         }
         if ($args -contains '--required') { (Read-FixturePR $id).headRefOid | Add-Content "$dir/required$id" }
         '[{"bucket":"pass","name":"tests","state":"SUCCESS","workflow":"CI"}]'
+    } elseif ($args[1] -eq 'comment' -and $id -eq '46') {
+        'unexpected public review'|Add-Content "$dir/public-review46"
     } elseif ($args[1] -eq 'comment' -and $id -eq '45') {
         if($args -notcontains '--body'){throw 'Expected compact public review status only'}
         $body=$args[[array]::IndexOf($args,'--body')+1]
