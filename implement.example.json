@@ -1,4 +1,5 @@
 {
+  "executionStatePilot": false,
   "baseBranch": null,
   "provider": "Ollama",
   "windowsSandbox": null,
