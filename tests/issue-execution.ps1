@@ -146,6 +146,13 @@ try{
     $opened=Open-IssueExecutionAttempt $root 'fixture/queued' 66 implementation high $actor -PreparedTask $q3.task
     if($opened.context.task -cne $q3.task){throw 'Dispatcher created a second task instead of using pending queue entry.'}
     $null=Close-IssueExecutionAttempt $root $opened completed
+    $selection=[pscustomobject]@{phase='review';priority='high';head=('a'*40);base=('b'*40)}
+    $pull=[pscustomobject]@{headRefOid=('a'*40);baseRefOid=('b'*40)}
+    if(!(Test-IssueExecutionSelection $selection 'cloud-review' @('priority-high') $pull)){throw 'Current scoped review rejected.'}
+    if(Test-IssueExecutionSelection $selection 'implement' @('priority-high') $pull){throw 'Stale phase may execute.'}
+    if(Test-IssueExecutionSelection $selection 'review' @() $pull){throw 'Stale priority may execute.'}
+    $pull.baseRefOid=('c'*40)
+    if(Test-IssueExecutionSelection $selection 'review' @('priority-high') $pull){throw 'Stale base may execute.'}
     'PASS: per-issue durable events, cursor, idempotent replay, exact task identity, scope isolation and atomic revisions.'
 }finally{
     $resolved=(Resolve-Path -LiteralPath $root).Path

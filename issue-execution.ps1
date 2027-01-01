@@ -205,3 +205,22 @@ function Write-IssueExecutionState([string]$Root,$State,[long]$ExpectedRevision,
         }
     }finally{$lock.Dispose()}
 }
+function Get-IssueExecutionPhase([string]$Kind) {
+    switch($Kind){
+        {$_ -in 'implement','recover'} {'implementation';break}
+        {$_ -in 'review','cloud-review'} {'review';break}
+        {$_ -in 'repair','repair-recover','triage','merge-conflict'} {'repair';break}
+        'ci-gate' {'merge';break}
+        default {return}
+    }
+}
+function Test-IssueExecutionSelection($Task,[string]$Kind,[string[]]$Labels,$Pull) {
+    $phase=Get-IssueExecutionPhase $Kind
+    if(!$phase -or $Task.phase -cne $phase){return $false}
+    $priority=if('priority-high' -in $Labels){'high'}elseif('priority-low' -in $Labels){'low'}else{'normal'}
+    if($Task.priority -cne $priority){return $false}
+    if($phase -cin 'review','merge'){
+        return ($Pull -and $Pull.headRefOid -ceq $Task.head -and $Pull.baseRefOid -ceq $Task.base)
+    }
+    return $true
+}

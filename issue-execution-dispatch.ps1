@@ -8,15 +8,6 @@ function Publish-IssueExecutionEvent([string]$Root,$State,$Event,[string]$Actor)
     if($updated.revision -ne $next.revision){Write-IssueExecutionState $Root $updated $next.revision $Actor}
     $updated
 }
-function Get-IssueExecutionPhase([string]$Kind) {
-    switch($Kind){
-        {$_ -in 'implement','recover'} {'implementation';break}
-        {$_ -in 'review','cloud-review'} {'review';break}
-        {$_ -in 'repair','repair-recover','triage','merge-conflict'} {'repair';break}
-        'ci-gate' {'merge';break}
-        default {return}
-    }
-}
 function Prepare-IssueExecutionTask([string]$Root,[string]$Repository,[int]$Issue,[string]$Phase,[string]$Priority,[string]$Actor,[string]$Head='', [string]$Base='') {
     # Discovery imports the currently eligible task into durable local state
     # before selection. An unchanged discovery replay does not add events.

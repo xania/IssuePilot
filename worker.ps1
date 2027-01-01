@@ -442,6 +442,15 @@ try {
     }
     $issue = Invoke-Checked gh @('api',"repos/$repo/issues/$n") | ConvertFrom-Json
     $kind = Get-JobKind $issue $repo
+    if($executionTask){
+        $selectedPull=if($executionTask.phase -cin 'review','merge'){Get-OpenPR $repo $n}
+        if(!(Test-IssueExecutionSelection $executionTask $kind @($issue.labels.name) $selectedPull)){
+            # Discovery and claim are not permission to execute a stale task.
+            # Defer the local attempt and let the dispatcher discover the new edge.
+            Set-Content -LiteralPath (Join-Path $runDir 'paused') 'Task eligibility changed before worker start.'
+            return
+        }
+    }
     if (!$kind -or !(Test-JobMode $kind $Mode)) { return }
     if ($kind -eq 'closed') {
         $closed = Get-TrackedPR $repo $n
