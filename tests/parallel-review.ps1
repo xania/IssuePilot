@@ -60,6 +60,12 @@ try {
         }
         try {
             & "$fixture/implement.ps1" -ConfigPath "$dir/config.json" -Repo fixture/project -Mode Review -IssueNumber 33
+            if($DirectRecovery){
+                # Direct reviewer records approval but does not set pipeline-next.
+                # The next watcher scan picks the existing CI-only gate.
+                Assert-True ((Get-Content "$dir/33") -ceq 'agent-approved') 'Direct retry did not retain approval'
+                & "$fixture/implement.ps1" -ConfigPath "$dir/config.json" -Repo fixture/project -Mode Review -IssueNumber 33
+            }
             $job|Wait-Job -Timeout 5|Out-Null
             if($job.State -ne 'Completed'){throw 'CI fixture did not complete'}
             Receive-Job $job -ErrorAction Stop
