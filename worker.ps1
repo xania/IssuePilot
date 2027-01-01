@@ -582,7 +582,12 @@ try {
             $phasePull=if($pr){$pr.number}else{0}
             $priorReview=Read-PhaseHandover $phaseRoot $repo $n $implementationStartHead $baseSha 'review' $phaseGoal $phasePull
             $priorFindings=@(if($priorReview -and $priorReview.PSObject.Properties['findings']){$priorReview.findings})
-            Save-PhaseHandover $phaseRoot $repo $n $implementationStartHead $baseSha 'planning' $phaseGoal $phasePaths @() $phasePull 'planned' $priorFindings -ReviewHistory $(if($priorReview -and $priorReview.PSObject.Properties['reviewHistory']){$priorReview.reviewHistory})
+            $planningHistory=if($priorReview -and $priorReview.PSObject.Properties['reviewHistory']){$priorReview.reviewHistory}
+            if(!$planningHistory -and $phasePull -gt 0 -and (Get-Variable -Name handoffsVerified -ValueOnly -ErrorAction SilentlyContinue)){
+                $verifiedCorrection=Get-LocalCorrectionHandoff
+                $planningHistory=Read-PhaseCorrectionHistory $phaseRoot $repo $n $initialRefs.Head $baseSha $phaseGoal $phasePull $verifiedCorrection
+            }
+            Save-PhaseHandover $phaseRoot $repo $n $implementationStartHead $baseSha 'planning' $phaseGoal $phasePaths @() $phasePull 'planned' $priorFindings -ReviewHistory $planningHistory
             $implementationPhaseTrial=New-PhaseKnowledgeTrial $phaseRoot $cfg $repo $n $implementationStartHead $baseSha 'implementation' $phaseGoal $phasePaths $runDir $phaseResolve $phasePull -RecordOnlyWhenOff
         } catch {Write-Warning 'Optional phase knowledge unavailable; ordinary implementation continues.'}
         . "$PSScriptRoot/implementation.ps1"

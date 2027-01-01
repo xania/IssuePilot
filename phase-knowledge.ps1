@@ -221,6 +221,24 @@ function Read-PhaseHandover([string]$Root,[string]$Repository,[int]$Issue,[strin
         }else{$r}
     } catch {return}
 }
+function Read-PhaseCorrectionHistory([string]$Root,[string]$Repository,[int]$Issue,[string]$PublishedHead,[string]$CurrentBase,[string]$GoalHash,[int]$Pull,$Correction) {
+    # Caller has already reconciled the signed-in actor's pending correction
+    # and rechecked the live PR head. Only identities/origins are portable;
+    # old findings, brief, blobs, CI or approval never authorize a new head.
+    if(!$Correction -or $Pull -le 0 -or $Correction -is [array]){return}
+    foreach($name in 'sha','base','pr','commentId','round'){if(!$Correction.PSObject.Properties[$name]){return}}
+    if($Correction.PSObject.Properties['transport'] -and $Correction.transport -ceq 'local-v1'){return}
+    if($Correction.PSObject.Properties['state'] -and $Correction.state -cnotin 'pending','claimed'){return}
+    if($Correction.sha -isnot [string] -or $Correction.sha -cne $PublishedHead -or
+        $Correction.base -isnot [string] -or $Correction.base -cnotmatch '\A(?:[a-f0-9]{40}|[a-f0-9]{64})\z' -or
+        $CurrentBase -cnotmatch '\A(?:[a-f0-9]{40}|[a-f0-9]{64})\z' -or
+        ($Correction.pr -isnot [int] -and $Correction.pr -isnot [long]) -or $Correction.pr -ne $Pull -or
+        ($Correction.commentId -isnot [int] -and $Correction.commentId -isnot [long]) -or $Correction.commentId -le 0 -or
+        ($Correction.round -isnot [int] -and $Correction.round -isnot [long]) -or $Correction.round -notin 1,2){return}
+    $receipt=Read-PhaseHandover $Root $Repository $Issue $PublishedHead $Correction.base 'review' $GoalHash $Pull
+    if($receipt -and $receipt.outcome -ceq 'CHANGES_REQUESTED' -and $receipt.PSObject.Properties['reviewHistory'] -and
+        (Test-PhaseReviewHistory $receipt.reviewHistory)){$receipt.reviewHistory}
+}
 function New-PhaseKnowledgeTrial([string]$Root,$Config,[string]$Repository,[int]$Issue,[string]$Head,[string]$Base,[string]$Phase,[string]$GoalHash,[string[]]$Paths,[string]$RunId,[scriptblock]$ResolveBlob,[int]$Pull,[switch]$RecordOnlyWhenOff) {
     $mode=Get-KnowledgePilotMode $Config "$RunId|$Phase"
     if($mode -ceq 'off'){
@@ -488,9 +506,9 @@ function Test-ImplementationReceiptText([string]$Text,[switch]$LegacyPunctuation
     # Use one command vocabulary for standalone, introduced and embedded forms.
     $allowed=if($LegacyPunctuation){'\A[A-Za-z0-9 .,()''_/-]*\z'}else{'\A[A-Za-z0-9 .,''_/-]*\z'}
     if($Text.Length -gt 240 -or $Text -cnotmatch $allowed){return $false}
-    $tools='git|gh|dotnet|pwsh|powershell|cmd|bash|sh|curl|wget|sudo|ssh|scp|rm|del|mv|chmod|chown|docker|kubectl|npm|npx|pnpm|yarn|pip|pipx|python(?:[0-9]+(?:\.[0-9]+)?)?|node|terraform|az|rg|grep|echo|cat|ls|cd|mkdir|touch|whoami|shutdown|taskkill|schtasks|cmdkey|reg|net|sc|make|msbuild|java|javac|mvn|gradle|ruby|perl|php|go|cargo|rustc|dnf|apt|winget|choco|bun|deno|robocopy|xcopy|icacls|takeown|diskpart|systemctl|service|killall|pkill'
-    $aliases='ac|chdir|clc|clhy|cli|clp|cls|clv|cnsn|cp|cpi|cpp|cvpa|dbp|diff|dir|dnsn|ebp|epal|epcsv|erase|etsn|exsn|fc|fhx|fl|ft|fw|gal|gbp|gc|gci|gcm|gcs|gdr|gerr|ghy|gi|gjb|gl|gm|gmo|gp|gps|gpv|gsn|gsv|gu|gv|icm|iex|ihy|ii|ipal|ipcsv|ipmo|irm|iwr|kill|man|md|mi|mp|nal|ndr|ni|nmo|nsn|nv|ogv|oh|popd|ps|pushd|pwd|rbp|rcjb|rcsn|rd|rdr|ren|ri|rjb|rmdir|rmo|rni|rnp|rp|rsn|rv|rvpa|sajb|sal|saps|sasv|sbp|shcm|si|sl|sls|sp|spjb|spps|spsv|sv|tee|wjb|clear|compare|copy|group|history|h|mount|move|measure|r|select|set|sleep|sort|start|type|where|write'
-    $introducer='\b(?:run|execute|invoke|launch|call|please|try|perform|start|open) +(?:the +)?'
+    $tools='git|gh|dotnet|pwsh|powershell|cmd|bash|sh|curl|wget|sudo|ssh|scp|rm|del|mv|chmod|chown|docker|kubectl|npm|npx|pnpm|yarn|pip|pipx|python(?:[0-9]+(?:\.[0-9]+)?)?|node|terraform|az|rg|grep|echo|cat|ls|cd|mkdir|touch|whoami|shutdown|taskkill|schtasks|cmdkey|reg|net|sc|msbuild|java|javac|mvn|gradle|ruby|perl|php|cargo|rustc|dnf|apt|winget|choco|bun|deno|robocopy|xcopy|icacls|takeown|diskpart|systemctl|killall|pkill'
+    $aliases='ac|chdir|clc|clhy|cli|clp|cls|clv|cnsn|cp|cpi|cpp|cvpa|dbp|diff|dir|dnsn|ebp|epal|epcsv|erase|etsn|exsn|fc|fhx|fl|ft|fw|gal|gbp|gc|gci|gcm|gcs|gdr|gerr|ghy|gi|gjb|gl|gm|gmo|gp|gps|gpv|gsn|gsv|gu|gv|icm|iex|ihy|ii|ipal|ipcsv|ipmo|irm|iwr|kill|man|md|mi|mp|nal|ndr|ni|nmo|nsn|nv|ogv|oh|popd|ps|pushd|pwd|rbp|rcjb|rcsn|rd|rdr|ren|ri|rjb|rmdir|rmo|rni|rnp|rp|rsn|rv|rvpa|sajb|sal|saps|sasv|sbp|shcm|si|sl|sls|sp|spjb|spps|spsv|sv|tee|wjb|clear|compare|copy|group|history|h|mount|move|measure|r|select|set|sleep|sort|start|type|where|write|go|make|service'
+    $introducer='\b(?:run|execute|invoke|launch|call|please|try|perform|start|open|then|next|afterwards|finally) +(?:the +)?'
     $boundary="(?:\A|\.\s+|\(\s*|$introducer)\s*"
     $command="(?:$tools|$aliases)(?:\.exe)?"
     if($Text -match "(?i)$boundary$command(?=\s|[.,)]|\z)" -or
@@ -498,7 +516,7 @@ function Test-ImplementationReceiptText([string]$Text,[switch]$LegacyPunctuation
         $Text -match '(?i)(?<![A-Za-z0-9_.-])(?:icm|iex|ipmo|irm|iwr|saps|sajb|sal|rjb|gci|rni|rmo|rcjb|rcsn|ipcsv|epcsv)(?=\s|[.,)]|\z)'){return $false}
     $path='(?:[A-Za-z0-9_-]+/)*[A-Za-z0-9_.-]+\.(?:ps1|psm1|exe|com|bat|cmd|sh|bash|py|js|mjs|vbs|wsf)(?=\s|[.,)]|\z)'
     # Never treat a relative executable invocation or an introduced path as a source reference.
-    if($Text -match '(?i)(?<![A-Za-z0-9_])\.{1,2}/\S' -or
+    if($Text -match '(?i)(?<![A-Za-z0-9_./-])(?:/|\.{1,2}/)\S' -or
         $Text -match "(?i)$boundary(?:/)?$path"){return $false}
     foreach($match in [regex]::Matches($Text,"(?i)(?<![A-Za-z0-9_./-])(?:/)?$path")){
         # A constrained past-tense description can name a source file without running it.
