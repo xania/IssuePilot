@@ -84,6 +84,14 @@ function gh {
     if ($args[0] -ne 'pr' -or $args[1] -ne 'checks') {throw 'Unexpected gh call'}
     $global:LASTEXITCODE=0
     if($script:checks -eq 'missing'){return '[]'}
+    if($script:checks -eq 'required-missing-all-pending'){
+        if('--required' -in $args){return '[]'}
+        $global:LASTEXITCODE=8;return '[{"bucket":"pending","name":"tests","state":"IN_PROGRESS"}]'
+    }
+    if($script:checks -eq 'required-failed-all-pending'){
+        if('--required' -in $args){$global:LASTEXITCODE=1;return '[{"bucket":"fail","name":"tests","state":"FAILURE"}]'}
+        $global:LASTEXITCODE=8;return '[{"bucket":"pending","name":"tests","state":"IN_PROGRESS"}]'
+    }
     if($script:checks -eq 'failed'){$global:LASTEXITCODE=1;return '[{"bucket":"fail","name":"tests","state":"FAILURE"}]'}
     if($script:checks -eq 'pending'){$global:LASTEXITCODE=8;return '[{"bucket":"pending","name":"tests","state":"IN_PROGRESS"}]'}
     return '[{"bucket":"pass","name":"tests","state":"SUCCESS"}]'
@@ -539,6 +547,37 @@ try {
     Invoke-HybridAutoMerge 'head' 'base' -Wait
     if($merges -ne 1 -or ($calls -join ',') -ne 'Codex/read-only'){throw 'CI status required another paid review'}
 
+    # A final required aggregate build may not exist until pending jobs finish.
+    Reset-Test 'required-aggregate-pending';$checks='required-missing-all-pending'
+    Invoke-HybridReview ("Review fixture." + [Environment]::NewLine + (Get-CodingStandards)) 'head' 'base' -CloudOnly
+    if((Get-ExactReviewChecks 'head' 'base').State -cne 'pending'){throw 'Missing aggregate despite running checks was not marked pending'}
+    & {function Start-Sleep {throw 'Pending CI occupied a worker'}; Invoke-HybridAutoMerge 'head' 'base' -Wait}
+    if($merges -or $disposition -ne 'agent-approved' -or !(Read-CiReviewApproval $key) -or $calls.Count -ne 1){throw 'Pending aggregate discarded review or merged'}
+    $checks='passed';Invoke-HybridAutoMerge 'head' 'base' -Wait
+    if($merges -ne 1 -or $calls.Count -ne 1){throw 'Completed aggregate did not resume exact approval'}
+    Reset-Test 'failed-among-pending';$checks='required-failed-all-pending'
+    Invoke-HybridReview ("Review fixture." + [Environment]::NewLine + (Get-CodingStandards)) 'head' 'base' -CloudOnly
+    if($merges -or $disposition -ne 'error' -or $calls.Count -ne 1){throw 'Pending CI hid an actual required failure'}
+    # A transient failure to inspect CI expansion cannot override observed live
+    # pending checks, nor hide a real failure while expansion itself is pending.
+    Reset-Test 'ci-expansion-pending-precedence'
+    & {
+        $repo='xania/IssuePilot'
+        function Get-HybridCheckState($Url,[switch]$Required) {
+            return [pscustomobject]@{State=if($Required){$requiredState}else{$allState};Names=@('Plan CI')}
+        }
+        function Read-HybridRecord($Suffix) { if($Suffix -ceq 'ci-expansion'){return @{fixture=$true}} }
+        function Advance-CiExpansion($Expansion,$Current,$Sha,$BaseSha) {return $expansionState}
+        foreach($case in @(
+            @{required='unverified';all='pending';expansion='unverified';expected='pending'},
+            @{required='blocked';all='pending';expansion='pending';expected='failed'},
+            @{required='blocked';all='pending';expansion='unverified';expected='failed'},
+            @{required='unverified';all='unverified';expansion='unverified';expected='unverified'}
+        )){
+            $requiredState=$case.required;$allState=$case.all;$expansionState=$case.expansion
+            if((Get-ExactReviewChecks 'head' 'base').State -cne $case.expected){throw 'CI expansion incorrectly displaced observed check evidence'}
+        }
+    }
     Reset-Test 'submodule-trust-blocked';$checks='pending'
     Invoke-HybridReview ("Review fixture." + [Environment]::NewLine + (Get-CodingStandards)) 'head' 'base' -CloudOnly
     $checks='passed'
