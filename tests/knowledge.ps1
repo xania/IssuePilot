@@ -44,6 +44,15 @@ try {
         $usage=Get-KnowledgeUsage $usageFixture
         if($usage.complete -or $usage.turns -ne 1 -or $usage.input -ne 100){throw 'Incomplete capture or invalid usage was certified or valid observed counts discarded'}
     }
+    @($completed,'{"type":"turn.started"}')|Set-Content -LiteralPath "$usageFixture.jsonl"
+    $usage=Get-KnowledgeUsage $usageFixture
+    if($usage.complete -or $usage.turns -ne 1 -or $usage.input -ne 100){throw 'An earlier completion concealed a later unmatched start'}
+
+    $malformedCounts=$completed.Replace('"input_tokens":100','"input_tokens":0100')
+    @($nested)+@($malformedCounts)|Set-Content -LiteralPath "$usageFixture.jsonl"
+    $usage=Get-KnowledgeUsage $usageFixture
+    if($usage.complete -or $usage.turns -ne 1 -or $usage.input -ne 100){throw 'Malformed JSON contributed token counts'}
+
     $nested|Set-Content -LiteralPath "$usageFixture.jsonl"
     'incomplete'|Set-Content -LiteralPath "$usageFixture.jsonl.incomplete"
     if((Get-KnowledgeUsage $usageFixture).complete){throw 'Capture marked incomplete was certified'}

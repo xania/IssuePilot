@@ -145,35 +145,40 @@ function Get-KnowledgeUsage([string]$AgentOutputFile) {
     if(!(Test-Path -LiteralPath $path)){return $null}
     $totals=@{input=0L;cached=0L;output=0L;turns=0;complete=$true}
     if((Get-Item -LiteralPath $path).Length -gt 134217728){return $null}
-    $starts=0;$completions=0
+    $jsonOptions=[System.Text.Json.JsonDocumentOptions]@{MaxDepth=1024}
+    $outstandingTurns=0
     foreach($line in [IO.File]::ReadLines($path)){
         if([string]::IsNullOrWhiteSpace($line)){continue}
+        $document=$null
         try {
-            $e=$line|ConvertFrom-Json -AsHashtable -NoEnumerate -ErrorAction Stop
-            if($e -isnot [System.Collections.IDictionary] -or $e.type -isnot [string]){$totals.complete=$false;continue}
+            $document=[System.Text.Json.JsonDocument]::Parse($line,$jsonOptions)
+            $event=$document.RootElement
             # Item diagnostics and command output can contain their own error
             # and turn-like fields. Only the model event envelope is evidence.
-            switch -CaseSensitive ($e.type){
-                'turn.started' {$starts++}
+            $type=$event.GetProperty('type').GetString()
+            if($null -eq $type){$totals.complete=$false;continue}
+            switch -CaseSensitive ($type){
+                'turn.started' {$outstandingTurns++}
                 'turn.failed' {$totals.complete=$false}
                 'error' {$totals.complete=$false}
                 'turn.completed' {
-                    $completions++
-                    $u=$e.usage
-                    if($u -isnot [System.Collections.IDictionary] -or @($u.input_tokens,$u.cached_input_tokens,$u.output_tokens|Where-Object {
-                        ($_ -isnot [int] -and $_ -isnot [long]) -or $_ -lt 0
-                    }).Count){$totals.complete=$false;continue}
-                    $inputCount=[long]$u.input_tokens
-                    $cachedCount=[long]$u.cached_input_tokens
-                    $outputCount=[long]$u.output_tokens
-                    if($cachedCount -gt $inputCount -or $inputCount -gt [long]::MaxValue-$totals.input -or
+                    # Completion-only captures can supply usage but cannot
+                    # satisfy a start that appears later in the capture.
+                    if($outstandingTurns -gt 0){$outstandingTurns--}
+                    $usage=$event.GetProperty('usage')
+                    $inputCount=$usage.GetProperty('input_tokens').GetInt64()
+                    $cachedCount=$usage.GetProperty('cached_input_tokens').GetInt64()
+                    $outputCount=$usage.GetProperty('output_tokens').GetInt64()
+                    if($inputCount -lt 0 -or $cachedCount -lt 0 -or $outputCount -lt 0 -or
+                        $cachedCount -gt $inputCount -or $inputCount -gt [long]::MaxValue-$totals.input -or
                         $cachedCount -gt [long]::MaxValue-$totals.cached -or $outputCount -gt [long]::MaxValue-$totals.output){$totals.complete=$false;continue}
                     $totals.input += $inputCount;$totals.cached += $cachedCount;$totals.output += $outputCount;$totals.turns++
                 }
             }
         } catch {$totals.complete=$false}
+        finally {if($null -ne $document){$document.Dispose()}}
     }
-    if($starts -gt $completions -or (Test-Path -LiteralPath "$path.incomplete")){$totals.complete=$false}
+    if($outstandingTurns -gt 0 -or (Test-Path -LiteralPath "$path.incomplete")){$totals.complete=$false}
     if($totals.turns){$totals.uncached=$totals.input-$totals.cached;return $totals}
     return $null
 }
