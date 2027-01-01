@@ -24,8 +24,17 @@ function gh {
     }
     & "$PSScriptRoot/fixtures/gh.ps1" @args
 }
+# The dry run now observes machine-wide locks; fixture state must not depend
+# on a real watcher or another concurrent test.
+$scripts=(New-Item -ItemType Directory "$dir/dispatcher").FullName
+Copy-Item "$PSScriptRoot/../*.ps1","$PSScriptRoot/../coding-standards.json" $scripts
+$commonFile="$scripts/common.ps1"
+$source=Get-Content -LiteralPath $commonFile -Raw
+$appData='([Environment]::GetFolderPath(''LocalApplicationData''))'
+if(!$source.Contains($appData)){throw 'Could not isolate fixture capacity'}
+$source.Replace($appData,'(Join-Path $env:FIXTURE appdata)')|Set-Content -LiteralPath $commonFile
 $before=Get-ChildItem -LiteralPath $dir -File | Get-FileHash
-$output=(& "$PSScriptRoot/../implement.ps1" -ConfigPath "$dir/config.json" -Repo fixture/project -Mode Pipeline -DryRun 6>&1 | Out-String)
+$output=(& "$scripts/implement.ps1" -ConfigPath "$dir/config.json" -Repo fixture/project -Mode Pipeline -DryRun 6>&1 | Out-String)
 Write-Host $output
 $lines=$output -split '\r?\n'
 $conflict1=[array]::FindIndex([string[]]$lines,[Predicate[string]]{param($x)$x -match 'merge-conflict fixture/project#1\b'})
