@@ -409,9 +409,12 @@ Follow with a concise public Markdown review including evidence, file locations 
         $selectedProvider = 'Codex'
         try {
             Invoke-Codex $cfg.codex.review $text 'read-only' $file
-        } catch [TimeoutException] {
-            Add-Content -LiteralPath $script:LogFile -Value "Cloud review timed out: $_"
-            Request-TechnicalReviewRetry "Cloud review timed out. Existing draft $($pr.url) is preserved."
+        } catch {
+            Test-Cancellation
+            if((Test-SubmoduleInfrastructureError $_) -or (Test-UsagePauseError $_) -or (Test-SelfMaintenanceIsolationError $_) -or (Test-ImplementationIntegrationError $_) -or (Test-HandoffVerificationError $_)){throw}
+            Add-Content -LiteralPath $script:LogFile -Value "Cloud review incomplete: $_"
+            $reason=if($_.Exception -is [TimeoutException]){'Cloud review timed out.'}else{'Cloud review could not complete.'}
+            Request-TechnicalReviewRetry "$reason Existing draft $($pr.url) is preserved."
             return
         }
         $verdict = if (Test-Path -LiteralPath $file) { Get-Content -LiteralPath $file -TotalCount 1 }

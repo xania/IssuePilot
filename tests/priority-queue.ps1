@@ -41,7 +41,7 @@ $issues = @(
     New-Issue 'outside/project' 1 'implement' @('priority-high')
 )
 function Find-Issues { $issues + $issues[0] }
-function Get-JobKind($Item,$Name) { $Item.fixtureKind }
+function Get-JobKind($Item,$Name) { if($script:invalidMarkerIssue -eq $Item.number){throw 'Recorded process liveness could not be verified.'}; $Item.fixtureKind }
 function Test-Blocked($Item,$Name) { return $Item.number -eq 6 }
 function Test-IssueClaimed($Key,$LockDirectory) { return $Key -eq 'fixture!alpha!9' }
 function Invoke-Checked($File,$Arguments) {
@@ -59,9 +59,17 @@ $allowedRepos=@()
 $cfg = @{owners=@('fixture')}
 $locks = 'unused'
 $active = @{}
+$script:invalidMarkerIssue=0
+$script:failed=0
 $candidates = @(Get-Queue)
 $ordered = @(Sort-IssueQueue @($candidates | Where-Object { !$_.Reason }))
 if (($ordered.Number -join ',') -ne '2,8,15,10,12,13,11,4,14,3,5') { throw "Wrong cross-repository order: $($ordered.Number -join ',')" }
+$script:invalidMarkerIssue=12
+$beforeFailures=$script:failed
+$quarantined=@(Get-Queue 3>&1)
+$eligible=@($quarantined|Where-Object {$_ -isnot [Management.Automation.WarningRecord] -and !$_.Reason})
+if(12 -in $eligible.Number -or 4 -notin $eligible.Number -or 8 -notin $eligible.Number -or $script:failed -ne $beforeFailures+1){throw 'Ambiguous marker prevented unrelated issue discovery or was scheduled despite uncertainty'}
+$script:invalidMarkerIssue=0
 $finished = $ordered | Where-Object Number -eq 8
 $fresh = Get-Queue @($finished) | Where-Object Number -eq 8
 if ($fresh.Kind -ne 'review' -or $fresh.Priority -ne 'high') { throw 'Search lag overrode the fresh follow-on phase' }

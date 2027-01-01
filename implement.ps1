@@ -280,8 +280,9 @@ try {
                     # A vanished worker can leave the same exact remote phase
                     # eligible. Existing candidate/lock gates still run before
                     # any resumed model. An advanced phase is never replayed.
-                    if($attemptOutcome -ceq 'failed' -and (($entry.Execution.context.phase -ceq 'implementation' -and $milestone -ceq 'inProgress') -or ($entry.Execution.context.phase -ceq 'review' -and $milestone -ceq 'review'))){
+                    if($attemptOutcome -ceq 'failed' -and (($entry.Execution.context.phase -ceq 'implementation' -and $milestone -cin 'implement','inProgress') -or ($entry.Execution.context.phase -ceq 'review' -and $milestone -ceq 'review'))){
                         $attemptOutcome='interrupted'
+                        $settledThisRun.Remove($entry.Item.Key)
                         Register-IssueRefresh $followOn $entry.Item
                         $deferred=$true
                     }

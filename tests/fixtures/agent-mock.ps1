@@ -97,10 +97,11 @@ if ($id -eq '33') {
     }
     if ($args -contains 'read-only') {
         if((Get-Content "$env:FIXTURE/checks33") -cne 'pending'){throw 'Review did not start while CI was pending'}
-        if($prompt -notmatch 'CI required checks: pending' -or $prompt -notmatch 'Pending or not-yet-reported GitHub CI alone'){throw 'Review lacks independent CI semantics'}
+        if($prompt -notmatch 'CI required checks: pending|Current required checks: pending' -or $prompt -notmatch 'Pending (or not-yet-reported )?GitHub CI alone'){throw 'Review lacks independent CI semantics'}
         'review'|Add-Content "$env:FIXTURE/codex33"
         if((Test-Path "$env:FIXTURE/expect-execution-context") -and !(Test-Path "$env:FIXTURE/review-interrupted")){
             'invalid-result'|Set-Content "$env:FIXTURE/review-interrupted"
+            if(Test-Path "$env:FIXTURE/direct-recovery"){exit 31}
             'MALFORMED'|Set-Content $file
             exit 0
         }
