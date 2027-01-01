@@ -166,16 +166,15 @@ if (!(Publish-RepositoryVerificationWarnings 'fixture/other' $record $fixtureDir
 if (@(Get-Content -LiteralPath (Join-Path $fixtureDirectory 'fixture!other.issues')).Count -ne 1) {throw 'Cross-repository deduplication error.'}
 Write-Host 'PASS: warning envelope validation, same-name check evidence, one issue per warning, one observation per head, isolated repository routing.'
 
-# Existing repositories and other low-priority labels keep the old ordering.
+# Warning priority comes from the explicit label.
 $commonAst=[Management.Automation.Language.Parser]::ParseFile("$PSScriptRoot/../common.ps1",[ref]$null,[ref]$null)
-$priorityAst=$commonAst.Find({param($node) $node -is [Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -eq 'Get-JobPriority'},$true)
+$priorityAst=$commonAst.Find({param($node) $node -is [Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -eq 'Get-IssuePriority'},$true)
 . ([scriptblock]::Create($priorityAst.Extent.Text))
-if ((Get-JobPriority 'implement' @('priority-low')) -ne 1 -or
-    (Get-JobPriority 'implement' @('priority-low','verification-warning')) -ne 2 -or
-    (Get-JobPriority 'review' @('priority-low','verification-warning')) -ne 0) {
-    throw 'Verification warnings affected unrelated priority or review ordering.'
+if ((Get-IssuePriority @('priority-low','verification-warning')) -ne 'low' -or
+    (Get-IssuePriority @('verification-warning')) -ne 'normal') {
+    throw 'Verification warning priority did not follow the explicit issue label.'
 }
-Write-Host 'PASS: only explicit warning implementations have reduced priority.'
+Write-Host 'PASS: verification warnings use explicit issue priority.'
 
 # CI-only warnings use the same generic publisher, without interpreting
 # annotation text as instructions or relaxing the exact-commit CI gate.
