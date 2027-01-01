@@ -25,6 +25,52 @@ try {
     if($invalid.feedback.Count -or $invalid.lines.Count -ne 1){throw 'Forged record feedback accepted'}
     $dummy=Join-Path $root 'agent.txt'
     '{"type":"turn.completed","usage":{"input_tokens":100,"cached_input_tokens":20,"output_tokens":50}}'|Set-Content -LiteralPath "$dummy.jsonl"
+    # Nested item diagnostics are not top-level model failures. Keep genuine
+    # top-level failures and incomplete/invalid captures fail-closed.
+    $usageFixture=Join-Path $root 'usage-envelope.txt'
+    $completed='{"type":"turn.completed","usage":{"input_tokens":100,"cached_input_tokens":20,"output_tokens":50}}'
+    $nested=@(
+        '{"type":"turn.started"}'
+        '{"type":"item.completed","item":{"type":"error","message":"Recoverable command diagnostic"}}'
+        '{"type":"item.completed","item":{"type":"turn.started","message":"Not a model turn"}}'
+        '{"type":"item.completed","item":{"type":"turn.completed","usage":{"input_tokens":900,"cached_input_tokens":0,"output_tokens":900}}}'
+        $completed
+    )
+    $nested|Set-Content -LiteralPath "$usageFixture.jsonl"
+    $usage=Get-KnowledgeUsage $usageFixture
+    if(!$usage.complete -or $usage.turns -ne 1 -or $usage.input -ne 100 -or $usage.uncached -ne 80 -or $usage.output -ne 50){throw 'Nested item diagnostics corrupted actual model usage'}
+    foreach($extra in '{"type":"turn.failed"}','{"type":"error"}','{"type":"turn.started"}','malformed capture','{"type":"turn.completed","usage":{"input_tokens":1,"cached_input_tokens":2,"output_tokens":0}}','{"type":"turn.completed","usage":{"input_tokens":100,"cached_input_tokens":20}}'){
+        @($nested)+@($extra)|Set-Content -LiteralPath "$usageFixture.jsonl"
+        $usage=Get-KnowledgeUsage $usageFixture
+        if($usage.complete -or $usage.turns -ne 1 -or $usage.input -ne 100){throw 'Incomplete capture or invalid usage was certified or valid observed counts discarded'}
+    }
+    @($completed,'{"type":"turn.started"}')|Set-Content -LiteralPath "$usageFixture.jsonl"
+    $usage=Get-KnowledgeUsage $usageFixture
+    if($usage.complete -or $usage.turns -ne 1 -or $usage.input -ne 100){throw 'An earlier completion concealed a later unmatched start'}
+
+    $malformedCounts=$completed.Replace('"input_tokens":100','"input_tokens":0100')
+    @($nested)+@($malformedCounts)|Set-Content -LiteralPath "$usageFixture.jsonl"
+    $usage=Get-KnowledgeUsage $usageFixture
+    if($usage.complete -or $usage.turns -ne 1 -or $usage.input -ne 100){throw 'Malformed JSON contributed token counts'}
+
+    $nested|Set-Content -LiteralPath "$usageFixture.jsonl"
+    foreach($ambiguous in @(
+        '{"type":"error","type":"item.completed"}',
+        '{"type":"turn.completed","usage":{"input_tokens":-1,"input_tokens":100,"cached_input_tokens":20,"output_tokens":50}}',
+        '{"type":"turn.completed","usage":{"input_tokens":100,"cached_input_tokens":-1,"cached_input_tokens":20,"output_tokens":50}}',
+        '{"type":"turn.completed","usage":{"input_tokens":100,"cached_input_tokens":20,"output_tokens":-1,"output_tokens":50}}',
+        '{"type":"turn.completed","usage":{"input_tokens":-1,"cached_input_tokens":0,"output_tokens":0},"usage":{"input_tokens":100,"cached_input_tokens":20,"output_tokens":50}}'
+    )){
+        @($nested)+@($ambiguous)|Set-Content -LiteralPath "$usageFixture.jsonl"
+        $usage=Get-KnowledgeUsage $usageFixture
+        if($usage.complete -or $usage.turns -ne 1 -or $usage.input -ne 100 -or $usage.output -ne 50){throw 'Ambiguous measurement property concealed failure or contributed usage'}
+    }
+    @($nested)+@('{"type":"item.completed","item":{"type":"error","type":"turn.completed"}}')|Set-Content -LiteralPath "$usageFixture.jsonl"
+    if(!(Get-KnowledgeUsage $usageFixture).complete){throw 'Irrelevant nested duplicate was treated as a measurement failure'}
+    $nested|Set-Content -LiteralPath "$usageFixture.jsonl"
+    'incomplete'|Set-Content -LiteralPath "$usageFixture.jsonl.incomplete"
+    if((Get-KnowledgeUsage $usageFixture).complete){throw 'Capture marked incomplete was certified'}
+
     $baseline.deliveryConfirmed=$true;$pilot.deliveryConfirmed=$true
     Complete-KnowledgeTrial $baseline @() 'REPAIR' $dummy
     Complete-KnowledgeTrial $pilot $body.feedback 'REPAIR' $dummy
