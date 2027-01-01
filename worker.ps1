@@ -328,6 +328,13 @@ function Invoke-Review {
     $sha = $pr.headRefOid
     $baseRef = $pr.baseRefName
     $reviewTree = Join-Path $runDir 'review-tree'
+    # Verify an external candidate from the target's own pull ref before any
+    # checkout. Review remains read-only, not an authorization to merge it.
+    if($pr.isCrossRepository -and ($pr.url -cne "https://github.com/$repo/pull/$($pr.number)" -or
+        !(Test-TargetPullHead $repo $pr.number $sha))){
+        Request-Human 'Fork pull ref could not be verified; no independent review started.'
+        return
+    }
     $null = Invoke-GuardedCheckoutGit $local @('fetch','--no-tags','--no-recurse-submodules','--no-write-fetch-head','origin',"refs/pull/$($pr.number)/head","refs/heads/${baseRef}:refs/remotes/origin/$baseRef")
     $reviewBase = Invoke-GuardedCheckoutGit $local @('rev-parse',"refs/remotes/origin/$baseRef")
     $targetBase = if ($pr -is [System.Collections.IDictionary]) { $pr['baseRefOid'] } elseif ($pr.PSObject.Properties['baseRefOid']) { $pr.baseRefOid }
@@ -354,13 +361,14 @@ Follow with a concise public Markdown review including evidence, file locations 
             $measurement=Read-HybridRecord "measurement-$sha"
             $text+=[Environment]::NewLine+(Get-RepositoryMeasurementReviewPrompt $measurement $repo $reviewBase $sha)
         }catch{Write-Warning 'Advisory measurement unavailable; review continues.'}
-        if ($AllowHybridReview) {
+        if ($AllowHybridReview -and !$pr.isCrossRepository) {
             Invoke-HybridReview $text $sha $reviewBase -CloudOnly -DiffBase $mergeBase
             return
         }
-        $checks=Get-ExactReviewChecks $sha $reviewBase -ReadOnly
-        if($checks.State -ceq 'stale'){Requeue-StaleReview $checks.Current $sha $reviewBase;return}
-        $text += [Environment]::NewLine+"Current required checks: $($checks.Required). All checks: $($checks.All). Exact CI evidence: $($checks.State). $($pr.url)/checks"
+        $snapshot=Get-ReviewCiEvidenceSnapshot $sha $reviewBase -ReadOnly
+        if($snapshot.State -ceq 'stale'){Requeue-StaleReview $snapshot.Current $sha $reviewBase;return}
+        $checks=$snapshot.Checks
+        $text += [Environment]::NewLine+$snapshot.Text
         $reviewPhaseTrial=$null
         $reviewPromptEvidence=$null
         try{
