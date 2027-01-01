@@ -383,6 +383,12 @@ function Invoke-HybridAutoMerge([string]$Sha,[string]$BaseSha,[switch]$Wait) {
                     $merged=Get-HybridPR
                     if($merged.state -ne 'MERGED'){Request-Human "Merge was not confirmed for $($pr.url). Check GitHub before retrying.";return}
                     Write-Host "Merged $($pr.url) at independently reviewed head $Sha."
+                    # A confirmed merge can advance the base of other PRs even
+                    # when this dispatcher's current queue is empty.
+                    if($merged.number -eq $pr.number -and $merged.url -ceq $pr.url -and $merged.headRefOid -ceq $Sha){
+                        try{Set-Content -LiteralPath (Join-Path $runDir 'pipeline-next') 'post-merge-rescan' -ErrorAction Stop}
+                        catch{Write-Warning 'Merge confirmed; immediate dispatcher rescan marker could not be saved.'}
+                    }
                     return
                 }
             } catch {

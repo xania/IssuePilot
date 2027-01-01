@@ -537,7 +537,8 @@ try {
     Invoke-HybridReview ("Review fixture." + [Environment]::NewLine + (Get-CodingStandards)) 'head' 'base' -CloudOnly
     if($merges -or $disposition -ne 'technical-retry'){throw 'Malformed critical follow-up did not fail technically'}
     Reset-Test 'review-pass';Invoke-HybridReview ("Review this fixture." + [Environment]::NewLine + (Get-CodingStandards)) 'head' 'base'
-    if ($merges -ne 1 -or $prState -ne 'MERGED') {throw 'Verified approved review did not merge exact head'}
+    if ($merges -ne 1 -or $prState -ne 'MERGED' -or
+        (Get-Content -LiteralPath (Join-Path $runDir 'pipeline-next')) -cne 'post-merge-rescan'){throw 'Verified exact merge did not request immediate repository rescan'}
     foreach ($race in 'advanced-base','advanced-head') {
         Reset-Test $race
         Invoke-HybridReview ("Review this fixture." + [Environment]::NewLine + (Get-CodingStandards)) 'head' 'base' -CloudOnly
