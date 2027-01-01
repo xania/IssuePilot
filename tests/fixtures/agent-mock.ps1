@@ -56,16 +56,17 @@ if ($id -eq '46') {
 if ($id -eq '45') {
     if($prompt -notmatch 'KNOWLEDGE_OBSERVATIONS_JSON'){throw 'Normal phase did not request advisory observations.'}
     $observation='KNOWLEDGE_OBSERVATIONS_JSON: [{"kind":"observation","context":"Preserve fixture isolation.","approach":"Inspect source","outcome":"Observed","alternative":"","paths":["src/a.ps1"]}]'
-    $summary='PHASE_SUMMARY_JSON: {"approach":"Update the isolated fixture.","decisions":"Keep the fixture local.","contractImpact":"Preserve fixture isolation.","openQuestions":""}'
+    $summary='IMPLEMENTATION_HANDOVER_JSON: {"summary":"Fixture change.","next":"Review evidence.","review":{"assumptions":"Existing contract.","decisions":"Reuse existing helper.","changes":"Preserve fixture isolation.","verification":"Fixture checks.","failedAttempts":"None reported.","risks":"Independent isolation check."}}'
     if($args -contains 'read-only'){
         'review'|Add-Content "$env:FIXTURE/codex45"
-        if($prompt -match 'Prior implementation attempt' -or $prompt -notmatch 'Update the isolated fixture'){throw 'Reviewer did not receive only the exact phase summary'}
+        if($prompt -match 'Prior implementation attempt' -or $prompt -notmatch 'Existing contract'){throw 'Reviewer did not receive only the exact phase summary'}
+        if($prompt -notmatch 'Independent isolation check' -or $prompt -notmatch 'not redo the entire repository analysis'){throw 'Missing focused six-field review brief'}
         if($prompt -notmatch 'Preserve fixture isolation'){throw 'Implementation handover not received in review'}
         if(Test-Path "$env:FIXTURE/correct45"){
             if($prompt -notmatch 'corrected-pending-verification'){throw 'Stable corrected finding missing from next review'}
-            'APPROVED','Exact updated candidate inspected.','PHASE_FINDINGS_JSON: [{"key":"fixture-isolation","path":"src/a.ps1","description":"Fix private fixture contract.","severity":"blocking","state":"verified-closed"}]'|Set-Content $file
+            'APPROVED','Exact updated candidate inspected.','PHASE_FINDINGS_JSON: {"findings":[{"key":"fixture-isolation","path":"src/a.ps1","description":"Fix private fixture contract.","severity":"blocking","state":"verified-closed"}],"omitted":0}'|Set-Content $file
         }else{
-            'CHANGES_REQUESTED','Fix private fixture contract.','PHASE_FINDINGS_JSON: [{"key":"fixture-isolation","path":"src/a.ps1","description":"Fix private fixture contract.","severity":"blocking","state":"open"}]'|Set-Content $file
+            'CHANGES_REQUESTED','Fix private fixture contract.','PHASE_FINDINGS_JSON: {"findings":[{"key":"fixture-isolation","path":"src/a.ps1","description":"Fix private fixture contract.","severity":"blocking","state":"open","origin":"independent"}],"omitted":0}'|Set-Content $file
             'requested'|Set-Content "$env:FIXTURE/correct45"
         }
     }else{
