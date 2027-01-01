@@ -443,14 +443,16 @@ try {
     if ((Test-JobUsesPaidModel $kind $selectedProvider $pendingPaidRecovery) -and (Get-BlockingUsagePause)) { throw (New-UsagePauseError) }
     if ((Test-ImplementationKind $kind) -or (Test-CloudTriageKind $kind)) {
         if ((Test-CloudTriageKind $kind) -and ($MaxTriageAgents -notin 1..5)) { throw 'Invalid triage capacity.' }
-        while (!$workflowSlot) {
-            Test-Cancellation
-            if(Test-CloudTriageKind $kind) {
-                foreach($slot in 1..$MaxTriageAgents) { $workflowSlot=Enter-Lock "triage-agent-$slot"; if($workflowSlot){break} }
-            } else { $workflowSlot=Enter-Lock 'implementation-agent' }
-            if(!$workflowSlot){ Set-RunStage "waiting for $kind capacity"; Start-Sleep -Milliseconds 250 }
+        Test-Cancellation
+        $workflowSlot=Get-AvailableWorkflowSlot $kind $MaxTriageAgents
+        if(!$workflowSlot){
+            # Do not keep a stale priority selection while another dispatcher
+            # owns the machine-wide slot; return to the freshly sorted queue.
+            Set-RunStage "deferred $kind capacity"
+            Set-Content -LiteralPath (Join-Path $runDir 'pipeline-next') 'rescan'
+            return
         }
-        # Other actors can change the issue while this worker waits. Recheck before claiming.
+        # Other actors can change the issue before capacity is acquired. Recheck before claiming.
         $issue=Invoke-Checked gh @('api',"repos/$repo/issues/$n") | ConvertFrom-Json
         $freshKind=Get-JobKind $issue $repo
         $freshPriority=Get-IssuePriority @($issue.labels | ForEach-Object name)

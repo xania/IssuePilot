@@ -260,6 +260,24 @@ function Test-IssueClaimed([string]$Key,[string]$LockDirectory) {
         throw
     }
 }
+function Get-GlobalWorkflowDeferral([string]$Kind,[int]$MaxTriageAgents,[string]$LockDirectory) {
+    # Read-only observation, not a reservation. Workers still atomically acquire
+    # the real slot; a race returns work to selection without holding an issue.
+    if(Test-ImplementationKind $Kind){
+        if(Test-IssueClaimed 'implementation-agent' $LockDirectory){return 'machine-wide implementation capacity occupied'}
+    }elseif(Test-CloudTriageKind $Kind){
+        $available=@(1..$MaxTriageAgents | Where-Object {!(Test-IssueClaimed "triage-agent-$_" $LockDirectory)})
+        if(!$available.Count){return 'machine-wide triage capacity occupied'}
+    }
+}
+function Get-AvailableWorkflowSlot([string]$Kind,[int]$MaxTriageAgents) {
+    if(Test-CloudTriageKind $Kind){
+        foreach($slot in 1..$MaxTriageAgents){
+            $handle=Enter-Lock "triage-agent-$slot"
+            if($handle){return $handle}
+        }
+    }elseif(Test-ImplementationKind $Kind){return (Enter-Lock 'implementation-agent')}
+}
 function Enter-Lock($Key) {
     try { return [IO.File]::Open((Join-Path $locks "$Key.lock"),'OpenOrCreate','ReadWrite','None') }
     catch [IO.IOException] {

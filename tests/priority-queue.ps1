@@ -5,7 +5,7 @@ Set-StrictMode -Version Latest
 $sources = @{
     'common.ps1' = @('Assert-Repository','Get-Key','Get-IssuePriority','Get-PhaseRank','Get-IssuePriorityRank','Sort-IssueQueue',
         'Test-JobMode','Test-ImplementationKind','Test-CloudTriageKind','Test-JobCapacity',
-        'Test-JobUsesPaidModel','Test-PendingPaidRecovery','Get-StartDeferral')
+        'Test-JobUsesPaidModel','Test-PendingPaidRecovery','Get-StartDeferral','Get-GlobalWorkflowDeferral','Get-AvailableWorkflowSlot','Enter-Lock')
     'implement.ps1' = @('Find-FollowOnIssues','Get-Queue')
 }
 foreach ($source in $sources.Keys) {
@@ -143,6 +143,29 @@ if ((Get-StartDeferral $normal $highTriage Codex 1 1 $false $true $false 'high')
 $fixtureDir=Join-Path ([IO.Path]::GetTempPath()) ('issuepilot-priority-recovery-'+[guid]::NewGuid().ToString('N'))
 $null=New-Item -ItemType Directory $fixtureDir
 try {
+    # Simulate another dispatcher holding the machine-wide implementation slot.
+    # The worker must immediately return unstarted; newly discovered high
+    # priority work wins the next selection, not the previous waiting worker.
+    $locks=$fixtureDir
+    $held=[IO.File]::Open((Join-Path $locks 'implementation-agent.lock'),'OpenOrCreate','ReadWrite','None')
+    try {
+        $watch=[Diagnostics.Stopwatch]::StartNew()
+        if(Get-AvailableWorkflowSlot 'implement' 1){throw 'Capacity-busy work acquired a slot'}
+        if($watch.Elapsed.TotalSeconds -gt 2){throw 'Capacity-busy worker waited instead of returning'}
+        # Use actual lock observation, not the earlier issue-claim mock.
+        $ast=[Management.Automation.Language.Parser]::ParseFile("$PSScriptRoot/../common.ps1",[ref]$null,[ref]$null)
+        $definition=$ast.Find({param($node)$node -is [Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -eq 'Test-IssueClaimed'},$true)
+        . ([scriptblock]::Create($definition.Extent.Text))
+        if((Get-GlobalWorkflowDeferral 'implement' 1 $locks) -cne 'machine-wide implementation capacity occupied'){throw 'External capacity was not observed'}
+        $newHigh=New-Issue 'fixture/beta' 99 'implement' @('priority-high')
+        $newCandidate=[pscustomobject]@{Key='fixture!beta!99';Repo='fixture/beta';Number=99;Kind='implement';Priority='high';Created=$newHigh.created_at}
+        $pendingLow=[pscustomobject]@{Key='fixture!alpha!4';Repo='fixture/alpha';Number=4;Kind='implement';Priority='low';Created=[datetime]::new(2026,1,1)}
+    }finally{$held.Dispose()}
+    $next=@(Sort-IssueQueue @($pendingLow,$newCandidate))
+    if($next[0].Number -ne 99 -or (Get-GlobalWorkflowDeferral $next[0].Kind 1 $locks)){throw 'New high-priority work did not regain first free slot'}
+    $chosen=Get-AvailableWorkflowSlot $next[0].Kind 1
+    if(!$chosen){throw 'Free capacity was not available to new high-priority work'}
+    $chosen.Dispose()
     $recoveryKey='fixture!alpha!1'
     'pending'|Set-Content (Join-Path $fixtureDir "$recoveryKey.cloud-fallback")
     $paidRecovery=Test-PendingPaidRecovery 'recover' 'Ollama' $true $fixtureDir $recoveryKey
@@ -155,5 +178,5 @@ try {
     }
     '{"state":"pending"}'|Set-Content (Join-Path $fixtureDir "$recoveryKey.correction.json")
     if (Test-PendingPaidRecovery 'recover' 'Ollama' $true $fixtureDir $recoveryKey) {throw 'Local correction was misclassified as paid recovery'}
-} finally { Remove-Item -LiteralPath (Join-Path $fixtureDir "$recoveryKey.cloud-fallback"),(Join-Path $fixtureDir "$recoveryKey.correction.json") -ErrorAction SilentlyContinue; Remove-Item -LiteralPath $fixtureDir -ErrorAction SilentlyContinue }
+} finally { Remove-Item -LiteralPath (Join-Path $fixtureDir "$recoveryKey.cloud-fallback"),(Join-Path $fixtureDir "$recoveryKey.correction.json") -ErrorAction SilentlyContinue; Remove-Item -LiteralPath (Join-Path $fixtureDir 'implementation-agent.lock') -ErrorAction SilentlyContinue; Remove-Item -LiteralPath $fixtureDir -ErrorAction SilentlyContinue }
 'PASS: issue priority across scopes and phases, scheduler gates, capacity and quota deferrals'

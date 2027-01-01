@@ -140,6 +140,7 @@ $active = @{}
 $queue = [Collections.Generic.Queue[object]]::new()
 $completed = $failed = $signals = 0
 $nextScan = [datetime]::MinValue
+$scanNotBefore = [datetime]::MinValue
 $refresh = [datetime]::MinValue
 $deferred = $false
 $followOn = @()
@@ -205,7 +206,7 @@ try {
             Write-Host 'Codex quota pause elapsed; resuming pending work.'
             $lastPause = $null
         }
-        if (!$signals -and ((!$pauseAllModelWork -and ($deferred -or [datetime]::UtcNow -ge $nextScan)) -or
+        if (!$signals -and [datetime]::UtcNow -ge $scanNotBefore -and ((!$pauseAllModelWork -and ($deferred -or [datetime]::UtcNow -ge $nextScan)) -or
             ($pauseAllModelWork -and $allowAutoMerge -and [datetime]::UtcNow -ge $nextScan))) {
             try {
                 $candidates = @(Get-Queue $followOn)
@@ -220,11 +221,28 @@ try {
                         Write-Host "Deferred $($candidate.Repo)#$($candidate.Number) priority=$($candidate.Priority) phase=$phase | $($candidate.Reason)"
                     }
                 }
+                $previewActive=@()
+                $previewHighWaiting=$false
+                $previewDiagnosisWaiting=''
+                $previewGlobalDeferrals=@{}
                 foreach ($item in $items) {
                     if ($pauseAllModelWork -and (Test-JobUsesPaidModel $item.Kind $selectedProvider $item.PendingCloudFallback)) { continue }
-                    if ($previewPause -and (Test-JobUsesPaidModel $item.Kind $selectedProvider $item.PendingCloudFallback)) {
-                        Write-Host "Deferred $($item.Repo)#$($item.Number) priority=$($item.Priority) phase=$($item.Kind) | Codex quota paused"
-                        continue
+                    if($DryRun){
+                        $previewReason=Get-StartDeferral $item $previewActive $selectedProvider $cfg.maxAgents $maxTriageAgents ([bool]$previewPause) $previewHighWaiting $allowCloudFallback $previewDiagnosisWaiting
+                        if(!$previewReason){
+                            $pool=if(Test-ImplementationKind $item.Kind){'implementation'}elseif(Test-CloudTriageKind $item.Kind){'triage'}
+                            if($pool){
+                                if(!$previewGlobalDeferrals.ContainsKey($pool)){$previewGlobalDeferrals[$pool]=Get-GlobalWorkflowDeferral $item.Kind $maxTriageAgents $locks}
+                                $previewReason=$previewGlobalDeferrals[$pool]
+                            }
+                        }
+                        if($previewReason){
+                            if($previewReason -ne 'Codex quota paused' -and $item.Priority -eq 'high' -and $item.Kind -notin 'ci-gate','closed'){$previewHighWaiting=$true}
+                            if($previewReason -eq 'same-priority diagnosis active' -and !$previewDiagnosisWaiting){$previewDiagnosisWaiting=$item.Priority}
+                            Write-Host "Deferred $($item.Repo)#$($item.Number) priority=$($item.Priority) phase=$($item.Kind) | $previewReason"
+                            continue
+                        }
+                        $previewActive+=@($item)
                     }
                     $queue.Enqueue($item)
                     Write-Host "$($item.Kind) $($item.Repo)#$($item.Number) priority=$($item.Priority) | $($item.Title)"
@@ -238,12 +256,29 @@ try {
         $highWaiting = $false
         $diagnosisWaitingPriority = ''
         $quotaPaused = [bool]$pause
-        while (!$signals -and $queue.Count -and $remaining -gt 0) {
+        $globalDeferrals=@{}
+        $selectionReady=[datetime]::UtcNow -ge $scanNotBefore
+        while ($selectionReady -and !$signals -and $queue.Count -and $remaining -gt 0) {
             $remaining--
             $item = $queue.Dequeue()
             $item.PendingCloudFallback = Test-PendingPaidRecovery $item.Kind $selectedProvider $allowCloudFallback $locks $item.Key
             $activeItems = @($active.Values | ForEach-Object Item)
             $reason = Get-StartDeferral $item $activeItems $selectedProvider $cfg.maxAgents $maxTriageAgents $quotaPaused $highWaiting $allowCloudFallback $diagnosisWaitingPriority
+            if(!$reason){
+                $pool=if(Test-ImplementationKind $item.Kind){'implementation'}elseif(Test-CloudTriageKind $item.Kind){'triage'}
+                if($pool){
+                    if(!$globalDeferrals.ContainsKey($pool)){$globalDeferrals[$pool]=Get-GlobalWorkflowDeferral $item.Kind $maxTriageAgents $locks}
+                    $reason=$globalDeferrals[$pool]
+                }
+                if($reason){
+                    # External capacity can change between scans. Never start a
+                    # waiting worker or keep an old ordering until it frees.
+                    if($item.Priority -eq 'high'){$highWaiting=$true}
+                    $deferred=$true
+                    $scanNotBefore=[datetime]::UtcNow.AddSeconds(2)
+                    continue
+                }
+            }
             if ($reason -eq 'Codex quota paused' -and $selectedProvider -eq 'Codex') { $deferred = $true; continue }
             if ($reason) {
                 if ($reason -ne 'Codex quota paused' -and $item.Priority -eq 'high' -and $item.Kind -notin 'ci-gate','closed') { $highWaiting = $true }

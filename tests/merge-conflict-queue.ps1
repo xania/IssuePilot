@@ -29,9 +29,9 @@ $output=(& "$PSScriptRoot/../implement.ps1" -ConfigPath "$dir/config.json" -Repo
 Write-Host $output
 $lines=$output -split '\r?\n'
 $conflict1=[array]::FindIndex([string[]]$lines,[Predicate[string]]{param($x)$x -match 'merge-conflict fixture/project#1\b'})
-$conflict4=[array]::FindIndex([string[]]$lines,[Predicate[string]]{param($x)$x -match 'merge-conflict fixture/project#4\b'})
-$behindUnknown=[array]::FindIndex([string[]]$lines,[Predicate[string]]{param($x)$x -match 'merge-conflict fixture/project#6\b'})
-$implementation=[array]::FindIndex([string[]]$lines,[Predicate[string]]{param($x)$x -match 'implement fixture/project#2\b'})
+$conflict4=[array]::FindIndex([string[]]$lines,[Predicate[string]]{param($x)$x -match 'Deferred fixture/project#4\b.*phase=merge-conflict.*capacity occupied'})
+$behindUnknown=[array]::FindIndex([string[]]$lines,[Predicate[string]]{param($x)$x -match 'Deferred fixture/project#6\b.*phase=merge-conflict.*capacity occupied'})
+$implementation=[array]::FindIndex([string[]]$lines,[Predicate[string]]{param($x)$x -match 'Deferred fixture/project#2\b.*phase=implement.*capacity occupied'})
 if ($conflict1 -lt 0 -or $conflict4 -lt 0 -or $implementation -lt 0 -or $conflict1 -ge $implementation -or $conflict4 -ge $implementation) { throw 'Dispatcher did not prioritize conflicts.' }
 if ($behindUnknown -lt 0 -or $behindUnknown -ge $implementation) { throw 'UNKNOWN mergeability bypassed priority branch integration.' }
 if ($output -match 'merge-conflict fixture/project#(3|5|7)\b') { throw 'Held, current, or blocked issue was queued.' }
