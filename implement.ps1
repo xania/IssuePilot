@@ -193,6 +193,12 @@ try {
             }
             Remove-Job $entry.Job
             $active.Remove($id)
+            # A completed worker frees capacity. Refresh all waiting issue labels
+            # directly before selecting again, not just the completed issue.
+            if($queue.Count -and !$signals){
+                $followOn += @($queue.ToArray())
+                $deferred=$true
+            }
         }
         $pause = if (!$DryRun -and !$signals) { Get-BlockingUsagePause }
         $pauseAllModelWork = $pause -and $selectedProvider -eq 'Codex'
@@ -224,16 +230,17 @@ try {
                 $previewActive=@()
                 $previewHighWaiting=$false
                 $previewDiagnosisWaiting=''
-                $previewGlobalDeferrals=@{}
+                $previewGlobalCapacity=@{}
                 foreach ($item in $items) {
                     if ($pauseAllModelWork -and (Test-JobUsesPaidModel $item.Kind $selectedProvider $item.PendingCloudFallback)) { continue }
                     if($DryRun){
                         $previewReason=Get-StartDeferral $item $previewActive $selectedProvider $cfg.maxAgents $maxTriageAgents ([bool]$previewPause) $previewHighWaiting $allowCloudFallback $previewDiagnosisWaiting
                         if(!$previewReason){
-                            $pool=if(Test-ImplementationKind $item.Kind){'implementation'}elseif(Test-CloudTriageKind $item.Kind){'triage'}
+                           $pool=Get-WorkflowPool $item.Kind
                             if($pool){
-                                if(!$previewGlobalDeferrals.ContainsKey($pool)){$previewGlobalDeferrals[$pool]=Get-GlobalWorkflowDeferral $item.Kind $maxTriageAgents $locks}
-                                $previewReason=$previewGlobalDeferrals[$pool]
+                                if(!$previewGlobalCapacity.ContainsKey($pool)){$previewGlobalCapacity[$pool]=Get-GlobalWorkflowCapacity $pool $maxTriageAgents $locks}
+                                if($previewGlobalCapacity[$pool] -le 0){$previewReason="machine-wide $pool capacity occupied"}
+                                else{$previewGlobalCapacity[$pool]--}
                             }
                         }
                         if($previewReason){
@@ -256,7 +263,7 @@ try {
         $highWaiting = $false
         $diagnosisWaitingPriority = ''
         $quotaPaused = [bool]$pause
-        $globalDeferrals=@{}
+        $globalCapacity=@{}
         $selectionReady=[datetime]::UtcNow -ge $scanNotBefore
         while ($selectionReady -and !$signals -and $queue.Count -and $remaining -gt 0) {
             $remaining--
@@ -265,15 +272,22 @@ try {
             $activeItems = @($active.Values | ForEach-Object Item)
             $reason = Get-StartDeferral $item $activeItems $selectedProvider $cfg.maxAgents $maxTriageAgents $quotaPaused $highWaiting $allowCloudFallback $diagnosisWaitingPriority
             if(!$reason){
-                $pool=if(Test-ImplementationKind $item.Kind){'implementation'}elseif(Test-CloudTriageKind $item.Kind){'triage'}
+                $pool=Get-WorkflowPool $item.Kind
                 if($pool){
-                    if(!$globalDeferrals.ContainsKey($pool)){$globalDeferrals[$pool]=Get-GlobalWorkflowDeferral $item.Kind $maxTriageAgents $locks}
-                    $reason=$globalDeferrals[$pool]
+                    if(!$globalCapacity.ContainsKey($pool)){
+                        # Admit workers in sorted order. Do not start a later
+                        # candidate until the earlier worker owns its slot or returns.
+                        $starting=@($active.Values|Where-Object {(Get-WorkflowPool $_.Item.Kind) -eq $pool -and !(Test-Path -LiteralPath (Join-Path $_.Dir 'workflow-slot-acquired'))}).Count
+                        $globalCapacity[$pool]=if($starting){0}else{Get-GlobalWorkflowCapacity $pool $maxTriageAgents $locks}
+                    }
+                    if($globalCapacity[$pool] -le 0){$reason="machine-wide $pool capacity occupied"}
+                    else{$globalCapacity[$pool]=0}
                 }
                 if($reason){
                     # External capacity can change between scans. Never start a
                     # waiting worker or keep an old ordering until it frees.
                     if($item.Priority -eq 'high'){$highWaiting=$true}
+                    $followOn += @($item)+@($queue.ToArray())
                     $deferred=$true
                     $scanNotBefore=[datetime]::UtcNow.AddSeconds(2)
                     continue

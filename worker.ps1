@@ -452,6 +452,7 @@ try {
             Set-Content -LiteralPath (Join-Path $runDir 'pipeline-next') 'rescan'
             return
         }
+        Set-Content -LiteralPath (Join-Path $runDir 'workflow-slot-acquired') 'acquired'
         # Other actors can change the issue before capacity is acquired. Recheck before claiming.
         $issue=Invoke-Checked gh @('api',"repos/$repo/issues/$n") | ConvertFrom-Json
         $freshKind=Get-JobKind $issue $repo

@@ -5,7 +5,7 @@ Set-StrictMode -Version Latest
 $sources = @{
     'common.ps1' = @('Assert-Repository','Get-Key','Get-IssuePriority','Get-PhaseRank','Get-IssuePriorityRank','Sort-IssueQueue',
         'Test-JobMode','Test-ImplementationKind','Test-CloudTriageKind','Test-JobCapacity',
-        'Test-JobUsesPaidModel','Test-PendingPaidRecovery','Get-StartDeferral','Get-GlobalWorkflowDeferral','Get-AvailableWorkflowSlot','Enter-Lock')
+        'Test-JobUsesPaidModel','Test-PendingPaidRecovery','Get-StartDeferral','Get-WorkflowPool','Get-GlobalWorkflowCapacity','Get-GlobalWorkflowDeferral','Get-AvailableWorkflowSlot','Enter-Lock')
     'implement.ps1' = @('Find-FollowOnIssues','Get-Queue')
 }
 foreach ($source in $sources.Keys) {
@@ -166,6 +166,14 @@ try {
     $chosen=Get-AvailableWorkflowSlot $next[0].Kind 1
     if(!$chosen){throw 'Free capacity was not available to new high-priority work'}
     $chosen.Dispose()
+    $triage1=Enter-Lock 'triage-agent-1'
+    $triage2=Enter-Lock 'triage-agent-2'
+    try {
+        if((Get-GlobalWorkflowCapacity 'triage' 3 $locks) -ne 1){throw 'Partial external occupancy ignored'}
+        $slot=Get-AvailableWorkflowSlot 'cloud-review' 3
+        if(!$slot){throw 'Last shared slot not available'}
+        try {if((Get-GlobalWorkflowCapacity 'triage' 3 $locks) -ne 0){throw 'Last shared slot double counted'}}finally{$slot.Dispose()}
+    }finally{$triage1.Dispose();$triage2.Dispose()}
     $recoveryKey='fixture!alpha!1'
     'pending'|Set-Content (Join-Path $fixtureDir "$recoveryKey.cloud-fallback")
     $paidRecovery=Test-PendingPaidRecovery 'recover' 'Ollama' $true $fixtureDir $recoveryKey
@@ -178,5 +186,85 @@ try {
     }
     '{"state":"pending"}'|Set-Content (Join-Path $fixtureDir "$recoveryKey.correction.json")
     if (Test-PendingPaidRecovery 'recover' 'Ollama' $true $fixtureDir $recoveryKey) {throw 'Local correction was misclassified as paid recovery'}
-} finally { Remove-Item -LiteralPath (Join-Path $fixtureDir "$recoveryKey.cloud-fallback"),(Join-Path $fixtureDir "$recoveryKey.correction.json") -ErrorAction SilentlyContinue; Remove-Item -LiteralPath (Join-Path $fixtureDir 'implementation-agent.lock') -ErrorAction SilentlyContinue; Remove-Item -LiteralPath $fixtureDir -ErrorAction SilentlyContinue }
+} finally { Remove-Item -LiteralPath (Join-Path $fixtureDir "$recoveryKey.cloud-fallback"),(Join-Path $fixtureDir "$recoveryKey.correction.json") -ErrorAction SilentlyContinue; Remove-Item -LiteralPath (Join-Path $fixtureDir 'implementation-agent.lock'),(Join-Path $fixtureDir 'triage-agent-1.lock'),(Join-Path $fixtureDir 'triage-agent-2.lock'),(Join-Path $fixtureDir 'triage-agent-3.lock') -ErrorAction SilentlyContinue; Remove-Item -LiteralPath $fixtureDir -ErrorAction SilentlyContinue }
 'PASS: issue priority across scopes and phases, scheduler gates, capacity and quota deferrals'
+
+# Real dispatcher loop with only external issue/model boundaries replaced.
+$fixtureRoot=Join-Path ([IO.Path]::GetTempPath()) ('issuepilot-priority-dispatcher-'+[guid]::NewGuid().ToString('N'))
+$null=New-Item -ItemType Directory $fixtureRoot
+$previousFixture=$env:PRIORITY_DISPATCHER_FIXTURE
+$env:PRIORITY_DISPATCHER_FIXTURE=$fixtureRoot
+try {
+    $fixtureScripts=(New-Item -ItemType Directory "$fixtureRoot/scripts").FullName
+    Copy-Item "$PSScriptRoot/../*.ps1","$PSScriptRoot/../coding-standards.json" $fixtureScripts
+    $commonFile="$fixtureScripts/common.ps1"
+    $commonText=Get-Content -LiteralPath $commonFile -Raw
+    $appData='([Environment]::GetFolderPath(''LocalApplicationData''))'
+    if(!$commonText.Contains($appData)){throw 'Unable to isolate fixture locks'}
+    $commonText.Replace($appData,'(Join-Path $env:PRIORITY_DISPATCHER_FIXTURE appdata)')|Set-Content -LiteralPath $commonFile
+    @'
+function Assert-LocalSandboxReady { param([switch]$IncludeCodex) }
+function Get-BlockingUsagePause { return $null }
+function Read-UsagePause { return $null }
+function Test-Blocked { return $false }
+function Get-JobKind($Item,$Name) { if($Item.state -eq 'open'){return $Item.fixtureKind} }
+function Get-PriorityFixtureIssue([int]$Number,[switch]$Direct) {
+    $dir=$env:PRIORITY_DISPATCHER_FIXTURE
+    $phase=if($Number -in 4,5){'cloud-review'}else{'implement'}
+    # Search intentionally lags the directly observed owner promotion.
+    $label=if($Number -in 1,4 -or ($Direct -and $Number -eq 3 -and (Test-Path (Join-Path $dir 'promoted')))){'priority-high'}elseif($Number -eq 3){'priority-low'}else{'normal'}
+    $status=if(Test-Path (Join-Path $dir "done-$Number")){'closed'}else{'open'}
+    [pscustomobject]@{repository_url='https://api.github.com/repos/fixture/project';number=$Number;title="Job $Number";body='Fixture';state=$status;labels=@([pscustomobject]@{name=$label});created_at=[datetime]::new(2026,1,1).AddDays($Number);fixtureKind=$phase}
+}
+function Invoke-Checked([string]$File,[string[]]$Arguments) {
+    if($File -ne 'gh'){throw 'Unexpected fixture external command'}
+    if($Arguments[1] -match '^repos/fixture/project/issues/(\d+)$'){return (Get-PriorityFixtureIssue ([int]$Matches[1]) -Direct | ConvertTo-Json -Depth 5 -Compress)}
+    if($Arguments -contains 'search/issues'){
+        $numbers=if(Test-Path (Join-Path $env:PRIORITY_DISPATCHER_FIXTURE 'dryrun')){4,5}else{1,2,3}
+        $items=@($numbers|ForEach-Object {Get-PriorityFixtureIssue $_}|Where-Object state -eq 'open')
+        return (ConvertTo-Json -InputObject @(@{items=$items;incomplete_results=$false;total_count=$items.Count}) -Depth 6 -Compress)
+    }
+    throw "Unexpected GitHub fixture call: $Arguments"
+}
+'@ | Add-Content -LiteralPath $commonFile
+    # The worker fixture emulates successful completion and owner promotion.
+    @'
+param($ConfigPath,$Repo,$Number,$Checkout,$RunDir)
+$dir=$env:PRIORITY_DISPATCHER_FIXTURE
+$null=New-Item -ItemType Directory $RunDir -Force
+$slot=$null
+try {
+    if($Number -in 4,5){
+        if($Number -eq 4){Start-Sleep -Milliseconds 700}
+        $slot=[IO.File]::Open((Join-Path $dir 'appdata/IssuePilot/locks/triage-agent-3.lock'),'OpenOrCreate','ReadWrite','None')
+        'acquired'|Set-Content -LiteralPath (Join-Path $RunDir 'workflow-slot-acquired')
+    }
+    $Number|Add-Content -LiteralPath (Join-Path $dir 'started-order')
+    if($Number -eq 1){'high'|Set-Content -LiteralPath (Join-Path $dir 'promoted')}
+    if($slot){Start-Sleep -Milliseconds 400}
+    'done'|Set-Content -LiteralPath (Join-Path $dir "done-$Number")
+}finally{if($slot){$slot.Dispose()}}
+'@ | Set-Content -LiteralPath "$fixtureScripts/worker.ps1"
+    $config=Get-Content "$PSScriptRoot/../implement.example.json" -Raw|ConvertFrom-Json
+    $config.provider='Codex';$config.cloneRoot="$fixtureRoot/clones";$config.stateDirectory="$fixtureRoot/state";$config.owners=@('fixture');$config.maxAgents=1;$config.maxTriageAgents=3
+    $config.hybridReview=$true;$config.errorTriage=$true;$config.autoMerge=$false
+    $config|ConvertTo-Json -Depth 8|Set-Content -LiteralPath "$fixtureRoot/config.json"
+    $fixtureLocks=Join-Path $fixtureRoot 'appdata/IssuePilot/locks'
+    $null=New-Item -ItemType Directory $fixtureLocks -Force
+    $slot1=[IO.File]::Open((Join-Path $fixtureLocks 'triage-agent-1.lock'),'OpenOrCreate','ReadWrite','None')
+    $slot2=[IO.File]::Open((Join-Path $fixtureLocks 'triage-agent-2.lock'),'OpenOrCreate','ReadWrite','None')
+    try {
+        'yes'|Set-Content -LiteralPath "$fixtureRoot/dryrun"
+        $preview=(& "$fixtureScripts/implement.ps1" -Repo fixture/project -ConfigPath "$fixtureRoot/config.json" -Mode Pipeline -DryRun 6>&1|Out-String)
+        if($preview -notmatch '(?m)^cloud-review fixture/project#4\b' -or $preview -notmatch 'Deferred fixture/project#5\b.*machine-wide triage capacity occupied' -or $preview -match '(?m)^cloud-review fixture/project#5\b'){throw "Partial shared capacity dry run failed: $preview"}
+        & "$fixtureScripts/implement.ps1" -Repo fixture/project -ConfigPath "$fixtureRoot/config.json" -Mode Pipeline
+        if(((Get-Content -LiteralPath "$fixtureRoot/started-order") -join ',') -cne '4,5'){throw 'Lower priority review raced for the final shared slot'}
+        Remove-Item -LiteralPath "$fixtureRoot/started-order"
+    }finally{$slot1.Dispose();$slot2.Dispose();Remove-Item -LiteralPath "$fixtureRoot/dryrun"}
+    & "$fixtureScripts/implement.ps1" -Repo fixture/project -ConfigPath "$fixtureRoot/config.json" -Mode Implement
+    if(((Get-Content -LiteralPath "$fixtureRoot/started-order") -join ',') -cne '1,3,2'){throw 'Dispatcher did not refresh and prioritize newly promoted waiting issue'}
+    'PASS: real dispatcher partial shared slot dry run and direct refresh of promoted queued issue'
+}finally{
+    $env:PRIORITY_DISPATCHER_FIXTURE=$previousFixture
+    if((Resolve-Path -LiteralPath $fixtureRoot).Path -eq $fixtureRoot -and $fixtureRoot.StartsWith((Join-Path ([IO.Path]::GetTempPath()) 'issuepilot-priority-dispatcher-'))){Remove-Item -LiteralPath $fixtureRoot -Recurse -Force}
+}

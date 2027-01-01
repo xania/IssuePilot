@@ -260,15 +260,21 @@ function Test-IssueClaimed([string]$Key,[string]$LockDirectory) {
         throw
     }
 }
-function Get-GlobalWorkflowDeferral([string]$Kind,[int]$MaxTriageAgents,[string]$LockDirectory) {
-    # Read-only observation, not a reservation. Workers still atomically acquire
-    # the real slot; a race returns work to selection without holding an issue.
-    if(Test-ImplementationKind $Kind){
-        if(Test-IssueClaimed 'implementation-agent' $LockDirectory){return 'machine-wide implementation capacity occupied'}
-    }elseif(Test-CloudTriageKind $Kind){
-        $available=@(1..$MaxTriageAgents | Where-Object {!(Test-IssueClaimed "triage-agent-$_" $LockDirectory)})
-        if(!$available.Count){return 'machine-wide triage capacity occupied'}
+function Get-WorkflowPool([string]$Kind) {
+    if(Test-ImplementationKind $Kind){return 'implementation'}
+    if(Test-CloudTriageKind $Kind){return 'triage'}
+}
+function Get-GlobalWorkflowCapacity([string]$Pool,[int]$MaxTriageAgents,[string]$LockDirectory) {
+    # Read-only observation; workers still acquire the actual lock atomically.
+    if($Pool -eq 'implementation'){return [int](!(Test-IssueClaimed 'implementation-agent' $LockDirectory))}
+    if($Pool -eq 'triage' -and $MaxTriageAgents -gt 0){
+        return @(1..$MaxTriageAgents | Where-Object {!(Test-IssueClaimed "triage-agent-$_" $LockDirectory)}).Count
     }
+    return 0
+}
+function Get-GlobalWorkflowDeferral([string]$Kind,[int]$MaxTriageAgents,[string]$LockDirectory) {
+    $pool=Get-WorkflowPool $Kind
+    if($pool -and (Get-GlobalWorkflowCapacity $pool $MaxTriageAgents $LockDirectory) -le 0){return "machine-wide $pool capacity occupied"}
 }
 function Get-AvailableWorkflowSlot([string]$Kind,[int]$MaxTriageAgents) {
     if(Test-CloudTriageKind $Kind){
