@@ -1,6 +1,43 @@
 # Dispatcher orchestration: execution persistence is separate from GitHub
 # discovery/verification and model invocation. This pilot records actual
 # dispatch attempts without replacing the existing mandatory worker gates.
+function Inspect-ActiveIssueHeartbeat($Entry,[string]$Key,[string]$LockDirectory,[datetimeoffset]$Now=[datetimeoffset]::UtcNow) {
+    # Observation only: the worker issue lock and normal job completion /
+    # abandoned claim gates remain the only route to recovery.
+    if($Entry.ContainsKey('HeartbeatCheckAfter') -and $Now -lt $Entry.HeartbeatCheckAfter){return}
+    $Entry.HeartbeatCheckAfter=$Now.AddSeconds(30)
+    $path=Join-Path $LockDirectory "$Key.agent"
+    $markerId='unavailable'
+    try{
+        $owner=$null
+        $present=Test-Path -LiteralPath $path
+        if($present){
+            $file=Get-Item -LiteralPath $path -ErrorAction Stop
+            if($file.Attributes -band [IO.FileAttributes]::ReparsePoint -or $file.Length -gt 4096){throw 'Agent marker unavailable.'}
+            $owner=Get-Content -LiteralPath $path -Raw|ConvertFrom-Json -ErrorAction Stop
+            $Entry.HeartbeatObserved=$owner
+        }elseif($Entry.ContainsKey('HeartbeatObserved')){
+            $owner=$Entry.HeartbeatObserved
+        }
+        # Preparation/verification without an agent has no heartbeat to miss.
+        if(!$owner -or !$owner.PSObject.Properties['lastHeartbeatAt']){return}
+        $markerId=if($owner.PSObject.Properties['agentId']){[string]$owner.agentId}else{"$($owner.pid):$($owner.started)"}
+        if(($Now-(Get-RecordedHeartbeatTime $owner)).TotalSeconds -lt 180){return}
+        if($Entry.ContainsKey('HeartbeatWarned') -and $Entry.HeartbeatWarned -ceq $markerId){return}
+        $live=Test-RecordedProcessIdentity $owner
+        $held=Test-IssueClaimed $Key $LockDirectory
+        # A removed marker with a stopped agent can be normal post-model
+        # verification; do not raise a false crash warning.
+        if(!$present -and !$live){return}
+        $Entry.HeartbeatWarned=$markerId
+        Write-Warning "$Key heartbeat stale; exact agent process live=$live, worker lock held=$held. Await normal completion/reconciliation; no takeover."
+    }catch{
+        if(!$Entry.ContainsKey('HeartbeatWarned') -or $Entry.HeartbeatWarned -cne $markerId){
+            $Entry.HeartbeatWarned=$markerId
+            Write-Warning "$Key agent heartbeat or process/lock identity cannot be verified. Work remains held; no takeover."
+        }
+    }
+}
 function Publish-IssueExecutionEvent([string]$Root,$State,$Event,[string]$Actor) {
     $next=Add-IssueExecutionEvent $State $Event $Actor $State.fence
     if($next.revision -ne $State.revision){Write-IssueExecutionState $Root $next $State.revision $Actor}

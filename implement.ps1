@@ -231,7 +231,7 @@ try {
         }
         foreach ($id in @($active.Keys)) {
             $entry = $active[$id]
-            if ($entry.Job.State -in 'Running','NotStarted') { continue }
+            if ($entry.Job.State -in 'Running','NotStarted') { Inspect-ActiveIssueHeartbeat $entry $id $locks; continue }
             $attemptOutcome='completed'
             $reconsider=$false
             try {

@@ -267,7 +267,7 @@ function Move-StateFileWithRetry($Source,$Destination){
     if($quotaState.events[-1].kind -cne 'technical-deferred'){throw 'Quota deferral consumed technical retry budget'}
     # Exercise the actual marker writer and process inspector without loading
     # dispatcher config or contacting GitHub. Age is advisory, never takeover.
-    foreach($pair in @(@('worker.ps1','Write-IssueAgentHeartbeat'),@('common.ps1','Test-RecordedProcess'))){
+    foreach($pair in @(@('worker.ps1','Write-IssueAgentHeartbeat'),@('common.ps1','Test-RecordedProcessIdentity'),@('common.ps1','Get-RecordedHeartbeatTime'),@('common.ps1','Test-RecordedProcess'),@('common.ps1','Test-IssueClaimed'))){
         $tokens=$errors=$null
         $ast=[System.Management.Automation.Language.Parser]::ParseFile((Join-Path $PSScriptRoot "../$($pair[0])"),[ref]$tokens,[ref]$errors)
         if($errors.Count){throw 'Actual process helper could not be parsed'}
@@ -291,6 +291,49 @@ function Move-StateFileWithRetry($Source,$Destination){
     $record.machine='another-machine'
     $record|ConvertTo-Json -Compress|Set-Content -LiteralPath $marker
     Assert-Throws {Test-RecordedProcess $marker}
+    # Actual live child holds issue lock and publishes an intentionally stale
+    # marker. Repeated monitoring must warn once, never modify/replace it.
+    $activeKey='active-test'
+    $activeMarker=Join-Path $root "$activeKey.agent"
+    $go=Join-Path $root 'agent-release'
+    $activeChild=Start-Job -ArgumentList $root,$activeKey,$go -ScriptBlock {
+        param($Root,$Key,$Go)
+        $lock=[IO.File]::Open((Join-Path $Root "$Key.lock"),'OpenOrCreate','ReadWrite','None')
+        try{
+            @{pid=$PID;started=(Get-Process -Id $PID).StartTime.ToUniversalTime().Ticks;machine=[Environment]::MachineName;agentId=[guid]::NewGuid().ToString('N');lastHeartbeatAt=[datetime]::UtcNow.AddMinutes(-4).ToString('o')} |
+                ConvertTo-Json -Compress|Set-Content -LiteralPath (Join-Path $Root "$Key.agent")
+            $deadline=[datetime]::UtcNow.AddSeconds(30)
+            while(!(Test-Path -LiteralPath $Go)){
+                if([datetime]::UtcNow -ge $deadline){throw 'Active child fixture timed out'}
+                Start-Sleep -Milliseconds 50
+            }
+        }finally{$lock.Dispose()}
+    }
+    try{
+        $deadline=[datetime]::UtcNow.AddSeconds(20)
+        while(!(Test-Path -LiteralPath $activeMarker)){
+            if([datetime]::UtcNow -ge $deadline){throw 'Active child did not publish marker'}
+            Start-Sleep -Milliseconds 50
+        }
+        $activeEntry=@{Job=$activeChild}
+        $now=[datetimeoffset]::UtcNow
+        $firstWarning=@(Inspect-ActiveIssueHeartbeat $activeEntry $activeKey $root $now 3>&1)
+        $repeatWarning=@(Inspect-ActiveIssueHeartbeat $activeEntry $activeKey $root ($now.AddSeconds(31)) 3>&1)
+        if($firstWarning.Count -ne 1 -or [string]$firstWarning[0] -notmatch 'live=True.*held=True.*no takeover' -or
+           $repeatWarning.Count -or $activeChild.State -ne 'Running' -or !(Test-IssueClaimed $activeKey $root)){throw 'Live stale heartbeat was not held/warned exactly once'}
+        $original=Get-Content -LiteralPath $activeMarker -Raw
+        [IO.File]::WriteAllText($go,'release')
+        $null=$activeChild|Wait-Job -Timeout 15
+        if($activeChild.State -ne 'Completed'){throw 'Active child was interrupted by observation'}
+        $null=Receive-Job $activeChild -ErrorAction Stop
+        $deadEntry=@{}
+        $deadWarning=@(Inspect-ActiveIssueHeartbeat $deadEntry $activeKey $root ($now.AddSeconds(62)) 3>&1)
+        if($deadWarning.Count -ne 1 -or [string]$deadWarning[0] -notmatch 'live=False.*held=False.*no takeover' -or
+           (Get-Content -LiteralPath $activeMarker -Raw) -cne $original){throw 'Dead marker changed during read-only observation'}
+    }finally{
+        if($activeChild.State -in 'Running','NotStarted'){[IO.File]::WriteAllText($go,'release');$null=$activeChild|Wait-Job -Timeout 10}
+        Remove-Job $activeChild -Force
+    }
     'PASS: per-issue durable events, cursor, idempotent replay, exact task identity, scope isolation and atomic revisions.'
 }finally{
     $resolved=(Resolve-Path -LiteralPath $root).Path
