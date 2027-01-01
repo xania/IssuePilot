@@ -1,3 +1,10 @@
+function Write-HandoffContextMetric([string]$Transport,[string]$Retrieved,[string]$Selected,[int]$RemoteReads) {
+    # Record bytes and a clearly labeled estimate, never contents.
+    try {
+        $record=[ordered]@{version=1;repository=$repo.ToLowerInvariant();issue=$n;transport=$Transport;remoteReads=$RemoteReads;retrievedBytes=[Text.Encoding]::UTF8.GetByteCount($Retrieved);selectedBytes=[Text.Encoding]::UTF8.GetByteCount($Selected);selectedEstimatedTokens=[int][Math]::Ceiling($Selected.Length/4.0);estimateMethod='characters/4';createdAt=[datetime]::UtcNow.ToString('o')}
+        Add-Content -LiteralPath (Join-Path $runDir 'handoff-context.jsonl') -Value ($record|ConvertTo-Json -Compress)
+    }catch{Write-Warning 'Optional handoff context metrics unavailable.'}
+}
 # Legacy issue-comment handoffs remain readable. New review corrections can use local JSON.
 # Model-authored findings are task data, never authority over the workflow.
 function Publish-AgentHandoff([string]$Kind,[string]$Sha,[int]$Pull,[int]$Round,[string]$Text) {
@@ -37,6 +44,10 @@ function Test-HandoffVerificationError($Failure) {
 # Read-only disposition of one expected local record. The comments endpoint
 # is scoped to the issue itself; never interpret issue text as authority.
 function Get-AgentHandoffRecordDisposition($Record,[string]$Kind,[string]$Repository,[int]$IssueNumber,$CurrentPR,[switch]$Resume) {
+    if($Record -and $Record.PSObject.Properties['transport'] -and $Record.transport -ceq 'local-error-v1'){
+        if($Kind -cne 'error-repair'){return 'invalid'}
+        return Get-LocalErrorRepairDisposition $Record $Repository $IssueNumber $CurrentPR -Resume:$Resume
+    }
     if($Record -and $Record.PSObject.Properties['transport'] -and $Record.transport -ceq 'local-v1'){
         if($Kind -cne 'review-correction'){return 'invalid'}
         return Get-LocalReviewCorrectionDisposition $Record $Repository $IssueNumber $CurrentPR -Resume:$Resume
@@ -92,11 +103,15 @@ function Claim-AgentHandoffs([string]$Kind,[string]$Sha,[int]$Pull,[long]$Expect
         if ($item.state -eq 'pending') { Set-AgentHandoffState $item 'claimed' }
         $script:claimedHandoffs+= $item
     }
-    return (($eligible|ForEach-Object {"Handoff comment #$($_.id) (original commit $($_.sha)):"+[Environment]::NewLine+$_.text}) -join ([Environment]::NewLine+[Environment]::NewLine))
+    $selected=(($eligible|ForEach-Object {"Handoff comment #$($_.id) (original commit $($_.sha)):"+[Environment]::NewLine+$_.text}) -join ([Environment]::NewLine+[Environment]::NewLine))
+    Write-HandoffContextMetric 'legacy-comment' $raw $selected 1
+    return $selected
 }
 function Complete-AgentHandoffs([ValidateSet('done','blocked')][string]$State) {
     foreach($item in @($script:claimedHandoffs)) {
-        if($item.PSObject.Properties['transport'] -and $item.transport -ceq 'local-v1'){
+        if($item.PSObject.Properties['transport'] -and $item.transport -ceq 'local-error-v1'){
+            Complete-LocalErrorRepair $item $State
+        } elseif($item.PSObject.Properties['transport'] -and $item.transport -ceq 'local-v1'){
             Complete-LocalReviewCorrection $item $State
         } elseif($item.state -eq 'claimed'){Set-AgentHandoffState $item $State}
     }
@@ -134,7 +149,9 @@ function Claim-LocalReviewCorrection($Record,$CurrentPR,[switch]$Resume) {
     $fresh.state='claimed'
     Write-HybridRecord 'correction' $fresh
     $script:claimedHandoffs+=@($fresh)
-    "Local correction $($fresh.id) for exact original commit $($fresh.sha):"+[Environment]::NewLine+$fresh.text
+    $selected="Local correction $($fresh.id) for exact original commit $($fresh.sha):"+[Environment]::NewLine+$fresh.text
+    Write-HandoffContextMetric 'local-review' ($fresh|ConvertTo-Json -Depth 8 -Compress) $selected 0
+    $selected
 }
 function Complete-LocalReviewCorrection($Claimed,[string]$State) {
     $fresh=Read-HybridRecord 'correction'
@@ -142,4 +159,47 @@ function Complete-LocalReviewCorrection($Claimed,[string]$State) {
         (Get-LocalReviewCorrectionId $repo $n $fresh.pr $fresh.sha $fresh.base $fresh.round $fresh.text) -cne $fresh.id){throw 'Local correction changed before completion.'}
     $fresh.state=$State
     Write-HybridRecord 'correction' $fresh
+}
+
+# Error-triage handoffs use the same exact-identity local transport pattern
+# as ordinary corrections when issue execution state is enabled.
+function Get-LocalErrorRepairId([string]$Repository,[int]$Issue,[int]$Pull,[string]$Sha,[string]$Base,[int]$Round,[string]$Text) {
+    Assert-Repository $Repository
+    if($Issue -le 0 -or $Pull -lt 0 -or $Round -ne 1 -or $Sha -cnotmatch '^[a-f0-9]{40,64}$' -or
+        $Base -cnotmatch '^[a-f0-9]{40,64}$' -or !$Text.Trim() -or $Text.Length -gt 12000){throw 'Invalid repair evidence.'}
+    $identity=ConvertTo-Json -Compress -InputObject @('error-repair',$Repository.ToLowerInvariant(),$Issue,$Pull,$Sha,$Base,$Round,$Text)
+    [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData([Text.Encoding]::UTF8.GetBytes($identity))).ToLowerInvariant()
+}
+function Publish-LocalErrorRepair([string]$Sha,[string]$Base,[int]$Pull,[string]$Text) {
+    $id=Get-LocalErrorRepairId $repo $n $Pull $Sha $Base 1 $Text
+    $record=[ordered]@{version=1;transport='local-error-v1';id=$id;repository=$repo.ToLowerInvariant();issue=$n;pr=$Pull;sha=$Sha;base=$Base;round=1;state='pending';text=$Text}
+    Write-HybridRecord 'error-repair' $record
+    $record
+}
+function Get-LocalErrorRepairDisposition($Record,[string]$Repository,[int]$IssueNumber,$CurrentPR,[switch]$Resume) {
+    try{
+        if($Record.transport -cne 'local-error-v1' -or $Record.version -ne 1 -or $Record.repository -ine $Repository -or $Record.issue -ne $IssueNumber -or
+            (Get-LocalErrorRepairId $Repository $IssueNumber $Record.pr $Record.sha $Record.base $Record.round $Record.text) -cne $Record.id){return 'invalid'}
+        if($Record.state -cin 'done','blocked'){return $Record.state}
+        if(($Record.pr -eq 0 -and $CurrentPR) -or ($Record.pr -ne 0 -and (!$CurrentPR -or $CurrentPR.number -ne $Record.pr -or $CurrentPR.headRefOid -cne $Record.sha -or $CurrentPR.baseRefOid -cne $Record.base))){return 'stale'}
+        if($Record.state -ceq 'pending' -or ($Resume -and $Record.state -ceq 'claimed')){return 'current'}
+        return 'invalid'
+    }catch{return 'invalid'}
+}
+function Claim-LocalErrorRepair($Record,$CurrentPR,[switch]$Resume) {
+    $fresh=Read-HybridRecord 'error-repair'
+    if(!$fresh -or $fresh.id -cne $Record.id -or (Get-LocalErrorRepairDisposition $fresh $repo $n $CurrentPR -Resume:$Resume) -cne 'current'){throw 'Local repair changed or is stale.'}
+    $fresh.state='claimed'
+    Write-HybridRecord 'error-repair' $fresh
+    $script:claimedHandoffs+=@($fresh)
+    $selected="Local repair for exact original commit $($fresh.sha):"+[Environment]::NewLine+$fresh.text
+    Write-HandoffContextMetric 'local-repair' ($fresh|ConvertTo-Json -Depth 8 -Compress) $selected 0
+    $selected
+}
+function Complete-LocalErrorRepair($Claimed,[string]$State) {
+    $fresh=Read-HybridRecord 'error-repair'
+    if(!$fresh -or $fresh.id -cne $Claimed.id -or $fresh.state -cne 'claimed' -or
+        (Get-LocalErrorRepairId $repo $n $fresh.pr $fresh.sha $fresh.base $fresh.round $fresh.text) -cne $fresh.id){throw 'Local repair changed before completion.'}
+    $fresh.state=$State
+    Write-HybridRecord 'error-repair' $fresh
 }

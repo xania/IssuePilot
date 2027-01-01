@@ -72,6 +72,27 @@ On compatible Windows devices, the native MXC sandbox avoids the legacy elevated
 
 Verify device and policy compatibility before switching: consult the [official Windows sandbox guide](https://learn.chatgpt.com/docs/windows/windows-sandbox). After any active IssuePilot runs have drained, run the documented no-model compatibility probe in the appropriate Codex home. MXC must support the required filesystem/network permission profiles. When explicitly configured, IssuePilot checks read-only and workspace profiles before claiming an issue, including the hosted provider if the configured fallback, review, or error triage may use it. If MXC is blocked or fails, the run stops rather than silently reverting to legacy provisioning or weaker permissions. Keep the local agent's dedicated `CODEX_HOME` and credential isolation. No changes are made to your Codex desktop settings.
 
+## Local issue execution state (filesystem pilot)
+
+Enable `executionStatePilot: true` in the trusted local configuration only after
+existing dispatcher/worker runs drain. Each repository/issue has one local JSON
+ledger under the configured state root, with task history, events, a persistent
+cursor, a compact open-task projection, and an exclusive actor claim. The
+dispatcher processes only events after that issue's cursor. It schedules scoped
+tasks while the worker receives only the selected task envelope and relevant
+handover, not other issue histories. No database is required.
+
+Issue claims use short filesystem locks, atomic replacement, revision/fence
+checks, and verified same-machine process identity for recovery. The existing
+worker issue lock and exact live eligibility checks still apply. GitHub supplies
+human issue content, explicit priority, dependency/PR/CI state and high-level
+workflow labels; machine repair/review handover details stay local when possible.
+A completed local dispatch records its observed remote milestone; this is not
+an approval or a merge receipt. Existing legacy handoff comments remain readable.
+No model receives the global dispatcher queue. Handoff metrics distinguish actual
+retrieved/selected bytes, estimated selected tokens and remote reads. The default
+remains off for controlled rollout; no safety, review or CI gate is bypassed.
+
 ## Configuration and recovery
 
 - `errorTriage: true` enables a paid, read-only Codex diagnosis of `error` issues. It emits `REPAIR` or `HUMAN_REVIEW`. A concrete repair uses the selected implementation provider, with at most one automatic repair before escalation. Diagnosis and repair keep the issue's explicit priority. The implementation agent receives one machine-marked GitHub issue comment, selected deterministically by authenticated author, issue, PR and pending flag. The original commit ID is informative only; it does not determine whether a comment is selected. The hidden marker moves pending → claimed → done after successful publish (or blocked on failure). All eligible pending comments for that issue and PR are included in ID order, subject to bounded context. The per-issue lock serializes claims on this computer; interrupted jobs can resume claimed comments. Do not run the same issue on multiple computers concurrently. Cloud review corrections use the same handoff format. Raw run logs are not transmitted by triage; only fixed diagnostic categories. `-NoCloudFallback` prevents new paid triage.

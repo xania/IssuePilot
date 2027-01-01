@@ -1,3 +1,4 @@
+param([switch]$ExecutionLedger)
 
 # Real disposable repository and actual dispatcher, with mocked GitHub and
 # model. A separate fixture process completes CI after code approval.
@@ -17,6 +18,8 @@ $s.Replace('([Environment]::GetFolderPath(''LocalApplicationData''))','(Join-Pat
 $cfg=Get-Content "$PSScriptRoot/../implement.example.json" -Raw|ConvertFrom-Json
 $cfg.provider='Codex';$cfg.owners=@('fixture');$cfg.cloneRoot="$dir/clones";$cfg.stateDirectory="$dir/state";$cfg.codex.executable="$PSScriptRoot/fixtures/agent-mock.ps1"
 $cfg.cloudFallback=$false;$cfg.hybridReview=$true;$cfg.errorTriage=$false;$cfg.autoMerge=$true
+$cfg.executionStatePilot=[bool]$ExecutionLedger
+if($ExecutionLedger){'yes'|Set-Content "$dir/expect-execution-context"}
 $cfg|ConvertTo-Json -Depth 9|Set-Content "$dir/config.json"
 function G([string[]]$Arguments){$o=& $env:REAL_GIT @Arguments;if($LASTEXITCODE){throw 'Fixture Git command failed'};return $o}
 function Assert-True($Condition,$Message){if(!$Condition){throw $Message}}
@@ -53,6 +56,14 @@ try {
         Assert-True ((@(Get-Content "$dir/codex33") -join ',') -ceq 'implementation,review') 'CI-only gate invoked another agent'
         Assert-True ((Get-Content "$dir/required33" -Tail 1) -ceq $head) 'Required CI not checked on merged head'
         Assert-True (@(G @('-C',"$dir/clones/fixture/project",'worktree','list')).Count -eq 1) 'Resumed CI-gate left a verification worktree registered in the separate repository'
+        if($ExecutionLedger){
+            $file=Join-Path $dir 'appdata/IssuePilot/issue-execution-v1/fixture!project!33.json'
+            $ledger=Get-Content -LiteralPath $file -Raw|ConvertFrom-Json
+            Assert-True (!$ledger.claim -and $ledger.cursor -eq 9 -and $ledger.tasks.Count -eq 3) 'Execution ledger missed tasks or failed to release dispatcher claim'
+            Assert-True ((@($ledger.tasks.phase) -join ',') -ceq 'implementation,review,merge') 'Wrong durable task ordering'
+            Assert-True (@($ledger.tasks|Where-Object status -ne 'completed').Count -eq 0) 'Attempt completion not persisted'
+            Assert-True ((@(Get-Content "$dir/execution-contexts") -join ',') -ceq 'implementation,review') 'Agent did not receive only the selected issue-scoped context'
+        }
         'PASS: independent review starts while CI pending; stored approval survives, status-only gate merges same head without re-review'
     } finally {Pop-Location}
 } catch {
