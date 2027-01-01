@@ -636,6 +636,16 @@ try {
             !(Test-UnchangedReviewIntegration $proofDir $newBase $newHead $secondBase $secondHead $secondTree)){throw 'Second real Git refresh lost original provenance'}
         if(Test-ReviewRetentionOrigin $proofDir ([pscustomobject]@{sha=$changedHead;base=$oldBase}) $newHead $newBase){throw 'Unrelated derived origin accepted'}
     }
+    Reset-Test 'malformed-derived-exact-approval'
+    & {
+        $exactHead='a'*40;$exactBase='b'*40
+        $pr=@{number=44;url='https://github.com/fixture/project/pull/44';headRefOid=$exactHead;baseRefName='main'}
+        Write-HybridRecord 'ci-review' @{pr=44;url=$pr.url;sha=$exactHead;base=$exactBase;verdict='APPROVED';reviewedAt='2026-12-30T08:00:00Z';retainedFrom=@{sha='invalid';base=('c'*40)}}
+        "44:$exactHead"|Set-Content -LiteralPath (Join-Path $locks "$key.approved")
+        if(Read-CiReviewApproval $key){throw 'Malformed derived receipt accepted by exact approval reader'}
+        Invoke-HybridAutoMerge $exactHead $exactBase
+        if($merges -or $disposition -cne 'human-review'){throw 'Malformed derived exact-current receipt permitted merge'}
+    }
     Reset-Test 'stale-approval'
     '44:previous-head' | Set-Content (Join-Path $locks "$key.approved")
     Invoke-HybridAutoMerge 'head' 'base'

@@ -147,9 +147,10 @@ function Test-ReviewRetentionOrigin([string]$Tree,$Origin,[string]$OldHead,[stri
     # Reconfirm ancestry and the identical raw feature delta, never trust a
     # malformed or unrelated origin merely because its hashes look plausible.
     try {
+        $originAncestry=Invoke-GuardedCheckoutGit $Tree @('merge-base','--is-ancestor',$Origin.base,$Origin.sha) -Capture
         $headAncestry=Invoke-GuardedCheckoutGit $Tree @('merge-base','--is-ancestor',$Origin.sha,$OldHead) -Capture
         $baseAncestry=Invoke-GuardedCheckoutGit $Tree @('merge-base','--is-ancestor',$Origin.base,$OldBase) -Capture
-        if($headAncestry.exitCode -ne 0 -or $baseAncestry.exitCode -ne 0){return $false}
+        if($originAncestry.exitCode -ne 0 -or $headAncestry.exitCode -ne 0 -or $baseAncestry.exitCode -ne 0){return $false}
         $original=Get-ReviewRetentionDelta $Tree $Origin.base $Origin.sha
         $current=Get-ReviewRetentionDelta $Tree $OldBase $OldHead
         return ([bool]$original -and [bool]$current -and $original -ceq $current)

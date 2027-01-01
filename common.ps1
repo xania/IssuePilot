@@ -590,6 +590,9 @@ function Read-CiReviewApproval([string]$Key) {
         $record.verdict -cne 'APPROVED' -or $record.pr -notmatch '^[1-9][0-9]*$' -or
         $record.sha -isnot [string] -or !$record.sha -or $record.base -isnot [string] -or !$record.base -or
         $record.url -isnot [string] -or !$record.url){return}
+    # Exact current-head merge gates also consume this reader directly. A
+    # malformed derived receipt is not an approval, even without a refresh.
+    if($record.PSObject.Properties['retainedFrom'] -and !(Get-ReviewApprovalOrigin $record)){return}
     return $record
 }
 function Test-CiReviewApproval($Record,$Pull) {

@@ -395,7 +395,8 @@ try {
                 (Get-Content -LiteralPath (Join-Path $runDir 'pipeline-next')) -ceq 'ci-gate') 'Second refresh lost original independent provenance or exact CI gate'
         }else{
             Assert-True ($script:status -ceq $labels.review -and $next -ceq 'review' -and
-                !(Test-Path -LiteralPath $approval) -and $record.sha -ceq $oldHead) "$case incorrectly transferred prior approval"
+                !(Test-Path -LiteralPath $approval) -and
+                $(if($case -ceq 'retain-malformed-origin'){!$record}else{$record.sha -ceq $oldHead})) "$case incorrectly transferred prior approval"
             Assert-True ($script:agentCalls -eq $(if($case -eq 'retain-conflict'){1}else{0})) "$case unexpected conflict-agent use"
         }
     }
