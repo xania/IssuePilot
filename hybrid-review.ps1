@@ -193,13 +193,30 @@ function Test-HybridPR($Current,[string]$Sha,[string]$BaseSha) {
         (Get-LiveBranchCommit $repo $Current.headRefName) -ceq $Sha)
 }
 
+function Test-TargetPullHead([string]$Repository,[string]$Number,[string]$Sha) {
+    # Fork branch names need not identify a branch in the target repository.
+    # Use only the exact pull ref exposed by the trusted target's Git endpoint.
+    if($Repository -cnotmatch '\A[A-Za-z0-9-]+/[A-Za-z0-9_.-]+\z' -or $Repository.Split('/')[1] -in '.','..' -or
+        $Number -cnotmatch '\A[1-9][0-9]*\z' -or $Sha -cnotmatch '\A[a-f0-9]{40}\z'){return $false}
+    $ref="refs/pull/$Number/head"
+    try {
+        $result=Invoke-GuardedCheckoutGit $local @('ls-remote','--exit-code','--refs',"https://github.com/$Repository.git",$ref)
+        return ([string]$result -ceq "$Sha`t$ref")
+    }catch{return $false}
+}
+
 function Test-ReviewCheckSnapshot($Current,[string]$Sha,[string]$BaseSha,[switch]$ReadOnly) {
     if(!$ReadOnly){return (Test-HybridPR $Current $Sha $BaseSha)}
     $snapshot=@{pr=$pr.number;url=$pr.url;sha=$Sha;base=$BaseSha}
-    return ((Test-CiReviewApproval $snapshot $Current) -and $Current.baseRefName -ceq $pr.baseRefName -and
-        $Current.isCrossRepository -is [bool] -and !$Current.isCrossRepository -and $Current.headRefName -ceq $pr.headRefName -and
-        (Get-LiveBranchCommit $repo $Current.headRefName) -ceq $Sha -and
-        (Get-LiveBranchCommit $repo $Current.baseRefName) -ceq $BaseSha)
+    if(!(Test-CiReviewApproval $snapshot $Current) -or $Current.baseRefName -cne $pr.baseRefName -or
+        $Current.isCrossRepository -isnot [bool] -or $pr.isCrossRepository -isnot [bool] -or
+        $Current.isCrossRepository -ne $pr.isCrossRepository -or $Current.headRefName -cne $pr.headRefName -or
+        (Get-LiveBranchCommit $repo $Current.baseRefName) -cne $BaseSha){return $false}
+    if($Current.isCrossRepository){
+        return ($pr.url -ceq "https://github.com/$repo/pull/$($pr.number)" -and
+            (Test-TargetPullHead $repo $pr.number $Sha))
+    }
+    return ((Get-LiveBranchCommit $repo $Current.headRefName) -ceq $Sha)
 }
 function Get-ExactReviewChecks([string]$Sha,[string]$BaseSha,[switch]$ReadOnly,[switch]$IncludeRunRecords) {
     # gh pr checks queries a PR's current head, not a stored review. Sandwich
