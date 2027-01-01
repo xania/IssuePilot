@@ -490,11 +490,38 @@ function Get-TrackedPR($Name,$Number) {
     $history | ConvertFrom-Json | Where-Object { !$_.isCrossRepository } | Sort-Object number -Descending | Select-Object -First 1
 }
 
+function Test-RecordedProcessIdentity($Owner) {
+    if($Owner.pid -le 0 -or $Owner.started -le 0 -or
+       ($Owner.PSObject.Properties['machine'] -and $Owner.machine -ine [Environment]::MachineName)){
+        throw 'Recorded process identity unavailable.'
+    }
+    try{
+        $process=Get-Process -Id $Owner.pid -ErrorAction Stop
+        return ($process.StartTime.ToUniversalTime().Ticks -eq [long]$Owner.started)
+    }catch{
+        if($_.FullyQualifiedErrorId -like 'NoProcessFoundForGivenId,*'){return $false}
+        # Inspection/access failures are not proof of death.
+        throw 'Recorded process liveness could not be verified.'
+    }
+}
+function Get-RecordedHeartbeatTime($Owner) {
+    $heartbeat=[datetimeoffset]::MinValue
+    if(!$Owner.PSObject.Properties['lastHeartbeatAt']){return $heartbeat}
+    if($Owner.lastHeartbeatAt -is [datetime] -or $Owner.lastHeartbeatAt -is [datetimeoffset]){
+        return [datetimeoffset]$Owner.lastHeartbeatAt
+    }
+    if([datetimeoffset]::TryParse([string]$Owner.lastHeartbeatAt,[ref]$heartbeat)){return $heartbeat}
+    return [datetimeoffset]::MinValue
+}
 function Test-RecordedProcess($Path) {
     if (!(Test-Path -LiteralPath $Path)) { return $false }
-    $owner = Get-Content -LiteralPath $Path -Raw | ConvertFrom-Json
-    $process = Get-Process -Id $owner.pid -ErrorAction SilentlyContinue
-    return ($process -and $process.StartTime.ToUniversalTime().Ticks -eq $owner.started)
+    $owner = Get-Content -LiteralPath $Path -Raw | ConvertFrom-Json -ErrorAction Stop
+    $live=Test-RecordedProcessIdentity $owner
+    if($live -and $owner.PSObject.Properties['lastHeartbeatAt'] -and
+       ([datetimeoffset]::UtcNow-(Get-RecordedHeartbeatTime $owner)).TotalSeconds -ge 180){
+        Write-Warning "Recorded agent heartbeat stale; exact PID/start remains live ($($owner.pid)). Recovery is not authorized."
+    }
+    return $live
 }
 function Test-PendingErrorRepair([string]$Key,[string]$Repository,[int]$IssueNumber,[switch]$Resume) {
     $path=Join-Path $locks "$Key.error-repair.json"

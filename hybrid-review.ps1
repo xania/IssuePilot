@@ -503,18 +503,18 @@ function Invoke-HybridReview($ReviewPrompt,[string]$Sha,[string]$MergeBase,[swit
     $task+=[Environment]::NewLine+(Get-ReviewFollowupInstructions)
     if ($repo -ceq 'xania/IssuePilot') { $task += [Environment]::NewLine + 'If you approve code quality but require wider CI, include one separate CI_GROUPS_JSON: line containing a JSON array of requested group names from integration, implementation-base, merge-conflict, parallel-review, remaining or full-regression, before any final FOLLOW_UPS_JSON. The trusted dispatcher can add labels and rerun; do not edit GitHub yourself.' }
     try { $file=Invoke-PaidAgent $cfg.codex.review $task 'read-only' 'cloud-review' 'review cloud validation' }
-    catch { Test-Cancellation; if(Test-SubmoduleInfrastructureError $_){throw}; Add-Content -LiteralPath $script:LogFile -Value "Codex validation incomplete: $_"; Request-Human "Codex validation could not complete. Existing draft $($pr.url) is preserved."; return }
+    catch { Test-Cancellation; if((Test-SubmoduleInfrastructureError $_) -or (Test-UsagePauseError $_)){throw}; Add-Content -LiteralPath $script:LogFile -Value "Codex validation incomplete: $_"; Request-TechnicalReviewRetry "Codex validation could not complete. Existing draft $($pr.url) is preserved."; return }
     $verdict=if(Test-Path -LiteralPath $file){Get-Content -LiteralPath $file -TotalCount 1}
     $current=Get-HybridPR
     if ($current.state -ne 'OPEN') { Set-ClosedPRStatus $current; return }
     if(!(Test-HybridPR $current $Sha $MergeBase)){Requeue-StaleReview $current $Sha $MergeBase;return}
-    if ($verdict -cnotin 'APPROVED','CHANGES_REQUESTED','HUMAN_REVIEW') { Request-Human "Codex validation returned no valid verdict for $($pr.url)."; return }
+    if ($verdict -cnotin 'APPROVED','CHANGES_REQUESTED','HUMAN_REVIEW') { Request-TechnicalReviewRetry "Codex validation returned no valid verdict for $($pr.url)."; return }
     try {
         $phaseLines=@(Get-Content -LiteralPath $file -ErrorAction Stop)
         $publicLines=@(Get-PublicPhaseReport $phaseLines -Review)
         $publicReport=$publicLines -join [Environment]::NewLine
         $reviewResult=ConvertFrom-IndependentReviewReport $publicReport
-    } catch { Request-Human "Independent review returned malformed finding evidence for $($pr.url).";return }
+    } catch { Request-TechnicalReviewRetry "Independent review returned malformed finding evidence for $($pr.url).";return }
     $verdict=$reviewResult.verdict
     if($reviewPhaseTrial){
         try {

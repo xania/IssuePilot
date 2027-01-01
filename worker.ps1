@@ -169,6 +169,16 @@ function Start-AuthorizedAgentProcess($Info,[string]$Tree,$Config,$Authorization
     }
     return [Diagnostics.Process]::Start($Info)
 }
+function Write-IssueAgentHeartbeat([string]$Path,$Identity) {
+    # Marker remains advisory. The existing worker issue lock and exact PID
+    # start identity, not heartbeat age, authorize scheduling/recovery.
+    $Identity.lastHeartbeatAt=[datetime]::UtcNow.ToString('o')
+    $temp="$Path.$([guid]::NewGuid().ToString('N')).tmp"
+    try{
+        [IO.File]::WriteAllText($temp,($Identity|ConvertTo-Json -Depth 4 -Compress),[Text.UTF8Encoding]::new($false))
+        Move-StateFileWithRetry $temp $Path
+    }finally{if(Test-Path -LiteralPath $temp){Remove-Item -LiteralPath $temp -ErrorAction SilentlyContinue}}
+}
 function Invoke-CodexProcess($Settings,$PromptText,$Sandbox,$OutputFile,$Authorization,$PhaseInvocation=$null,$UsageTrial=$null) {
     Set-RunStage $stage
     $a = Get-AgentArguments $Settings $Sandbox $OutputFile $worktree
@@ -216,11 +226,22 @@ function Invoke-CodexProcess($Settings,$PromptText,$Sandbox,$OutputFile,$Authori
         }
         $conflictClock = if ($selectedProvider -eq 'Ollama' -and $stage -eq 'merge conflict repair') { [Diagnostics.Stopwatch]::StartNew() }
         $reviewClock = if ($selectedProvider -eq 'Ollama' -and $stage -eq 'review') { [Diagnostics.Stopwatch]::StartNew() }
-        @{pid=$proc.Id;started=$proc.StartTime.ToUniversalTime().Ticks} | ConvertTo-Json | Set-Content $agentMarker
+        $identity=[ordered]@{pid=$proc.Id;started=$proc.StartTime.ToUniversalTime().Ticks;machine=[Environment]::MachineName;agentId=[guid]::NewGuid().ToString('N');task='';actor='';fence=0;phase=$stage;lastHeartbeatAt=''}
+        if($executionTask){
+            $identity.task=$executionTask.task
+            $identity.actor=$claim.actor
+            $identity.fence=$claim.fence
+        }
+        Write-IssueAgentHeartbeat $agentMarker $identity
+        $heartbeatClock=[Diagnostics.Stopwatch]::StartNew()
         $outCopy = $proc.StandardOutput.BaseStream.CopyToAsync($stdout)
         $errCopy = $proc.StandardError.BaseStream.CopyToAsync($stderr)
         while (!$proc.WaitForExit(250)) {
             Test-Cancellation
+            if($heartbeatClock.Elapsed.TotalSeconds -ge 60){
+                try{Write-IssueAgentHeartbeat $agentMarker $identity}catch{Write-Warning 'Agent heartbeat could not be persisted; exact process identity remains authoritative.'}
+                $heartbeatClock.Restart()
+            }
             if ($conflictClock -and $conflictClock.Elapsed.TotalMinutes -ge 20) { throw [TimeoutException]::new('Local conflict repair exceeded twenty minutes.') }
             if ($reviewClock -and $reviewClock.Elapsed.TotalMinutes -ge 8) { throw [TimeoutException]::new('Local review exceeded the eight-minute limit.') }
             $pause = if ($selectedProvider -eq 'Codex') { Get-BlockingUsagePause }
@@ -278,6 +299,16 @@ function Invoke-CodexProcess($Settings,$PromptText,$Sandbox,$OutputFile,$Authori
     if ($exitCode) {throw "$selectedProvider agent exited with code $exitCode. See $OutputFile.stderr"}
 }
 
+function Request-TechnicalReviewRetry([string]$Reason) {
+    # This is a failed model invocation/result, not a review decision.
+    # Preserve exact review eligibility and consume one durable retry.
+    Write-Warning $Reason
+    if($executionTask -and $executionTask.phase -ceq 'review'){
+        Set-Content -LiteralPath (Join-Path $runDir 'technical-interruption') -Value $Reason -ErrorAction Stop
+    }else{
+        Set-IssueStatus $labels.error 'B60205'
+    }
+}
 function Request-Human($reason) {
     Set-IssueStatus $labels.human 'FBCA04'
     $null = Invoke-Checked gh @('issue','comment',"$n",'-R',$repo,'--body',$reason)
@@ -386,21 +417,24 @@ Follow with a concise public Markdown review including evidence, file locations 
         $selectedProvider = 'Codex'
         try {
             Invoke-Codex $cfg.codex.review $text 'read-only' $file
-        } catch [TimeoutException] {
-            Add-Content -LiteralPath $script:LogFile -Value "Cloud review timed out: $_"
-            Request-Human "Cloud review timed out. Existing draft $($pr.url) is preserved."
+        } catch {
+            Test-Cancellation
+            if((Test-SubmoduleInfrastructureError $_) -or (Test-UsagePauseError $_) -or (Test-SelfMaintenanceIsolationError $_) -or (Test-ImplementationIntegrationError $_) -or (Test-HandoffVerificationError $_)){throw}
+            Add-Content -LiteralPath $script:LogFile -Value "Cloud review incomplete: $_"
+            $reason=if($_.Exception -is [TimeoutException]){'Cloud review timed out.'}else{'Cloud review could not complete.'}
+            Request-TechnicalReviewRetry "$reason Existing draft $($pr.url) is preserved."
             return
         }
         $verdict = if (Test-Path -LiteralPath $file) { Get-Content -LiteralPath $file -TotalCount 1 }
         if ($verdict -cnotin 'APPROVED','CHANGES_REQUESTED','HUMAN_REVIEW') {
-            Request-Human "Cloud review returned no valid verdict. Existing draft $($pr.url) is preserved."
+            Request-TechnicalReviewRetry "Cloud review returned no valid verdict. Existing draft $($pr.url) is preserved."
             return
         }
         try {
             $phaseLines=@(Get-Content -LiteralPath $file -ErrorAction Stop)
             $publicLines=@(Get-PublicPhaseReport $phaseLines -Review)
             $reviewResult=ConvertFrom-IndependentReviewReport ($publicLines -join [Environment]::NewLine)
-        } catch {Request-Human "Independent review returned malformed finding evidence for $($pr.url).";return}
+        } catch {Request-TechnicalReviewRetry "Independent review returned malformed finding evidence for $($pr.url).";return}
         $verdict=$reviewResult.verdict
         $latest = Get-HybridPR
         if ($latest.state -ne 'OPEN') { Set-ClosedPRStatus $latest; return }
