@@ -3,7 +3,7 @@ $worker=Join-Path $PSScriptRoot '../common.ps1'
 $t=$null;$e=$null
 $ast=[System.Management.Automation.Language.Parser]::ParseFile($worker,[ref]$t,[ref]$e)
 if($e.Count){throw ($e|Out-String)}
-foreach($name in 'Test-ImplementationKind','Test-CloudTriageKind','Test-JobCapacity','Enter-Lock','Move-StateFileWithRetry'){
+foreach($name in 'Test-ImplementationKind','Test-CloudTriageKind','Test-JobCapacity','Test-IssueClaimed','Enter-Lock','Move-StateFileWithRetry'){
     $def=$ast.Find({param($x) $x -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $x.Name -eq $name},$true)
     if(!$def){throw "Missing function $name"}
     . ([scriptblock]::Create($def.Extent.Text))
@@ -18,6 +18,12 @@ if(!(Test-JobCapacity 'ci-gate' @('implement') 'Codex' 1 3) -or !(Test-JobCapaci
 $locks=(New-Item -ItemType Directory -Path (Join-Path ([IO.Path]::GetTempPath()) ('issuepilot-capacity-'+[guid]::NewGuid().ToString('N')))).FullName
 $one=$null;$two=$null
 try {
+    if ((Test-IssueClaimed 'fixture!project!1' $locks) -or (Test-Path "$locks/fixture!project!1.lock")) { throw 'Claim check modified a missing lock' }
+    $issueClaim=Enter-Lock 'fixture!project!1'
+    try {
+        if (!(Test-IssueClaimed 'fixture!project!1' $locks)) { throw 'Queue missed an existing issue claim' }
+    } finally { $issueClaim.Dispose() }
+    if (Test-IssueClaimed 'fixture!project!1' $locks) { throw 'Stale lock file counted as an active claim' }
     $one=Enter-Lock 'implementation-agent'
     $two=Enter-Lock 'implementation-agent'
     if (!$one -or $two) {throw 'Cross-worker implementation lock not exclusive'}

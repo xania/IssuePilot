@@ -129,9 +129,9 @@ try {
     Publish-ReviewFollowupRecord $releaseRace 'fixture/project' $fixture 'implement'
     Assert-True ((Get-Content $releaseRace -Raw|ConvertFrom-Json).state -ceq 'superseded') 'Release race did not retain superseded evidence.'
     $ast=[Management.Automation.Language.Parser]::ParseFile("$PSScriptRoot/../common.ps1",[ref]$null,[ref]$null)
-    $definition=$ast.Find({param($node) $node -is [Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -eq 'Get-JobPriority'},$true)
+    $definition=$ast.Find({param($node) $node -is [Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -eq 'Get-IssuePriority'},$true)
     . ([scriptblock]::Create($definition.Extent.Text))
-    Assert-True ((Get-JobPriority 'implement' @('review-followup','priority-low')) -eq 2 -and (Get-JobPriority 'implement' @('priority-low')) -eq 1) 'Wrong low-priority scheduling.'
+    Assert-True ((Get-IssuePriority @('review-followup','priority-low')) -eq 'low' -and (Get-IssuePriority @('review-followup')) -eq 'normal') 'Wrong follow-up scheduling priority.'
     'PASS: mixed blocking/nonblocking verdict, strict structured findings, durable retry, one deduplicated issue, real dependency before implementation eligibility, stale head and priority.'
 } finally {
     $resolved=[IO.Path]::GetFullPath($fixture)

@@ -4,6 +4,7 @@ param(
     [string] $ConfigPath = (Join-Path $PSScriptRoot 'implement.local.json'),
     [switch] $Local,
     [string] $Repo,
+    [string] $Repos,
     [ValidateRange(0,2147483647)] [int] $IssueNumber,
     [switch] $Watch,
     [switch] $DryRun,
@@ -35,6 +36,17 @@ if($maxTriageAgents -notin 1..5){throw 'maxTriageAgents must be 1 through 5.'}
 if((!$allowErrorTriage -or $Mode -eq 'Review') -and (!$allowHybridReview -or $Mode -eq 'Implement')){$maxTriageAgents=0}
 $maxSlots=[int]$cfg.maxAgents+$maxTriageAgents
 if($maxTriageAgents){Write-Host "Concurrency: one implementation agent, up to $maxTriageAgents independent cloud triage agents."}
+# Explicit comma-separated scope is compatible with native pwsh -File.
+$allowedRepos=@()
+if($PSBoundParameters.ContainsKey('Repos')){
+    if($Local -or $Repo -or $IssueNumber -or !$Repos.Trim()){throw 'Choose -Repos with a nonempty comma-separated repository list, without -Local, -Repo or -IssueNumber.'}
+    $allowedRepos=@($Repos.Split(',')|ForEach-Object {$_.Trim()})
+    foreach($name in $allowedRepos){
+        Assert-Repository $name
+        if($name.Split('/')[0] -notin $cfg.owners){throw 'Explicit repository is outside configured owners.'}
+    }
+    if(@($allowedRepos|Sort-Object -Unique).Count -ne $allowedRepos.Count){throw 'Duplicate explicit repository.'}
+}
 if (!$DryRun) {
     if ($Mode -eq 'Review') {
         if ($allowPaidReview) {
@@ -60,7 +72,7 @@ if ($Local -or ($IssueNumber -and !$Repo)) {
     $Repo = Get-GitHubRepository (git -C $checkout remote get-url origin)
     if (!$Repo) { throw 'No GitHub origin found.' }
 }
-if ($Repo) { Assert-Repository $Repo }
+if ($Repo) { Assert-Repository $Repo; $allowedRepos=@($Repo) }
 $run = Join-Path $state "runs/$([guid]::NewGuid().ToString('N'))"
 $null = New-Item -ItemType Directory -Path $run -Force
 $script:LogFile = Join-Path $run 'dispatcher.log'
@@ -73,7 +85,7 @@ function Find-Issues {
         Invoke-Checked gh @('api',"repos/$Repo/issues/$IssueNumber") | ConvertFrom-Json
         return
     }
-    $scopes = if ($Repo) { "repo:$Repo" } else {
+    $scopes = if ($allowedRepos.Count) { @($allowedRepos|ForEach-Object {"repo:$_"}) } else {
         foreach ($owner in $cfg.owners) {
             if ($owner -notmatch '^[a-z0-9-]+$') { throw "Invalid owner: $owner" }
             if (!$ownerTypes.ContainsKey($owner)) {
@@ -100,24 +112,64 @@ function Find-Issues {
         } while ($true)
     }
 }
-function Get-Queue {
-    if (!$DryRun) {Publish-PendingReviewFollowups $Repo $locks $labels.implement @($cfg.owners)}
+# Both maps are owned by this dispatcher invocation, not shared with workers.
+# One request per issue bounds deferred refresh storage even during long pauses.
+function Register-IssueRefresh([hashtable]$Requests,$Items) {
+    foreach($item in @($Items)){
+        if($item -and $item.Key){$Requests[$item.Key]=$item}
+    }
+}
+function Find-FollowOnIssues($FinishedItems) {
+    foreach ($item in $FinishedItems | Sort-Object Key -Unique) {
+        if($allowedRepos.Count -and $item.Repo -notin $allowedRepos){continue}
+        if(!$allowedRepos.Count -and $item.Repo.Split('/')[0] -notin $cfg.owners){continue}
+        try {
+            Invoke-Checked gh @('api',"repos/$($item.Repo)/issues/$($item.Number)") | ConvertFrom-Json
+        } catch { throw "Could not refresh $($item.Repo)#$($item.Number) directly: $_" }
+    }
+}
+function Get-Queue($FinishedItems) {
+    if (!$DryRun) {
+        if($allowedRepos.Count){foreach($repository in $allowedRepos){Publish-PendingReviewFollowups $repository $locks $labels.implement @($cfg.owners)}}
+        else{Publish-PendingReviewFollowups '' $locks $labels.implement @($cfg.owners)}
+    }
     $seen = @{}
-    foreach ($item in (Find-Issues)) {
+    # Per-issue reads see phase transitions before the search index catches up.
+    foreach ($item in (@(Find-FollowOnIssues $FinishedItems) + @(Find-Issues))) {
         if ($item.PSObject.Properties['pull_request']) { continue }
         $name = $item.repository_url -replace '^https://api.github.com/repos/',''
         Assert-Repository $name
-        if ($Repo -and $Repo -ne $name) { continue }
-        if (!$Repo -and $name.Split('/')[0] -notin $cfg.owners) { continue }
+        if ($allowedRepos.Count -and $name -notin $allowedRepos) { continue }
+        if (!$allowedRepos.Count -and $name.Split('/')[0] -notin $cfg.owners) { continue }
         $key = Get-Key $name $item.number
-        if ($seen[$key] -or $active.ContainsKey($key)) { continue }
+        if ($seen[$key]) { continue }
         $seen[$key] = $true
         try {
-            $kind = Get-JobKind $item $name
-            if (!$kind -or !(Test-JobMode $kind $Mode)) { continue }
-            if ($kind -ne 'closed' -and (Test-Blocked $item $name)) { Write-Host "Blocked: $name#$($item.number)"; continue }
-            [pscustomobject]@{Key=$key; Repo=$name; Number=$item.number; Title=$item.title; Kind=$kind
-                Priority=(Get-JobPriority $kind @($item.labels.name)); Created=[datetime]$item.created_at}
+            $priority = Get-IssuePriority @($item.labels | ForEach-Object name)
+            $claimed = $active.ContainsKey($key) -or (Test-IssueClaimed $key $locks)
+            $kind = if ($active.ContainsKey($key)) { $active[$key].Item.Kind }
+                elseif (!$claimed) { Get-JobKind $item $name }
+                elseif ($DryRun) {
+                    # Report the observable phase of a claimed issue, without
+                    # making it eligible or bypassing its actual claim.
+                    $observed=Get-JobKind $item $name
+                    if($observed){$observed}
+                    else {
+                        $names=@($item.labels|ForEach-Object name)
+                        if($names -contains $labels.inProgress){'in-progress'}
+                        elseif($names -contains $labels.error){'triage'}
+                        elseif($names -contains $labels.review -or $names -contains $labels.changes -or $names -contains $labels.approved){'review'}
+                        elseif($names -contains $labels.implement){'implement'}
+                        elseif($names -contains $labels.human){'human-review'}
+                    }
+                }
+            $reason = if ($priority -eq 'conflict') { 'conflicting priority-high and priority-low labels' }
+                elseif ($claimed) { 'already claimed' }
+                elseif (!$kind) { 'workflow state, retry or safety checks prevent scheduling' }
+                elseif (!(Test-JobMode $kind $Mode)) { "excluded by $Mode mode or configuration" }
+                elseif ($kind -ne 'closed' -and (Test-Blocked $item $name)) { 'open dependencies' }
+            [pscustomobject]@{Key=$key; Repo=$name; Number=[int]$item.number; Title=$item.title; Kind=$kind
+                Priority=$priority; Created=[datetime]$item.created_at; Reason=$reason; PendingCloudFallback=(Test-PendingPaidRecovery $kind $selectedProvider $allowCloudFallback $locks $key)}
         } catch { Write-Warning "$name#$($item.number) skipped: $_"; $script:failed++ }
     }
 }
@@ -126,8 +178,12 @@ $active = @{}
 $queue = [Collections.Generic.Queue[object]]::new()
 $completed = $failed = $signals = 0
 $nextScan = [datetime]::MinValue
+$scanNotBefore = [datetime]::MinValue
 $refresh = [datetime]::MinValue
 $deferred = $false
+$followOn = @{}
+$pausedCandidates = @{}
+$settledThisRun=@{}
 $lastPause = $null
 $interactive = !$DryRun -and ![Console]::IsInputRedirected -and ![Console]::IsOutputRedirected
 if ($interactive) {
@@ -151,63 +207,171 @@ try {
         foreach ($id in @($active.Keys)) {
             $entry = $active[$id]
             if ($entry.Job.State -in 'Running','NotStarted') { continue }
+            $reconsider=$false
             try {
                 Receive-Job $entry.Job -ErrorAction Stop | Out-Host
                 if ($entry.Job.State -ne 'Completed') { throw $entry.Job.State }
-                if (Test-Path -LiteralPath (Join-Path $entry.Dir 'paused')) { $deferred = $true }
+                if (Test-Path -LiteralPath (Join-Path $entry.Dir 'paused')) {
+                    $deferred = $true
+                    Register-IssueRefresh $followOn $entry.Item; $reconsider=$true
+                }
                 else {
                     $completed++
                     if (Test-Path -LiteralPath (Join-Path $entry.Dir 'pipeline-next')) {
                         $next = Get-Content -LiteralPath (Join-Path $entry.Dir 'pipeline-next') -TotalCount 1
-                        if ($Mode -eq 'Pipeline' -or ($Mode -in 'Implement','All' -and $next -in 'error-repair','error-triage') -or ($Mode -in 'Review','All' -and $next -in 'cloud-review','review','ci-gate')) { $deferred = $true }
+                        if ($next -eq 'rescan' -or $Mode -eq 'Pipeline' -or ($Mode -in 'Implement','All' -and $next -in 'error-repair','error-triage') -or ($Mode -in 'Review','All' -and $next -in 'cloud-review','review','ci-gate')) {
+                            $deferred = $true
+                            Register-IssueRefresh $followOn $entry.Item; $reconsider=$true
+                        }
                     }
                 }
             } catch {
                 $failed++; Write-Warning "$id failed: $_"
-                if ($allowErrorTriage -and (Test-Path -LiteralPath (Join-Path $entry.Dir 'pipeline-next')) -and (Get-Content -LiteralPath (Join-Path $entry.Dir 'pipeline-next') -TotalCount 1) -eq 'error-triage') { $deferred=$true }
+                if ($allowErrorTriage -and (Test-Path -LiteralPath (Join-Path $entry.Dir 'pipeline-next')) -and (Get-Content -LiteralPath (Join-Path $entry.Dir 'pipeline-next') -TotalCount 1) -eq 'error-triage') {
+                    $deferred = $true
+                    Register-IssueRefresh $followOn $entry.Item; $reconsider=$true
+                }
+            }
+            if(!$reconsider){
+                $settledThisRun[$entry.Item.Key]=@{Item=$entry.Item;RetryAfter=[datetime]::UtcNow.AddSeconds([Math]::Max(5,[int]$cfg.pollSeconds))}
             }
             Remove-Job $entry.Job
             $active.Remove($id)
+            # A completed worker frees capacity. Refresh all waiting issue labels
+            # directly before selecting again, not just the completed issue.
+            if($queue.Count -and !$signals){
+                Register-IssueRefresh $followOn $queue.ToArray()
+                $deferred=$true
+            }
         }
-        $pause = if ($selectedProvider -eq 'Codex' -and !$DryRun -and !$signals) { Get-BlockingUsagePause }
+        $pause = if (!$DryRun -and !$signals) { Get-BlockingUsagePause }
+        $pauseAllModelWork = $pause -and $selectedProvider -eq 'Codex'
         if ($pause) {
-            if(!$lastPause -and $allowAutoMerge){$nextScan=[datetime]::UtcNow}
-            $deferred = $true
+            if (!$lastPause -and $allowAutoMerge) { $nextScan = [datetime]::UtcNow }
+            if ($pauseAllModelWork) { $deferred = $true }
             $notice = if (Test-UsageProbe $pause) { 'Waiting for the single quota recovery probe.' }
                 else { "Codex paused until $([DateTimeOffset]::FromUnixTimeSeconds($pause.resumeAt).ToLocalTime().ToString('f'))." }
             if ($notice -ne $lastPause) { Write-Host $notice; $lastPause = $notice }
         } elseif ($lastPause) {
             Write-Host 'Codex quota pause elapsed; resuming pending work.'
+            Register-IssueRefresh $followOn (@($queue.ToArray())+@($pausedCandidates.Values))
+            $pausedCandidates.Clear()
+            $deferred=$true
+            $scanNotBefore=[datetime]::MinValue
+            $nextScan=[datetime]::UtcNow
             $lastPause = $null
         }
-        if (!$signals -and ((!$pause -and ($deferred -or [datetime]::UtcNow -ge $nextScan)) -or
-            ($pause -and $allowAutoMerge -and [datetime]::UtcNow -ge $nextScan))) {
+        if (!$signals -and [datetime]::UtcNow -ge $scanNotBefore -and ((!$pauseAllModelWork -and ($deferred -or [datetime]::UtcNow -ge $nextScan)) -or
+            ($pauseAllModelWork -and $allowAutoMerge -and [datetime]::UtcNow -ge $nextScan))) {
             try {
-                $items = @(Get-Queue | Sort-Object Priority,Created,Key)
-                $deferred = [bool]$pause
+                $candidates = @(Get-Queue @($followOn.Values))
+                $followOn.Clear()
+                # Retrying an unchanged, unready issue forever starves the next
+                # runnable issue. Watch mode retries after a bounded poll delay;
+                # changed priority or phase remains eligible immediately.
+                if($Watch){foreach($key in @($settledThisRun.Keys)){
+                    if([datetime]::UtcNow -ge $settledThisRun[$key].RetryAfter){$settledThisRun.Remove($key)}
+                }}
+                $items = @(Sort-IssueQueue @($candidates | Where-Object {
+                    !$_.Reason -and (!$settledThisRun.ContainsKey($_.Key) -or
+                        $settledThisRun[$_.Key].Item.Kind -cne $_.Kind -or $settledThisRun[$_.Key].Item.Priority -cne $_.Priority)
+                }))
+                $previewPause = if ($DryRun) { Test-UsagePause (Read-UsagePause) }
+                $deferred = $pauseAllModelWork
                 $queue.Clear()
+                foreach ($candidate in $candidates | Where-Object Reason) {
+                    if ($DryRun -or $candidate.Priority -eq 'conflict' -or $candidate.Reason -eq 'open dependencies') {
+                        $phase = if ($candidate.Kind) { $candidate.Kind } else { 'unclassified' }
+                        Write-Host "Deferred $($candidate.Repo)#$($candidate.Number) priority=$($candidate.Priority) phase=$phase | $($candidate.Reason)"
+                    }
+                }
+                $previewActive=@()
+                $previewHighWaiting=$false
+                $previewDiagnosisWaiting=''
+                $previewGlobalCapacity=@{}
                 foreach ($item in $items) {
-                    if($pause -and $item.Kind -notin 'ci-gate','closed'){continue}
+                    if ($pauseAllModelWork -and (Test-JobUsesPaidModel $item.Kind $selectedProvider $item.PendingCloudFallback)) { Register-IssueRefresh $pausedCandidates $item; continue }
+                    if($DryRun){
+                        $previewReason=Get-StartDeferral $item $previewActive $selectedProvider $cfg.maxAgents $maxTriageAgents ([bool]$previewPause) $previewHighWaiting $allowCloudFallback $previewDiagnosisWaiting
+                        if(!$previewReason){
+                           $pool=Get-WorkflowPool $item.Kind
+                            if($pool){
+                                if(!$previewGlobalCapacity.ContainsKey($pool)){$previewGlobalCapacity[$pool]=Get-GlobalWorkflowCapacity $pool $maxTriageAgents $locks}
+                                if($previewGlobalCapacity[$pool] -le 0){$previewReason="machine-wide $pool capacity occupied"}
+                                else{$previewGlobalCapacity[$pool]--}
+                            }
+                        }
+                        if($previewReason){
+                            if($previewReason -ne 'Codex quota paused' -and $item.Priority -eq 'high' -and $item.Kind -notin 'ci-gate','closed'){$previewHighWaiting=$true}
+                            if($previewReason -eq 'same-priority diagnosis active' -and !$previewDiagnosisWaiting){$previewDiagnosisWaiting=$item.Priority}
+                            Write-Host "Deferred $($item.Repo)#$($item.Number) priority=$($item.Priority) phase=$($item.Kind) | $previewReason"
+                            continue
+                        }
+                        $previewActive+=@($item)
+                    }
                     $queue.Enqueue($item)
-                    Write-Host "$($item.Kind) $($item.Repo)#$($item.Number) $($item.Title)"
+                    Write-Host "$($item.Kind) $($item.Repo)#$($item.Number) priority=$($item.Priority) | $($item.Title)"
                 }
                 if (!$queue.Count) { Write-Host 'No eligible issues.' }
-            } catch { if (!$Watch) { throw }; Write-Warning "Scan failed: $_" }
+            } catch {
+                if (!$Watch) { throw }
+                Write-Warning "Scan failed: $_"
+                # A stale queue is not authority to dispatch after a failed
+                # refresh. Preserve unique pending requests and retry.
+                Register-IssueRefresh $followOn $queue.ToArray()
+                $queue.Clear()
+                $deferred=$true
+                $scanNotBefore=[datetime]::UtcNow.AddSeconds(2)
+            }
             $nextScan = if ($Watch -or $pause) { [datetime]::UtcNow.AddSeconds($cfg.pollSeconds) } else { [datetime]::MaxValue }
             if ($DryRun) { break }
         }
         $remaining=$queue.Count
-        while (!$signals -and $queue.Count -and $remaining -gt 0) {
+        $highWaiting = $false
+        $diagnosisWaitingPriority = ''
+        $quotaPaused = [bool]$pause
+        $globalCapacity=@{}
+        $selectionReady=[datetime]::UtcNow -ge $scanNotBefore
+        while ($selectionReady -and !$signals -and $queue.Count -and $remaining -gt 0) {
             $remaining--
             $item = $queue.Dequeue()
-            if ($selectedProvider -eq 'Codex' -and (Get-BlockingUsagePause) -and $item.Kind -notin 'ci-gate','closed') { $deferred = $true; continue }
-            $activeKinds=@($active.Values|ForEach-Object {$_.Item.Kind})
-            if (!(Test-JobCapacity $item.Kind $activeKinds $selectedProvider $cfg.maxAgents $maxTriageAgents)) { $queue.Enqueue($item); continue }
-            # Ready repair work outranks ordinary implementation. Let short-lived triage
-            # finish first, but do not starve local work during a hosted quota pause.
-            if ($item.Kind -in 'implement','recover','merge-conflict' -and $allowErrorTriage -and ($activeKinds -contains 'triage' -or @($queue|Where-Object Kind -eq 'triage').Count) -and !(Get-BlockingUsagePause)) { $queue.Enqueue($item); continue }
+            $item.PendingCloudFallback = Test-PendingPaidRecovery $item.Kind $selectedProvider $allowCloudFallback $locks $item.Key
+            $activeItems = @($active.Values | ForEach-Object Item)
+            $reason = Get-StartDeferral $item $activeItems $selectedProvider $cfg.maxAgents $maxTriageAgents $quotaPaused $highWaiting $allowCloudFallback $diagnosisWaitingPriority
+            if(!$reason){
+                $pool=Get-WorkflowPool $item.Kind
+                if($pool){
+                    if(!$globalCapacity.ContainsKey($pool)){
+                        # Admit workers in sorted order. Do not start a later
+                        # candidate until the earlier worker owns its slot or returns.
+                        $starting=@($active.Values|Where-Object {(Get-WorkflowPool $_.Item.Kind) -eq $pool -and !(Test-Path -LiteralPath (Join-Path $_.Dir 'workflow-slot-acquired'))}).Count
+                        $globalCapacity[$pool]=if($starting){0}else{Get-GlobalWorkflowCapacity $pool $maxTriageAgents $locks}
+                    }
+                    if($globalCapacity[$pool] -le 0){$reason="machine-wide $pool capacity occupied"}
+                    else{$globalCapacity[$pool]=0}
+                }
+                if($reason){
+                    # External capacity can change between scans. Never start a
+                    # waiting worker or keep an old ordering until it frees.
+                    if($item.Priority -eq 'high'){$highWaiting=$true}
+                    Register-IssueRefresh $followOn (@($item)+@($queue.ToArray()))
+                    $deferred=$true
+                    $scanNotBefore=[datetime]::UtcNow.AddSeconds(2)
+                    continue
+                }
+            }
+            if ($reason -eq 'Codex quota paused') {
+                Register-IssueRefresh $pausedCandidates $item
+                if ($selectedProvider -eq 'Codex') { $deferred = $true; continue }
+            }
+            if ($reason) {
+                if ($reason -ne 'Codex quota paused' -and $item.Priority -eq 'high' -and $item.Kind -notin 'ci-gate','closed') { $highWaiting = $true }
+                if ($reason -eq 'same-priority diagnosis active' -and !$diagnosisWaitingPriority) { $diagnosisWaitingPriority = $item.Priority }
+                $queue.Enqueue($item)
+                continue
+            }
             $dir = Join-Path $run "$($item.Key)-$([guid]::NewGuid().ToString('N'))"
-            $job = Start-Job -ScriptBlock { param($scriptFile) & $scriptFile @args } -ArgumentList "$PSScriptRoot/worker.ps1",$ConfigPath,$item.Repo,$item.Number,$checkout,$dir,$cancel,$selectedProvider,$Mode,$allowCloudFallback,$allowHybridReview,$allowAutoMerge,$allowErrorTriage,$maxTriageAgents,$allowPaidReview
+            $job = Start-Job -ScriptBlock { param($scriptFile) & $scriptFile @args } -ArgumentList "$PSScriptRoot/worker.ps1",$ConfigPath,$item.Repo,$item.Number,$checkout,$dir,$cancel,$selectedProvider,$Mode,$allowCloudFallback,$allowHybridReview,$allowAutoMerge,$allowErrorTriage,$maxTriageAgents,$allowPaidReview,$item.Kind,$item.Priority
             $active[$item.Key] = @{Job=$job; Item=$item; Dir=$dir; Start=[datetime]::UtcNow}
             Write-Host "Started $($item.Repo)#$($item.Number) | $dir"
         }
@@ -225,7 +389,7 @@ try {
             }
             $refresh = [datetime]::UtcNow.AddSeconds(1)
         }
-        if ($active.Count -or (!$signals -and ($deferred -or $Watch))) { Start-Sleep -Milliseconds 200 }
+        if ($active.Count -or (!$signals -and ($queue.Count -or $deferred -or $Watch))) { Start-Sleep -Milliseconds 200 }
     } while ($active.Count -or (!$signals -and ($queue.Count -or $deferred -or $Watch)))
 } finally {
     if ($interactive) { [Console]::TreatControlCAsInput = $previous }
