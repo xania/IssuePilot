@@ -78,9 +78,17 @@ function Compare-RepositoryMeasurements($BaseResult,$HeadResult) {
     foreach($m in $BaseResult.metrics){$a["$($m.id)|$($m.subject)"]=$m}
     foreach($m in $HeadResult.metrics){$b["$($m.id)|$($m.subject)"]=$m}
     foreach($k in @(@($a.Keys)+@($b.Keys)|Sort-Object -CaseSensitive -Unique)){
-        $old=$a[$k];$new=$b[$k];$identity=if($new){$new}else{$old}
-        $state=if(!$old){'new'}elseif(!$new){'deleted'}elseif($old.unit -cne $new.unit -or $old.threshold -ne $new.threshold -or $null -eq $old.value -or $null -eq $new.value){'not-comparable'}else{'compared'}
-        [ordered]@{id=$identity.id;unit=$identity.unit;subject=$identity.subject;location=$identity.location;state=$state;baseValue=$old.value;headValue=$new.value;delta=$(if($state -ceq 'compared'){[double]$new.value-[double]$old.value});threshold=$identity.threshold;warning=($state -cin 'new','compared' -and $null -ne $new.value -and $null -ne $new.threshold -and $new.value -gt $new.threshold)}
+        $old=if($a.ContainsKey($k)){$a[$k]}else{$null}
+        $new=if($b.ContainsKey($k)){$b[$k]}else{$null}
+        $identity=if($null -ne $new){$new}else{$old}
+        $baseValue=if($null -ne $old){$old.value}else{$null}
+        $headValue=if($null -ne $new){$new.value}else{$null}
+        $state=if($null -eq $old){'new'}elseif($null -eq $new){'deleted'}elseif($old.unit -cne $new.unit -or $old.threshold -ne $new.threshold -or $null -eq $baseValue -or $null -eq $headValue){'not-comparable'}else{'compared'}
+        $warning=$false
+        if($null -ne $new -and $state -cin 'new','compared' -and $null -ne $headValue -and $null -ne $new.threshold){
+            $warning=$headValue -gt $new.threshold
+        }
+        [ordered]@{id=$identity.id;unit=$identity.unit;subject=$identity.subject;location=$identity.location;state=$state;baseValue=$baseValue;headValue=$headValue;delta=$(if($state -ceq 'compared'){[double]$headValue-[double]$baseValue});threshold=$identity.threshold;warning=$warning}
     }
 }
 function Invoke-RegisteredRepositoryProvider($Policy,[string]$Tree,$Request,$Config,[string]$ProviderName,[string[]]$ExcludedRoots) {

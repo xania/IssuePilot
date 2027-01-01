@@ -1,4 +1,5 @@
 $ErrorActionPreference='Stop'
+Set-StrictMode -Version Latest
 . "$PSScriptRoot/../repository-providers.ps1"
 . "$PSScriptRoot/../verification.ps1"
 . "$PSScriptRoot/../workspace.ps1"
@@ -37,7 +38,7 @@ try{
     $null=Invoke-Checked git @('-C',$tree,'add','.')
     $null=Invoke-Checked git @('-C',$tree,'commit','-qm','base')
     $base=Invoke-Checked git @('-C',$tree,'rev-parse','HEAD')
-    @('method Existing: if && while case','method New: if')|Set-Content "$tree/logic.txt"
+    @('method Existing: if && while case','method New: if while case')|Set-Content "$tree/logic.txt"
     @('module A','module B','module C','A->B','A->C','B->A')|Set-Content "$tree/graph.txt"
     $null=Invoke-Checked git @('-C',$tree,'add','.')
     $null=Invoke-Checked git @('-C',$tree,'commit','-qm','head')
@@ -60,6 +61,10 @@ try{
         if($evidence.status -cne 'measured'){throw "Fixture provider did not measure: $name $($evidence.reason)"}
         if($name -eq 'branches'){
             $existing=@($evidence.comparisons|Where-Object subject -ceq 'Existing')[0]
+            $newMetric=@($evidence.comparisons|Where-Object subject -ceq 'New')[0]
+            $deletedMetric=@($evidence.comparisons|Where-Object subject -ceq 'Deleted')[0]
+            if($newMetric.state -cne 'new' -or $null -ne $newMetric.baseValue -or $newMetric.headValue -ne 4 -or !$newMetric.warning -or $null -ne $newMetric.delta){throw 'New metric must not access missing base or invent a zero delta'}
+            if($deletedMetric.state -cne 'deleted' -or $deletedMetric.baseValue -ne 2 -or $null -ne $deletedMetric.headValue -or $deletedMetric.warning -or $null -ne $deletedMetric.delta){throw 'Deleted metric must not access missing head or invent a zero delta'}
             if($existing.delta -ne 3 -or !$existing.warning -or @($evidence.comparisons|Where-Object state -ceq 'new').Count -ne 1 -or @($evidence.comparisons|Where-Object state -ceq 'deleted').Count -ne 1){throw 'Incorrect complexity deltas'}
         }else{
             $cycles=@($evidence.comparisons|Where-Object id -ceq 'fixture-two-node-cycles')[0]
