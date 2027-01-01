@@ -153,6 +153,20 @@ try{
     if(Test-IssueExecutionSelection $selection 'review' @() $pull){throw 'Stale priority may execute.'}
     $pull.baseRefOid=('c'*40)
     if(Test-IssueExecutionSelection $selection 'review' @('priority-high') $pull){throw 'Stale base may execute.'}
+    $index=Read-IssueExecutionState $root 'fixture/queued' 66
+    if(@(Get-IssueExecutionOpenTasks $index).Count -ne 0 -or $index.tasks.Count -ne 2){throw 'Completed tasks leaked into compact queue.'}
+    $open=Read-IssueExecutionState $root 'fixture/dispatch' 12
+    if(@(Get-IssueExecutionOpenTasks $open).Count -ne 1 -or $open.openTasks[0].status -cne 'deferred'){throw 'Pending projection lost deferred task.'}
+    $legacy=Copy-IssueExecutionState $open
+    $legacy.PSObject.Properties.Remove('openTasks')
+    if(@(Get-IssueExecutionOpenTasks $legacy).Count -ne 1){throw 'Legacy migration lost pending task.'}
+    $labels=@{review='agent-review';approved='agent-approved';implement='implement'}
+    $observed=[pscustomobject]@{state='open';labels=@([pscustomobject]@{name='agent-review'})}
+    if((Get-IssueExecutionMilestone $observed $labels) -cne 'review'){throw 'Observed milestone not recorded.'}
+    $observed.labels+=@([pscustomobject]@{name='agent-approved'})
+    if((Get-IssueExecutionMilestone $observed $labels) -cne 'ambiguous'){throw 'Conflicting milestone not distinguished.'}
+    $observed.state='closed'
+    if((Get-IssueExecutionMilestone $observed $labels) -cne 'closed'){throw 'Closed issue not recognized.'}
     'PASS: per-issue durable events, cursor, idempotent replay, exact task identity, scope isolation and atomic revisions.'
 }finally{
     $resolved=(Resolve-Path -LiteralPath $root).Path

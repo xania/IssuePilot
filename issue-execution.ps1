@@ -8,7 +8,7 @@ function Get-IssueExecutionPath([string]$Root,[string]$Repository,[int]$Issue) {
 }
 function New-IssueExecutionState([string]$Repository,[int]$Issue) {
     $null=Get-IssueExecutionPath '.' $Repository $Issue
-    [pscustomobject]@{version=1;repository=$Repository.ToLowerInvariant();issue=$Issue;revision=0L;cursor=0L;claim=$null;fence=0L;events=@();tasks=@()}
+    [pscustomobject]@{version=1;repository=$Repository.ToLowerInvariant();issue=$Issue;revision=0L;cursor=0L;claim=$null;fence=0L;events=@();tasks=@();openTasks=@()}
 }
 function Copy-IssueExecutionState($State) {
     $State|ConvertTo-Json -Depth 16 -Compress|ConvertFrom-Json -ErrorAction Stop
@@ -131,14 +131,35 @@ function Apply-IssueTaskEvent($Tasks,$Event) {
     $updated=[pscustomobject]@{id=$previous.id;phase=$previous.phase;priority=$Event.priority;head=$previous.head;base=$previous.base;status=$Event.kind;summary=$Event.summary;lastEvent=$Event.sequence}
     @($next|ForEach-Object {if($_.id -ceq $previous.id){$updated}else{$_}})
 }
+function Get-IssueExecutionOpenTasks($State) {
+    # Older pilot files have no compact projection. Reconstruct once from
+    # their existing materialized tasks, never replay the event history.
+    if(!$State.PSObject.Properties['openTasks']){
+        return @($State.tasks|Where-Object status -in 'queued','deferred','claimed')
+    }
+    if($State.openTasks -isnot [array]){throw 'Invalid open-task projection.'}
+    $seen=[Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
+    foreach($task in $State.openTasks){
+        if(!$task.id -or !$seen.Add([string]$task.id) -or $task.status -cnotin 'queued','deferred','claimed' -or $task.lastEvent -gt $State.cursor){throw 'Invalid open-task projection.'}
+        $task
+    }
+}
 function Advance-IssueExecutionCursor($State,[string]$Actor,[long]$Fence) {
     Assert-IssueExecutionClaim $State $Actor $Fence
     $pending=@(Get-IssueExecutionPendingEvents $State)
     if(!$pending.Count){return $State}
     $projection=@($State.tasks)
-    foreach($event in $pending){$projection=@(Apply-IssueTaskEvent $projection $event)}
+    $open=@(Get-IssueExecutionOpenTasks $State)
+    foreach($event in $pending){
+        $projection=@(Apply-IssueTaskEvent $projection $event)
+        $open=@($open|Where-Object id -cne $event.task)
+        if($event.kind -cin 'queued','claimed','deferred'){
+            $open+=@($projection|Where-Object id -ceq $event.task)
+        }
+    }
     $next=Copy-IssueExecutionState $State
     $next.tasks=$projection
+    $next|Add-Member NoteProperty openTasks @($open) -Force
     $next.cursor=[long]$pending[-1].sequence
     $next.revision=[long]$next.revision+1
     $next
@@ -159,6 +180,8 @@ function Read-IssueExecutionState([string]$Root,[string]$Repository,[int]$Issue)
     if($file.Attributes -band [IO.FileAttributes]::ReparsePoint -or $file.Length -gt 16777216){throw 'Issue ledger exceeds safe storage scope.'}
     $value=Get-Content -LiteralPath $path -Raw|ConvertFrom-Json -ErrorAction Stop
     Test-IssueExecutionIdentity $value $Repository $Issue
+    if(!$value.PSObject.Properties['openTasks']){$value|Add-Member NoteProperty openTasks @(Get-IssueExecutionOpenTasks $value)}
+    $null=@(Get-IssueExecutionOpenTasks $value)
     $value
 }
 function Write-IssueExecutionState([string]$Root,$State,[long]$ExpectedRevision,[string]$Actor,[switch]$RecoverAbandoned) {
@@ -190,7 +213,7 @@ function Write-IssueExecutionState([string]$Root,$State,[long]$ExpectedRevision,
         # A claim or release is only an ownership transition, never a
         # backdoor for changing events or cursor while changing ownership.
         if($RecoverAbandoned -or !$current.claim -or !$State.claim){
-            foreach($field in 'cursor','events','tasks'){
+            foreach($field in 'cursor','events','tasks','openTasks'){
                 if((ConvertTo-Json -InputObject $State.$field -Depth 16 -Compress) -cne (ConvertTo-Json -InputObject $current.$field -Depth 16 -Compress)){throw 'Claim transition changed execution data.'}
             }
         }

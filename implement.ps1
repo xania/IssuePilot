@@ -246,7 +246,14 @@ try {
                 $settledThisRun[$entry.Item.Key]=@{Item=$entry.Item;RetryAfter=[datetime]::UtcNow.AddSeconds([Math]::Max(5,[int]$cfg.pollSeconds))}
             }
             if($entry.Execution){
-                try {$null=Close-IssueExecutionAttempt $executionRoot $entry.Execution $attemptOutcome}
+                try {
+                    $milestone='unknown'
+                    try{
+                        $observed=Invoke-Checked gh @('api',"repos/$($entry.Item.Repo)/issues/$($entry.Item.Number)",'--jq','{state,labels: [.labels[]|{name}]}')|ConvertFrom-Json
+                        $milestone=Get-IssueExecutionMilestone $observed $labels
+                    }catch{Write-Warning 'Remote milestone could not be observed; local attempt outcome is retained.'}
+                    $null=Close-IssueExecutionAttempt $executionRoot $entry.Execution $attemptOutcome $milestone
+                }
                 catch { $failed++; Write-Warning "Local execution state could not record $id : $_" }
             }
             Remove-Job $entry.Job
