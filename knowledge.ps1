@@ -188,7 +188,7 @@ function Get-KnowledgeUsage([string]$AgentOutputFile) {
     if($totals.turns){$totals.uncached=$totals.input-$totals.cached;return $totals}
     return $null
 }
-function Complete-KnowledgeTrial($Trial,$Feedback,[string]$Verdict,[string]$OutputFile) {
+function Complete-KnowledgeTrial($Trial,$Feedback,[string]$Verdict,[string]$OutputFile,$ReviewDiscovery=$null) {
     if(!$Trial){return}
     $Trial.timer.Stop()
     $events=@(foreach($id in $Trial.returned){
@@ -203,7 +203,11 @@ function Complete-KnowledgeTrial($Trial,$Feedback,[string]$Verdict,[string]$Outp
     if($Trial.PSObject.Properties['phase']){
         $record['phase']=$Trial.phase;$record['base']=$Trial.base;$record['pr']=$Trial.pr
         $record['contextBytes']=$Trial.contextBytes
+        if($Trial.phase -ceq 'review' -and $Trial.PSObject.Properties['reviewBriefDelivered'] -and $Trial.reviewBriefDelivered -is [bool]){
+            $record['reviewBriefDelivered']=($Trial.deliveryConfirmed -eq $true -and $Trial.reviewBriefDelivered)
+        }
     }
+    if($ReviewDiscovery -and $Trial.deliveryConfirmed){$record['reviewDiscovery']=$ReviewDiscovery}
     Write-KnowledgeJsonOnce (Join-Path (Join-Path $Trial.root 'trials') "$($Trial.id).json") $record
 }
 
@@ -347,15 +351,31 @@ function Get-KnowledgePilotReport([string]$Root,[string]$RunsRoot,[switch]$ByIss
         $usage=@($legacy|Where-Object {$_.actualModelUsage})
         $actualInput=(Get-KnowledgeSum @($usage|ForEach-Object {$_.actualModelUsage}) input)+$measured.input
         $actualCached=(Get-KnowledgeSum @($usage|ForEach-Object {$_.actualModelUsage}) cached)+$measured.cached
-        $reviewInvocations=@($groupInvocations|Where-Object {$_.role -ceq 'independent-review'})
+        $reviewInvocations=@($groupInvocations|Where-Object {$_.role -ceq 'independent-review' -and $_.launched -eq $true})
         $recoveries=@($items|ForEach-Object {Get-KnowledgeRecoveryEvidence $_ $RunsRoot}|Where-Object {$_})
         $repairAttempts=@($recoveries|ForEach-Object {@($_.attempts)}|Where-Object {$_})
         $repairUsage=@($repairAttempts|Where-Object {$null -ne $_.input_tokens -and $null -ne $_.cached_input_tokens -and $null -ne $_.output_tokens})
+        $reviewPopulation=@(if($items[0].PSObject.Properties['phase'] -and $items[0].phase -ceq 'review'){
+            $reviewIds=@($legacy|ForEach-Object {$_.trial})+@($reviewInvocations|ForEach-Object {$_.trial})
+            $items|Where-Object {$_.trial -cin $reviewIds}
+        })
+        $discovery=@($reviewPopulation|Where-Object {$_.PSObject.Properties['reviewDiscovery'] -and $_.reviewDiscovery}|ForEach-Object {$_.reviewDiscovery})
+        $reviewCount=$reviewPopulation.Count
+        # Delivery evidence is dispatcher-owned and independent of whether the
+        # model returned a usable discovery marker. Older rows may lack it.
+        $delivery=@(foreach($review in $reviewPopulation){
+            if($review.PSObject.Properties['reviewBriefDelivered'] -and $review.reviewBriefDelivered -is [bool]){
+                $review.reviewBriefDelivered
+            }elseif($review.PSObject.Properties['reviewDiscovery'] -and $review.reviewDiscovery -and
+                $review.reviewDiscovery.PSObject.Properties['briefAvailable'] -and $review.reviewDiscovery.briefAvailable -is [bool]){
+                $review.reviewDiscovery.briefAvailable
+            }
+        })
         [pscustomobject]@{
             repo=$items[0].repo;signature=$items[0].signature;environment=$items[0].environment;mode=$items[0].mode;phase=if($items[0].PSObject.Properties['phase']){$items[0].phase}else{'error-triage'}
             issue=if($ByIssue){$items[0].issue}else{$null}
             pr=if($ByIssue -and $items[0].PSObject.Properties['pr']){$items[0].pr}else{$null}
-            reviewRounds=if($items[0].PSObject.Properties['phase'] -and $items[0].phase -ceq 'review'){$legacy.Count+@($reviewInvocations|Group-Object trial).Count}else{0}
+            reviewRounds=$reviewCount
             trials=$items.Count;misses=@($items|Where-Object {!$_.records.Count}).Count
             returned=$records.Count;selected=@($records|Where-Object {$_.PSObject.Properties['selected'] -and $_.selected}).Count;loaded=@($records|Where-Object loaded).Count
             used=@($records|Where-Object {$_.used -eq $true}).Count
@@ -376,6 +396,23 @@ function Get-KnowledgePilotReport([string]$Root,[string]$RunsRoot,[switch]$ByIss
             actualCachedTokens=$actualCached
             actualUncachedTokens=$actualInput-$actualCached
             actualOutputTokens=(Get-KnowledgeSum @($usage|ForEach-Object {$_.actualModelUsage}) output)+$measured.output
+            reviewDiscoverySamples=$discovery.Count
+            reviewDiscoveryMissing=$reviewCount-$discovery.Count
+            reviewsWithBrief=@($delivery|Where-Object {$_ -eq $true}).Count
+            reviewBriefDeliveryUnknown=$reviewCount-$delivery.Count
+            reviewZeroNewFindings=@($discovery|Where-Object {$_.newTotal -eq 0 -and ($_.PSObject.Properties['reportedOmitted'] -and $null -ne $_.reportedOmitted -and $_.reportedOmitted -eq 0) -and (!$_.PSObject.Properties['uncertainNew'] -or !$_.uncertainNew)}).Count
+            reviewFindingsFromBrief=Get-KnowledgeSum $discovery briefOnly
+            reviewFindingsIndependentAdditional=Get-KnowledgeSum $discovery independentOnly
+            reviewFindingsBoth=Get-KnowledgeSum $discovery both
+            reviewFindingsUnknown=Get-KnowledgeSum $discovery unknown
+            reviewNewFindings=Get-KnowledgeSum $discovery newTotal
+            reviewBlockingFindings=Get-KnowledgeSum $discovery blocking
+            reviewFindingCapReached=@($discovery|Where-Object capReached).Count
+            reviewFindingOmissionSamples=@($discovery|Where-Object {$_.PSObject.Properties['reportedOmitted'] -and $null -ne $_.reportedOmitted}).Count
+            reviewFindingsReportedOmitted=Get-KnowledgeSum $discovery reportedOmitted
+            reviewFindingRetentionOverflow=Get-KnowledgeSum $discovery retentionOverflow
+            reviewDiscoveryHistoryOverflow=@($discovery|Where-Object {$_.PSObject.Properties['identityOverflow'] -and $_.identityOverflow}).Count
+            reviewDiscoveryUncertainNew=Get-KnowledgeSum $discovery uncertainNew
             elapsedMs=Get-KnowledgeSum $items elapsedMs
             lookupMs=Get-KnowledgeSum $items lookupMs
             repairProposed=@($items|Where-Object triageVerdict -eq 'REPAIR').Count

@@ -26,6 +26,7 @@ $local = $worktree = $pr = $published = $null
 $stage = 'claim'
 $claimed = $false
 $implementationFinalized = $false
+$outcome = $null
 $script:claimedHandoffs=@()
 $workflowSlot=$null
 $selfMaintenanceRoot=$null
@@ -51,7 +52,7 @@ function Invoke-Codex($Settings,$PromptText,$Sandbox,$OutputFile) {
                 $trial.contextBytes += [Text.Encoding]::UTF8.GetByteCount($receiptContext)
                 $trial.estimatedContextTokens += [int][Math]::Ceiling($receiptContext.Length/4.0)
             }
-            $PromptText += [Environment]::NewLine+'For EVERY outcome, including failure or REVIEW, append exactly one IMPLEMENTATION_HANDOVER_JSON: object with summary and next (short ASCII descriptions, no secrets, commands or raw logs). Keep the status first. This local-only marker is advisory and must not be included in public clarification text.'
+            $PromptText += [Environment]::NewLine+'For EVERY outcome, including failure or REVIEW, append exactly one IMPLEMENTATION_HANDOVER_JSON: object with summary, next, and review (object with exactly assumptions, decisions, changes, verification, failedAttempts, risks; each <=140 ASCII chars). State rationale and alternative, actual checks only and mark unchecked items. Use factual evidence such as Tests not run locally. or Checks passed: 15. Use empty strings if unknown or not applicable. No secrets, commands, parentheses or raw logs. Keep the status first. This local-only marker is advisory and must not be included in public clarification text.'
             Save-ImplementationReceipt $trial $phaseGoal $attemptId 'started'
         }catch{Write-Warning 'Could not persist implementation attempt start.'}
     }
@@ -343,13 +344,16 @@ Follow with a concise public Markdown review including evidence, file locations 
         if($checks.State -ceq 'stale'){Requeue-StaleReview $checks.Current $sha $reviewBase;return}
         $text += [Environment]::NewLine+"Current required checks: $($checks.Required). All checks: $($checks.All). Exact CI evidence: $($checks.State). $($pr.url)/checks"
         $reviewPhaseTrial=$null
+        $reviewPromptEvidence=$null
         try{
             $phaseRoot=Join-Path (Split-Path $locks -Parent) 'knowledge-v1'
             $phaseGoal=Get-KnowledgeHash "$($issue.title)|$($issue.body)"
             $phasePaths=@((Invoke-GuardedCheckoutGit $local @('diff','--name-only',"$mergeBase..$sha")) -split '\r?\n'|Where-Object {$_})
             $phaseResolve={param($path) Get-PhaseBlob $worktree $sha $path}
             $reviewPhaseTrial=New-PhaseKnowledgeTrial $phaseRoot $cfg $repo $n $sha $reviewBase 'review' $phaseGoal $phasePaths $runDir $phaseResolve $pr.number -RecordOnlyWhenOff
-            $text=Add-PhaseKnowledgePrompt $text $reviewPhaseTrial
+            $reviewPrompt=New-PhaseKnowledgePrompt $text $reviewPhaseTrial
+        $text=$reviewPrompt.prompt
+        $reviewPromptEvidence=$reviewPrompt.evidence
         }catch{Write-Warning 'Optional phase knowledge unavailable; direct review continues.'}
         $text+=[Environment]::NewLine+(Get-ReviewFollowupInstructions)
         # A review is a paid GPT session, regardless of the implementation provider.
@@ -384,11 +388,11 @@ Follow with a concise public Markdown review including evidence, file locations 
         $null = Invoke-Checked gh @('pr','comment',$pr.url,'--body',$note)
         if($reviewPhaseTrial){
             try {
-                $phaseOutput=Read-PhaseKnowledgeOutput $phaseLines $reviewPhaseTrial $phaseResolve
-                $reviewPhaseTrial.deliveryConfirmed=$true
-                Complete-KnowledgeTrial $reviewPhaseTrial $phaseOutput.feedback $verdict $file
+                $phaseOutput=Read-PhaseKnowledgeOutput $phaseLines $reviewPhaseTrial $phaseResolve $reviewPromptEvidence
+                $completedReviewTrial=New-CompletedReviewTrial $reviewPhaseTrial $reviewPromptEvidence
+                Complete-KnowledgeTrial $completedReviewTrial $phaseOutput.feedback $verdict $file -ReviewDiscovery $phaseOutput.discovery
                 Save-PhaseObservations $phaseRoot $phaseOutput.records
-                Save-PhaseHandover $phaseRoot $repo $n $sha $reviewBase 'review' $phaseGoal $phasePaths $phaseOutput.records $pr.number $verdict $phaseOutput.findings -Verification $checks.State
+                Save-PhaseHandover $phaseRoot $repo $n $sha $reviewBase 'review' $phaseGoal $phasePaths $phaseOutput.records $pr.number $verdict $phaseOutput.findings -Verification $checks.State -ReviewHistory $phaseOutput.reviewHistory
             }catch{Write-Warning 'Optional direct review telemetry could not be persisted.'}
         }
         if($reviewResult.warnings.Count){
@@ -582,7 +586,12 @@ try {
             $phasePull=if($pr){$pr.number}else{0}
             $priorReview=Read-PhaseHandover $phaseRoot $repo $n $implementationStartHead $baseSha 'review' $phaseGoal $phasePull
             $priorFindings=@(if($priorReview -and $priorReview.PSObject.Properties['findings']){$priorReview.findings})
-            Save-PhaseHandover $phaseRoot $repo $n $implementationStartHead $baseSha 'planning' $phaseGoal $phasePaths @() $phasePull 'planned' $priorFindings
+            $planningHistory=if($priorReview -and $priorReview.PSObject.Properties['reviewHistory']){$priorReview.reviewHistory}
+            if(!$planningHistory -and $phasePull -gt 0 -and (Get-Variable -Name handoffsVerified -ValueOnly -ErrorAction SilentlyContinue)){
+                $verifiedCorrection=Get-LocalCorrectionHandoff
+                $planningHistory=Read-PhaseCorrectionHistory $phaseRoot $repo $n $initialRefs.Head $baseSha $phaseGoal $phasePull $verifiedCorrection $initialRefs.Pull
+            }
+            Save-PhaseHandover $phaseRoot $repo $n $implementationStartHead $baseSha 'planning' $phaseGoal $phasePaths @() $phasePull 'planned' $priorFindings -ReviewHistory $planningHistory
             $implementationPhaseTrial=New-PhaseKnowledgeTrial $phaseRoot $cfg $repo $n $implementationStartHead $baseSha 'implementation' $phaseGoal $phasePaths $runDir $phaseResolve $phasePull -RecordOnlyWhenOff
         } catch {Write-Warning 'Optional phase knowledge unavailable; ordinary implementation continues.'}
         . "$PSScriptRoot/implementation.ps1"
@@ -723,7 +732,7 @@ try {
         if($implementationPhaseTrial -and $pr){
             try {
                 $phaseVerification=if($verificationPolicy -and (Test-RepositoryVerificationRecord $verification $verificationPolicy $verifiedHead $baseSha)){$verification.status}else{'clean-candidate'}
-                Save-PhaseHandover $phaseRoot $repo $n $verifiedHead $baseSha 'implementation' $phaseGoal @($diff -split '\r?\n'|Where-Object {$_}) $phaseObservations $pr.number 'published' $phaseFindings $phaseSummary $phaseVerification
+                Save-PhaseHandover $phaseRoot $repo $n $verifiedHead $baseSha 'implementation' $phaseGoal @($diff -split '\r?\n'|Where-Object {$_}) $phaseObservations $pr.number 'published' $phaseFindings $phaseSummary $phaseVerification -ReviewHistory $implementationPhaseTrial.priorReviewHistory
             } catch {Write-Warning 'Optional implementation handover could not be persisted; fresh review still required.'}
         }
         if($script:latestImplementationReceipt -and $pr -and $implementationResultHead -ceq $verifiedHead -and $script:latestImplementationReceipt.trial.base -ceq $baseSha){
