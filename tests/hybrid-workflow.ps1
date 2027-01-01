@@ -27,7 +27,7 @@ foreach ($status in 'REVIEW','NEEDS_CLOUD','COMPLETE','CHANGES_REQUESTED','HUMAN
 . (Join-Path $PSScriptRoot '../phase-knowledge.ps1')
 # Load only read-only approval helpers; common.ps1 otherwise initializes live state.
 $commonAst=[Management.Automation.Language.Parser]::ParseFile((Join-Path $PSScriptRoot '../common.ps1'),[ref]$null,[ref]$null)
-foreach($name in 'Read-CiReviewApproval','Test-CiReviewApproval','Move-StateFileWithRetry'){
+foreach($name in 'Read-CiReviewApproval','Test-CiReviewApproval','Move-StateFileWithRetry','Test-OnlyApprovedIssue','Get-RetainableReviewApproval'){
     $definition=$commonAst.Find({param($node) $node -is [Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -eq $name},$true)
     . ([scriptblock]::Create($definition.Extent.Text))
 }
@@ -42,7 +42,7 @@ $n=36
 $branch='readypilot/issue-36'
 $pr=[pscustomobject]@{number=44;url='https://example.invalid/pr/44';headRefOid='head';baseRefName='main'}
 $cfg=@{codex=@{implementation=@{};fallback=@{model=$null};review=@{};maxFallbackAttempts=1}}
-$labels=@{human='human-review';implement='implement';approved='agent-approved';review='agent-review';error='error'}
+$labels=@{human='human-review';implement='implement';approved='agent-approved';review='agent-review';error='error';inProgress='in-progress';changes='changes-requested'}
 $cancel=Join-Path $root 'cancel'
 $issue=@{title='Fixture';body='Do the task and verify with tests.'}
 $Mode='Pipeline'
@@ -542,6 +542,30 @@ try {
         Reset-Test $race
         Invoke-HybridReview ("Review this fixture." + [Environment]::NewLine + (Get-CodingStandards)) 'head' 'base' -CloudOnly
         if ($merges -or $disposition -ne 'agent-review') {throw "Stale PR metadata allowed a merge after $race"}
+    }
+    # Real exact record + marker with only live base moved must not remove
+    # approval or permit merge; scanner will prove integration independently.
+    foreach($staleCase in 'base-only','head-changed','user-review','missing-marker'){
+        Reset-Test "retention-stale-$staleCase"
+        & {
+            $oldHead='a'*40;$oldBase='b'*40;$newBase='c'*40
+            $pr=@{number=44;url='https://github.com/fixture/project/pull/44';headRefOid=$oldHead;baseRefName='main'}
+            $current=@{number=44;url=$pr.url;state='OPEN';headRefOid=$oldHead;baseRefOid=$oldBase;
+                headRefName=$branch;baseRefName='main';isCrossRepository=$false}
+            function Get-LiveBranchCommit($Repository,$Name){
+                if($Name -ceq 'main'){return $newBase}
+                if($Name -ceq $branch){if($staleCase -ceq 'head-changed'){return ('d'*40)};return $oldHead}
+                throw 'Unexpected ref'
+            }
+            function Get-Issue($Number){return @{state='open';labels=@(@{name=$(if($staleCase -ceq 'user-review'){'agent-review'}else{'agent-approved'})})}}
+            Write-HybridRecord 'ci-review' @{pr=44;url=$pr.url;sha=$oldHead;base=$oldBase;verdict='APPROVED';reviewedAt='2026-12-30T08:00:00Z'}
+            if($staleCase -cne 'missing-marker'){"44:$oldHead"|Set-Content -LiteralPath (Join-Path $locks "$key.approved")}
+            Requeue-StaleReview $current $oldHead $oldBase
+            $next=Get-Content -LiteralPath (Join-Path $runDir 'pipeline-next')
+            if($staleCase -ceq 'base-only'){
+                if($disposition -or $merges -or $next -cne 'rescan' -or (Read-CiReviewApproval $key).sha -cne $oldHead){throw 'Approved base-only stale check lost evidence or bypassed fresh CI'}
+            }elseif($disposition -cne 'agent-review' -or $merges -or $next -cne 'review'){throw "$staleCase incorrectly retained approval"}
+        }
     }
     Reset-Test 'stale-approval'
     '44:previous-head' | Set-Content (Join-Path $locks "$key.approved")

@@ -5,7 +5,7 @@ $ErrorActionPreference = 'Stop'
 . (Join-Path $PSScriptRoot '../hybrid-review.ps1')
 . (Join-Path $PSScriptRoot '../phase-knowledge.ps1')
 $commonAst=[Management.Automation.Language.Parser]::ParseFile((Join-Path $PSScriptRoot '../common.ps1'),[ref]$null,[ref]$null)
-foreach($name in 'Read-CiReviewApproval','Test-CiReviewApproval'){
+foreach($name in 'Read-CiReviewApproval','Test-CiReviewApproval','Test-OnlyApprovedIssue','Get-RetainableReviewApproval'){
     $definition=$commonAst.Find({param($node) $node -is [Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -eq $name},$true)
     . ([scriptblock]::Create($definition.Extent.Text))
 }
@@ -60,6 +60,7 @@ function Test-UsagePauseError($ErrorRecord) { return $false }
 function Set-ClosedPRStatus($Pull) { throw 'Unexpected closed PR' }
 function Request-Human($Message) { $script:status = 'human-review'; $script:reason = $Message }
 function Set-IssueStatus($Label,$Color) { $script:status = $Label }
+function Get-Issue($Number){return @{state='open';labels=@(@{name='agent-review'})}}
 function Write-HybridRecord($Suffix,$Record) {
     $Record | ConvertTo-Json | Set-Content -LiteralPath (Join-Path $locks "$key.$Suffix.json")
 }
@@ -131,7 +132,7 @@ $repo='fixture/project'
 $issue = @{title='Fixture';body='Tests required'}
 $cfg = @{codex=@{review=@{}}}
 $AllowPaidReview=$true; $AllowHybridReview=$false
-$labels = @{human='human-review';approved='agent-approved';changes='changes-requested';review='agent-review';error='error'}
+$labels = @{human='human-review';approved='agent-approved';changes='changes-requested';review='agent-review';error='error';implement='implement';inProgress='in-progress'}
 $executionTask=$null
 $local=$root
 $locks=(New-Item -ItemType Directory (Join-Path $root 'locks')).FullName

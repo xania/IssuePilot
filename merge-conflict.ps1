@@ -100,6 +100,46 @@ First line must be COMPLETE, REVIEW, or BLOCKED. COMPLETE means every conflict h
     return [pscustomobject]@{Outcome='COMPLETE';Question=''}
 
 }
+# Read the raw NUL-delimited tree delta using the existing strict UTF-8,
+# non-logging Git process. Accept only ordinary, uniquely named file changes.
+# A malformed/ambiguous delta, gitlink, symlink, or unusual path requires review.
+function Get-ReviewRetentionDelta([string]$Tree,[string]$BaseSha,[string]$Head) {
+    if($BaseSha -cnotmatch '^[a-f0-9]{40}$' -or $Head -cnotmatch '^[a-f0-9]{40}$'){return}
+    try {
+        $git=Get-GuardedCheckoutArguments $Tree
+        Assert-SubmoduleGitConfig $git
+        $raw=Invoke-PrivateGit ($git+@('diff','--raw','--no-abbrev','--no-renames','--no-ext-diff','--no-textconv','--ignore-submodules=none','--no-relative','--no-color','-z',$BaseSha,$Head,'--'))
+        Assert-SubmoduleGitConfig $git
+        if($raw.exitCode -ne 0 -or !$raw.output -or $raw.output.Length -gt 1048576 -or !$raw.output.EndsWith([char]0)){return}
+        $parts=$raw.output.Split([char]0)
+        if($parts.Count -lt 3 -or ($parts.Count % 2) -ne 1 -or $parts[-1] -cne ''){return}
+        $paths=[Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+        for($i=0;$i -lt $parts.Count-1;$i+=2){
+            if($parts[$i] -cnotmatch '\A:(000000|100644|100755) (000000|100644|100755) ([a-f0-9]{40}) ([a-f0-9]{40}) ([AMD])\z'){return}
+            $before=$Matches[1];$after=$Matches[2];$beforeBlob=$Matches[3];$afterBlob=$Matches[4];$status=$Matches[5]
+            $zero='0'*40
+            if(($before -ceq '000000') -ne ($beforeBlob -ceq $zero) -or ($after -ceq '000000') -ne ($afterBlob -ceq $zero) -or
+                ($status -ceq 'A') -ne ($before -ceq '000000') -or ($status -ceq 'D') -ne ($after -ceq '000000')){return}
+            $path=$parts[$i+1]
+            if($path -cnotmatch '\A[A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]+)*\z' -or
+                @($path.Split('/')|Where-Object {$_ -cin '.','..' -or $_.EndsWith('.')}).Count -or !$paths.Add($path)){return}
+        }
+        return $raw.output
+    }catch{return}
+}
+function Test-UnchangedReviewIntegration([string]$Tree,[string]$OldBase,[string]$OldHead,[string]$NewBase,[string]$NewHead,[string]$ExpectedTree) {
+    # The normal integration path has already checked the tree and parents.
+    # Recheck the unique common ancestor and exact topology here; only the
+    # dispatcher-produced clean merge is eligible to call this proof.
+    try {
+        if((Invoke-GuardedCheckoutGit $Tree @('merge-base','--all',$OldHead,$NewBase)) -cne $OldBase -or
+            (Invoke-GuardedCheckoutGit $Tree @('show','-s','--format=%P',$NewHead)) -cne "$OldHead $NewBase" -or
+            (Invoke-GuardedCheckoutGit $Tree @('rev-parse',($NewHead+'^{tree}'))) -cne $ExpectedTree){return $false}
+        $before=Get-ReviewRetentionDelta $Tree $OldBase $OldHead
+        $after=Get-ReviewRetentionDelta $Tree $NewBase $NewHead
+        return ([bool]$before -and [bool]$after -and $before -ceq $after)
+    }catch{return $false}
+}
 function Invoke-MergeConflictRepair {
     $listed=Get-OpenPR $repo $n
     if (!(Test-IntegrationPR $listed $listed $repo $n)) { return }
@@ -127,6 +167,7 @@ function Invoke-MergeConflictRepair {
         if ($ancestry.exitCode -eq 0) { return }
         if ($ancestry.exitCode -ne 1) { throw 'Could not verify base ancestry.' }
         $common=Invoke-Checked git @('-C',$local,'merge-base',$head,$baseSha)
+        $priorApproval=Get-RetainableReviewApproval $key $pr (Get-Issue $n) $labels $head $common
         if ($listed.baseRefOid -cnotin $baseSha,$common -or $pr.baseRefOid -cnotin $baseSha,$common) {
             throw 'PR base metadata matches neither the verified tip nor the common ancestor.'
         }
@@ -178,6 +219,14 @@ function Invoke-MergeConflictRepair {
         $parents=(Invoke-Checked git @('-C',$worktree,'show','-s','--format=%P',$newHead)) -split ' '
         if ($parents.Count -ne 2 -or $parents[0] -cne $head -or $parents[1] -cne $baseSha) { throw 'Unexpected merge commit parents.' }
         Prepare-WorktreeSubmodules $worktree $cfg $newHead -VerifyOnly
+        $retainApproval=$priorApproval -and $merge.exitCode -eq 0 -and !$paths.Count -and
+            (Test-UnchangedReviewIntegration $worktree $common $head $baseSha $newHead $expectedTree)
+        $strictPolicy=Get-Variable -Name strictVerificationPolicy -ValueOnly -ErrorAction SilentlyContinue
+        if($retainApproval -and $strictPolicy){
+            # Retention cannot skip a separately configured strict fixture.
+            $strictRecord=Invoke-StrictVerificationPhase $strictPolicy $worktree $newHead $baseSha
+            $retainApproval=Test-StrictVerificationRecord $strictRecord $strictPolicy $newHead $baseSha -Passed
+        }
         $verificationPolicy=Get-Variable -Name verificationPolicy -ValueOnly -ErrorAction SilentlyContinue
         if ($verificationPolicy) {
             $verification=Invoke-RepositoryVerification $verificationPolicy $worktree $newHead $baseSha
@@ -187,6 +236,10 @@ function Invoke-MergeConflictRepair {
         Assert-IntegrationWorkspace $local $pr.headRefName $head $managedPath $cfg
         $currentIssue=Invoke-Checked gh @('api',"repos/$repo/issues/$n") | ConvertFrom-Json
         if (!(Test-IntegrationIssue $currentIssue $labels $n) -or (Test-Blocked $currentIssue $repo)) { return }
+        if($retainApproval){
+            $currentApproval=Get-RetainableReviewApproval $key $pr $currentIssue $labels $head $common
+            $retainApproval=$currentApproval -and $currentApproval.reviewedAt -ceq $priorApproval.reviewedAt
+        }
         $stage='merge conflict publication'
         Set-RunStage $stage
         $latest=Get-ConflictPR $pr.url
@@ -219,7 +272,10 @@ function Invoke-MergeConflictRepair {
         $confirmed=$false
         for ($i=0;$i -lt 6;$i++) {
             $latest=Get-ConflictPR $pr.url
-            if (Test-IntegrationPR $latest $expected $repo $n) { $confirmed=$true; break }
+            if (Test-IntegrationPR $latest $expected $repo $n) {
+                $confirmed=$true
+                if(!$retainApproval -or $latest.baseRefOid -ceq $baseSha){break}
+            }else{$confirmed=$false}
             if ($i -lt 5) { Start-Sleep -Seconds 1 }
         }
         if (!$confirmed) { throw 'GitHub did not confirm the published PR head.' }
@@ -228,6 +284,20 @@ function Invoke-MergeConflictRepair {
         # task must never silently discharge unrelated implementation work.
         $currentIssue=Get-Issue $n
         if (!(Test-IntegrationIssue $currentIssue $labels $n)) { return }
+        if($retainApproval -and (Test-OnlyApprovedIssue $currentIssue $labels) -and
+            $latest.baseRefOid -ceq $baseSha -and
+            (Get-LiveBranchCommit $repo $base) -ceq $baseSha -and
+            (Get-LiveBranchCommit $repo $pr.headRefName) -ceq $newHead){
+            # The existing review remains a review of the identical feature
+            # delta, not a new model decision. Only advance the exact receipt.
+            Write-HybridRecord 'ci-review' @{pr=$pr.number;url=$pr.url;sha=$newHead;base=$baseSha;verdict='APPROVED';
+                reviewedAt=$priorApproval.reviewedAt;retainedFrom=@{sha=$head;base=$common}}
+            "$($pr.number):$newHead"|Set-Content -LiteralPath $approval -ErrorAction Stop
+            Remove-Item -LiteralPath $attemptPath -ErrorAction SilentlyContinue
+            Set-Content -LiteralPath (Join-Path $runDir 'pipeline-next') 'ci-gate'
+            Write-Host "Published unchanged feature integration to $($pr.url). Independent review retained; fresh exact-head CI remains required."
+            return
+        }
         if ($labels.implement -in $currentIssue.labels.name) { Set-IssueStatus $labels.implement '1D76DB' }
         else { Set-IssueStatus $labels.review '5319E7' }
         Remove-Item -LiteralPath $attemptPath -ErrorAction SilentlyContinue

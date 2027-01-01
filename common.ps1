@@ -596,6 +596,29 @@ function Test-CiReviewApproval($Record,$Pull) {
     return ($Record -and $Pull -and $Pull.state -ceq 'OPEN' -and $Record.pr -eq $Pull.number -and
         $Record.url -ceq $Pull.url -and $Record.sha -ceq $Pull.headRefOid -and $Record.base -ceq $Pull.baseRefOid)
 }
+# Retention is available only while the issue still has exactly the approved
+# workflow disposition, never on a request for implementation or fresh review.
+function Test-OnlyApprovedIssue($Item,$Labels) {
+    if(!$Item -or $Item.state -ine 'open'){return $false}
+    $names=@($Item.labels | ForEach-Object {$_.name})
+    $workflow=@($Labels.implement,$Labels.inProgress,$Labels.review,$Labels.approved,$Labels.changes,$Labels.human,$Labels.error)
+    $actual=@($names|Where-Object {$_ -in $workflow})
+    return ($actual.Count -eq 1 -and $actual[0] -ceq $Labels.approved)
+}
+function Get-RetainableReviewApproval([string]$Key,$Pull,$Item,$Labels,[string]$Sha,[string]$BaseSha) {
+    if($Sha -cnotmatch '^[a-f0-9]{40}$' -or $BaseSha -cnotmatch '^[a-f0-9]{40}$' -or
+        !(Test-OnlyApprovedIssue $Item $Labels) -or !$Pull -or $Pull.state -cne 'OPEN' -or
+        $Pull.isCrossRepository -isnot [bool] -or $Pull.isCrossRepository -or $Pull.headRefOid -cne $Sha){return}
+    $record=Read-CiReviewApproval $Key
+    if(!$record -or $record.pr -ne $Pull.number -or $record.url -cne $Pull.url -or
+        $record.sha -cne $Sha -or $record.base -cne $BaseSha -or
+        !$record.PSObject.Properties['reviewedAt'] -or !$record.reviewedAt){return}
+    $reviewTime=[datetimeoffset]::MinValue
+    if(![datetimeoffset]::TryParse([string]$record.reviewedAt,[ref]$reviewTime)){return}
+    $marker=Join-Path $locks "$Key.approved"
+    if(!(Test-Path -LiteralPath $marker) -or (Get-Content -LiteralPath $marker -Raw).Trim() -cne "$($Pull.number):$Sha"){return}
+    return $record
+}
 function Get-IssuePriority([string[]]$IssueLabels) {
     $normalized = @($IssueLabels | ForEach-Object { ([string]$_).Trim().ToLowerInvariant() })
     $high = 'priority-high' -cin $normalized

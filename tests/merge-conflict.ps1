@@ -12,6 +12,7 @@ $testCfg|ConvertTo-Json -Depth 9|Set-Content $ConfigPath
 . "$PSScriptRoot/../workspace.ps1"
 . "$PSScriptRoot/../cloud-fallback.ps1"
 . "$PSScriptRoot/../merge-conflict.ps1"
+. "$PSScriptRoot/../hybrid-review.ps1"
 $locks=Join-Path $dir 'locks'
 $null=New-Item -ItemType Directory $locks
 $usagePauseFile=Join-Path $locks 'codex-usage-pause.json'
@@ -55,7 +56,10 @@ function Get-ConflictPR($Url) {
         $result.baseRefName='other'
     }
     $result.headRefOid=Invoke-Checked git @('-C',$script:remote,'rev-parse','readypilot/issue-1')
-    if ($result.headRefOid -ne $script:prFixture.headRefOid) { $result.mergeable='MERGEABLE' }
+    if ($result.headRefOid -ne $script:prFixture.headRefOid) {
+        $result.mergeable='MERGEABLE'
+        $result.baseRefOid=Invoke-Checked git @('-C',$script:remote,'rev-parse','refs/heads/main')
+    }
     return $result
 }
 function Get-Issue($Number) { [pscustomobject]@{number=$Number;state='OPEN';labels=@([pscustomobject]@{name=$script:status})} }
@@ -196,16 +200,21 @@ function New-Scenario([string]$Scenario) {
     $script:runDir=Join-Path $path 'run';$null=New-Item -ItemType Directory $runDir
     $source=Join-Path $path 'source';$remote=Join-Path $path 'remote';$script:remote=$remote;$script:clone=Join-Path $path 'clone'
     $null=Invoke-Checked git @('init','-q','-b','main',$source)
-    'initial'|Set-Content "$source/conflict.txt"
+    if($Scenario -eq 'retain-overlap'){
+        @('initial')+@(1..10|ForEach-Object {"line $_"})+@('end')|Set-Content "$source/conflict.txt"
+    }else{'initial'|Set-Content "$source/conflict.txt"}
     'unchanged'|Set-Content "$source/unrelated.txt"
     $null=Invoke-Checked git @('-C',$source,'add','.')
     $null=Invoke-Checked git @('-C',$source,'commit','-qm','initial')
     $null=Invoke-Checked git @('-C',$source,'switch','-qc','readypilot/issue-1')
-    'topic'|Set-Content "$source/conflict.txt"
+    if($Scenario -eq 'retain-overlap'){
+        (Get-Content "$source/conflict.txt") -replace '^initial$','topic' |Set-Content "$source/conflict.txt"
+    }else{'topic'|Set-Content "$source/conflict.txt"}
     $null=Invoke-Checked git @('-C',$source,'commit','-qam','topic')
     $head=Invoke-Checked git @('-C',$source,'rev-parse','HEAD')
     $null=Invoke-Checked git @('-C',$source,'switch','-q','main')
-    if ($Scenario -in 'clean','cloud-clean','base-race','head-race','retarget','invalid-pr','invalid-base','divergent','push-delete','push-rewind','push-change') { 'base'|Set-Content "$source/base.txt" }
+    if ($Scenario -in 'clean','cloud-clean','base-race','head-race','retarget','invalid-pr','invalid-base','divergent','push-delete','push-rewind','push-change','retain-clean','retain-no-marker','retain-wrong-base','retain-review-label') { 'base'|Set-Content "$source/base.txt" }
+    elseif($Scenario -eq 'retain-overlap'){(Get-Content "$source/conflict.txt") -replace '^end$','base'|Set-Content "$source/conflict.txt"}
     else { 'base'|Set-Content "$source/conflict.txt" }
     $null=Invoke-Checked git @('-C',$source,'add','.')
     $null=Invoke-Checked git @('-C',$source,'commit','-qm','base')
@@ -216,6 +225,7 @@ function New-Scenario([string]$Scenario) {
     $script:issue=[pscustomobject]@{title='test';body='test';state='open';number=1;labels=@([pscustomobject]@{name=$labels.review})}
     Remove-Item (Join-Path $locks "$key.merge-conflict.json") -ErrorAction SilentlyContinue
     Remove-Item -LiteralPath (Join-Path $locks "$key.integration-hold") -ErrorAction SilentlyContinue
+    Remove-Item -LiteralPath (Join-Path $locks "$key.approved"),(Join-Path $locks "$key.ci-review.json") -ErrorAction SilentlyContinue
     return $remote
 }
 try {
@@ -335,6 +345,37 @@ try {
     Invoke-MergeConflictRepair
     Assert-True ($script:agentCalls -eq 0 -and $script:status -eq $labels.review) 'Up-to-date branch was not a no-op'
     Assert-True ((Invoke-Checked git @('-C',$remote,'rev-parse','refs/heads/readypilot/issue-1')) -eq $prFixture.headRefOid) 'No-op moved the head'
+    foreach($case in 'retain-clean','retain-no-marker','retain-wrong-base','retain-review-label','retain-overlap','retain-conflict'){
+        $remote=New-Scenario $case
+        $oldHead=$prFixture.headRefOid
+        $newBase=$prFixture.baseRefOid
+        $oldBase=Invoke-Checked git @('-C',$remote,'merge-base',$oldHead,$newBase)
+        $reviewedAt='2026-12-30T08:00:00.0000000Z'
+        Write-HybridRecord 'ci-review' @{pr=1;url=$prFixture.url;sha=$oldHead;base=$(if($case -eq 'retain-wrong-base'){$newBase}else{$oldBase});verdict='APPROVED';reviewedAt=$reviewedAt}
+        if($case -ne 'retain-no-marker'){"1:$oldHead"|Set-Content -LiteralPath $approval}
+        if($case -ne 'retain-review-label'){$script:status=$labels.approved}
+        $oldRecord=Read-CiReviewApproval $key
+        Invoke-MergeConflictRepair
+        $newHead=Invoke-Checked git @('-C',$remote,'rev-parse','refs/heads/readypilot/issue-1')
+        Assert-True ($newHead -cne $oldHead) "$case did not publish integration: $script:humanReason"
+        $record=Read-CiReviewApproval $key
+        $next=Get-Content -LiteralPath (Join-Path $runDir 'pipeline-next')
+        if($case -eq 'retain-clean'){
+            Assert-True ($script:status -ceq $labels.approved -and $script:agentCalls -eq 0 -and $next -ceq 'ci-gate') 'Unchanged approved feature did not retain review and queue fresh CI'
+            Assert-True ($record.sha -ceq $newHead -and $record.base -ceq $newBase -and $record.reviewedAt -ceq $oldRecord.reviewedAt -and
+                $record.retainedFrom.sha -ceq $oldHead -and $record.retainedFrom.base -ceq $oldBase -and
+                (Get-Content -LiteralPath $approval -Raw).Trim() -ceq "1:$newHead") 'Derived receipt lost original review timestamp or identity'
+            $prFixture.headRefOid=$newHead;$prFixture.baseRefOid=$newBase
+            $AllowAutoMerge=$true
+            $approvedItem=Get-Issue $n
+            Assert-True ((Get-JobKind $approvedItem $repo) -ceq 'ci-gate') 'Retained approval did not reach exact fresh CI gate'
+            $AllowAutoMerge=$false
+        }else{
+            Assert-True ($script:status -ceq $labels.review -and $next -ceq 'review' -and
+                !(Test-Path -LiteralPath $approval) -and $record.sha -ceq $oldHead) "$case incorrectly transferred prior approval"
+            Assert-True ($script:agentCalls -eq $(if($case -eq 'retain-conflict'){1}else{0})) "$case unexpected conflict-agent use"
+        }
+    }
     $trustHolds=0
     foreach ($scenario in 'push-delete','push-rewind','push-change') {
         $remote=New-Scenario $scenario
