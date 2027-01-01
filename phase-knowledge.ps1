@@ -335,7 +335,7 @@ function Add-PhaseKnowledgePrompt([string]$Prompt,$Trial) {
         $additional += [Environment]::NewLine+'Optionally report KNOWLEDGE_FEEDBACK_JSON: an array of id, used (boolean), effect (helped, no-effect, harmful, unused, unknown) for only the supplied IDs.'
     }
     $additional += [Environment]::NewLine+'Optionally append KNOWLEDGE_OBSERVATIONS_JSON: an array of up to two reusable observations or failed attempts, each with exactly kind, context, approach, outcome, alternative (short ASCII text, no commands, secrets or raw logs), and paths (one to three repository-relative files). Report only evidence you inspected. Include any local JSON markers before CI_GROUPS_JSON or FOLLOW_UPS_JSON; keep the required verdict first.'
-    $additional += [Environment]::NewLine+'PHASE_FINDINGS_JSON: each finding is an object with key (stable short slug), path, description, severity (blocking or nonblocking), state (open, corrected-pending-verification, verified-closed). Preserve the same key/path for a previously supplied finding. Only claim verified-closed after independent current-candidate review; only claim corrected-pending-verification after implementation. This is advisory; normal verdict and evidence requirements remain authoritative.'
+    $additional += [Environment]::NewLine+'PHASE_FINDINGS_JSON: each finding is an object with key (stable short slug), path, description, severity (blocking or nonblocking), state (open, corrected-pending-verification, verified-closed). Preserve the same key/path for a previously supplied finding. Only claim verified-closed after independent current-candidate review, including verified prior corrections alongside new blockers when changes are requested; only claim corrected-pending-verification after implementation. This is advisory; normal verdict and evidence requirements remain authoritative.'
     if($Trial.phase -ceq 'review'){
         $additional += [Environment]::NewLine+'Always include PHASE_FINDINGS_JSON for review as an object with findings (array of at most five) and omitted (nonnegative integer count of additional findings not listed; zero when complete). Report every blocker in public prose even if omitted from private telemetry. An empty review uses {"findings":[],"omitted":0}. For each new finding add origin: brief (from the six-field brief), independent (additional from diff/dependency review), both, or unknown. Preserve prior IDs; attribution is self-reported and does not affect verdict or gates.'
     }
@@ -410,7 +410,7 @@ function Read-PhaseFindings([string[]]$Lines,$Trial,[string]$Verdict,[scriptbloc
                 $new=New-PhaseFinding $Trial.repository $Trial.head $f.key $f.path $f.description $f.severity $f.state $ResolveBlob
                 $known=@($prior|Where-Object id -ceq $new.id)
                 if($f.state -ceq 'corrected-pending-verification' -and ($Trial.phase -cne 'implementation' -or !$known.Count -or $Verdict -cne 'COMPLETE')){throw 'Unsubstantiated corrected state'}
-                if($f.state -ceq 'verified-closed' -and ($Trial.phase -cne 'review' -or !$known.Count -or $Verdict -cne 'APPROVED')){throw 'Unsubstantiated verified state'}
+                if($f.state -ceq 'verified-closed' -and ($Trial.phase -cne 'review' -or !$known.Count -or $Verdict -cnotin 'APPROVED','CHANGES_REQUESTED')){throw 'Unsubstantiated verified state'}
                 if($Trial.phase -ceq 'implementation' -and $origins.ContainsKey($new.id)){
                     $new|Add-Member NoteProperty origin $origins[$new.id]
                 } elseif($Trial.phase -ceq 'review'){
@@ -506,11 +506,15 @@ function Test-ImplementationReceiptText([string]$Text,[switch]$LegacyPunctuation
     # Use one command vocabulary for standalone, introduced and embedded forms.
     $allowed=if($LegacyPunctuation){'\A[A-Za-z0-9 .,()''_/-]*\z'}else{'\A[A-Za-z0-9 .,''_/-]*\z'}
     if($Text.Length -gt 240 -or $Text -cnotmatch $allowed){return $false}
-    $tools='git|gh|dotnet|pwsh|powershell|cmd|bash|sh|curl|wget|sudo|ssh|scp|rm|del|mv|chmod|chown|docker|kubectl|npm|npx|pnpm|yarn|pip|pipx|python(?:[0-9]+(?:\.[0-9]+)?)?|node|terraform|az|rg|grep|echo|cat|ls|cd|mkdir|touch|whoami|shutdown|taskkill|schtasks|cmdkey|reg|net|sc|msbuild|java|javac|mvn|gradle|ruby|perl|php|cargo|rustc|dnf|apt|winget|choco|bun|deno|robocopy|xcopy|icacls|takeown|diskpart|systemctl|killall|pkill'
+    $tools='git|gh|dotnet|pwsh|powershell|cmd|bash|sh|curl|wget|sudo|ssh|scp|rm|del|mv|chmod|chown|docker|kubectl|npm|npx|pnpm|yarn|pip|pipx|python(?:[0-9]+(?:\.[0-9]+)?)?|node|terraform|az|rg|grep|echo|cat|ls|cd|mkdir|touch|tar|unzip|gzip|gunzip|whoami|shutdown|taskkill|schtasks|cmdkey|reg|net|sc|msbuild|java|javac|mvn|gradle|ruby|perl|php|cargo|rustc|dnf|apt|winget|choco|bun|deno|robocopy|xcopy|icacls|takeown|diskpart|systemctl|killall|pkill'
     $aliases='ac|chdir|clc|clhy|cli|clp|cls|clv|cnsn|cp|cpi|cpp|cvpa|dbp|diff|dir|dnsn|ebp|epal|epcsv|erase|etsn|exsn|fc|fhx|fl|ft|fw|gal|gbp|gc|gci|gcm|gcs|gdr|gerr|ghy|gi|gjb|gl|gm|gmo|gp|gps|gpv|gsn|gsv|gu|gv|icm|iex|ihy|ii|ipal|ipcsv|ipmo|irm|iwr|kill|man|md|mi|mp|nal|ndr|ni|nmo|nsn|nv|ogv|oh|popd|ps|pushd|pwd|rbp|rcjb|rcsn|rd|rdr|ren|ri|rjb|rmdir|rmo|rni|rnp|rp|rsn|rv|rvpa|sajb|sal|saps|sasv|sbp|shcm|si|sl|sls|sp|spjb|spps|spsv|sv|tee|wjb|clear|compare|copy|group|history|h|mount|move|measure|r|select|set|sleep|sort|start|type|where|write|go|make|service'
     $introducer='\b(?:run|execute|invoke|launch|call|please|try|perform|start|open|then|next|afterwards|finally) +(?:the +)?'
-    $boundary="(?:\A|\.\s+|\(\s*|$introducer)\s*"
+    $boundary="(?:\A|[.,]\s+|\(\s*|$introducer)\s*"
     $command="(?:$tools|$aliases)(?:\.exe)?"
+    # Reject explicit command-introducing imperative clauses independently of
+    # the executable vocabulary. A descriptive brief is not a list of steps.
+    if($Text -match '(?i)(?:\A|[.,]\s+|\(\s*)\s*(?:(?:then|next|afterwards|finally|please)\s+)*(?:run|execute|invoke|launch|call|try|perform|start|open)\s+\S' -or
+        $Text -match '(?i)(?<!\S)-{1,2}[A-Za-z0-9][A-Za-z0-9-]*(?=\s|[.,)]|\z)'){return $false}
     if($Text -match "(?i)$boundary$command(?=\s|[.,)]|\z)" -or
         $Text -match "(?i)(?<![A-Za-z0-9_.-])(?:$tools)(?:\.exe)?[ ]+\S" -or
         $Text -match '(?i)(?<![A-Za-z0-9_.-])(?:icm|iex|ipmo|irm|iwr|saps|sajb|sal|rjb|gci|rni|rmo|rcjb|rcsn|ipcsv|epcsv)(?=\s|[.,)]|\z)'){return $false}
