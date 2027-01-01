@@ -1,5 +1,5 @@
 #requires -Version 7.0
-param($ConfigPath,$repo,[int]$n,$checkout,$runDir,$cancel,$Provider,[ValidateSet('Implement','Review','All','Pipeline')] [string]$Mode = 'Implement',[bool]$AllowCloudFallback = $false,[bool]$AllowHybridReview = $false,[bool]$AllowAutoMerge = $false,[bool]$AllowErrorTriage = $false,[int]$MaxTriageAgents = 3,[bool]$AllowPaidReview = $true,[string]$ExecutionTaskJson = '',[string]$ExecutionClaimJson = '')
+param($ConfigPath,$repo,[int]$n,$checkout,$runDir,$cancel,$Provider,[ValidateSet('Implement','Review','All','Pipeline')] [string]$Mode = 'Implement',[bool]$AllowCloudFallback = $false,[bool]$AllowHybridReview = $false,[bool]$AllowAutoMerge = $false,[bool]$AllowErrorTriage = $false,[int]$MaxTriageAgents = 3,[bool]$AllowPaidReview = $true,[string]$QueuedKind,[string]$QueuedPriority,[string]$ExecutionTaskJson = '',[string]$ExecutionClaimJson = '')
 . "$PSScriptRoot/review-policy.ps1"
 # Validate/snapshot before any issue is claimed or model invoked.
 $codingStandards = Get-CodingStandards
@@ -442,6 +442,12 @@ try {
     }
     $issue = Invoke-Checked gh @('api',"repos/$repo/issues/$n") | ConvertFrom-Json
     $kind = Get-JobKind $issue $repo
+    $priority = Get-IssuePriority @($issue.labels | ForEach-Object name)
+    if ($QueuedKind -and ($kind -ne $QueuedKind -or $priority -ne $QueuedPriority)) {
+        Set-Content -LiteralPath (Join-Path $runDir 'pipeline-next') 'rescan'
+        return
+    }
+    if ($priority -eq 'conflict') { return }
     if($executionTask){
         $selectedPull=if($executionTask.phase -cin 'review','merge'){Get-OpenPR $repo $n}
         if(!(Test-IssueExecutionSelection $executionTask $kind @($issue.labels.name) $selectedPull)){
@@ -468,20 +474,29 @@ try {
         }
         return
     }
-    if ($selectedProvider -eq 'Codex' -and (Get-BlockingUsagePause)) { throw (New-UsagePauseError) }
+    $pendingPaidRecovery = Test-PendingPaidRecovery $kind $selectedProvider $AllowCloudFallback $locks $key
+    if ((Test-JobUsesPaidModel $kind $selectedProvider $pendingPaidRecovery) -and (Get-BlockingUsagePause)) { throw (New-UsagePauseError) }
     if ((Test-ImplementationKind $kind) -or (Test-CloudTriageKind $kind)) {
         if ((Test-CloudTriageKind $kind) -and ($MaxTriageAgents -notin 1..5)) { throw 'Invalid triage capacity.' }
-        while (!$workflowSlot) {
-            Test-Cancellation
-            if(Test-CloudTriageKind $kind) {
-                foreach($slot in 1..$MaxTriageAgents) { $workflowSlot=Enter-Lock "triage-agent-$slot"; if($workflowSlot){break} }
-            } else { $workflowSlot=Enter-Lock 'implementation-agent' }
-            if(!$workflowSlot){ Set-RunStage "waiting for $kind capacity"; Start-Sleep -Milliseconds 250 }
+        Test-Cancellation
+        $workflowSlot=Get-AvailableWorkflowSlot $kind $MaxTriageAgents
+        if(!$workflowSlot){
+            # Do not keep a stale priority selection while another dispatcher
+            # owns the machine-wide slot; return to the freshly sorted queue.
+            Set-RunStage "deferred $kind capacity"
+            Set-Content -LiteralPath (Join-Path $runDir 'pipeline-next') 'rescan'
+            return
         }
-        # Other actors can change the issue while this worker waits. Recheck before claiming.
+        Set-Content -LiteralPath (Join-Path $runDir 'workflow-slot-acquired') 'acquired'
+        # Other actors can change the issue before capacity is acquired. Recheck before claiming.
         $issue=Invoke-Checked gh @('api',"repos/$repo/issues/$n") | ConvertFrom-Json
         $freshKind=Get-JobKind $issue $repo
-        if ($freshKind -ne $kind -or (Test-Blocked $issue $repo)) { return }
+        $freshPriority=Get-IssuePriority @($issue.labels | ForEach-Object name)
+        if ($freshKind -ne $kind -or $freshPriority -ne $priority) {
+            Set-Content -LiteralPath (Join-Path $runDir 'pipeline-next') 'rescan'
+            return
+        }
+        if (Test-Blocked $issue $repo) { return }
     }
     # Reconcile records under the issue lock, before claiming or starting any model.
     if ($kind -in 'implement','recover','repair','repair-recover') {
@@ -500,6 +515,7 @@ try {
     if ($selectedProvider -eq 'Ollama' -and $kind -in 'implement','recover','repair','repair-recover') {
         $resumeCloud = $kind -eq 'recover' -and $AllowCloudFallback -and
             (Test-Path -LiteralPath $cloudFallbackMarker) -and !(Get-LocalCorrectionHandoff)
+        if ($resumeCloud -and (Get-BlockingUsagePause)) { throw (New-UsagePauseError) }
         if (!$resumeCloud) {
             try { Assert-LocalModelReady $localModel }
             catch {
@@ -792,11 +808,11 @@ try {
     }
     if (!$linked) { return }
     if ($verificationPolicy -and $pr.PSObject.Properties['baseRefOid']) { Publish-PersistedVerificationWarnings $verificationPolicy $repo $pr.headRefOid $pr.baseRefOid $locks $labels.implement }
-    if (!$AllowPaidReview -or $Mode -eq 'Implement' -or ($Mode -eq 'Pipeline' -and $kind -notin 'review','cloud-review')) {
+    if ($kind -notin 'review','cloud-review') {
         $stage = 'review deferred'
         Set-RunStage $stage
         Write-Host "Implementation completed; review deferred for $($pr.url)."
-        if ($Mode -eq 'Pipeline') { Set-Content -LiteralPath (Join-Path $runDir 'pipeline-next') 'review' }
+        if ($AllowPaidReview -and $Mode -in 'All','Pipeline') { Set-Content -LiteralPath (Join-Path $runDir 'pipeline-next') 'review' }
         return
     }
     $stage = 'review'
