@@ -114,7 +114,31 @@ function Set-LocalAgentEnvironment($Info) {
     Set-ProcessEnvironmentOverrides $Info (Get-LocalAgentEnvironmentOverrides)
 }
 
-function Invoke-SandboxProbeProcess([string] $ProviderName,[string[]] $Arguments,[int]$TimeoutSeconds=60,[scriptblock]$CheckCancellation,[scriptblock]$BeforeStart) {
+
+function Read-BoundedSandboxOutput($Process,[int]$Limit,[int]$TimeoutSeconds,[scriptblock]$CheckCancellation) {
+    $clock=[Diagnostics.Stopwatch]::StartNew()
+    $streams=@(
+        [pscustomobject]@{Reader=$Process.StandardOutput;Buffer=[char[]]::new(1024);Task=$null;Text=[Text.StringBuilder]::new();Done=$false},
+        [pscustomobject]@{Reader=$Process.StandardError;Buffer=[char[]]::new(1024);Task=$null;Text=[Text.StringBuilder]::new();Done=$false}
+    )
+    foreach($s in $streams){$s.Task=$s.Reader.ReadAsync($s.Buffer,0,$s.Buffer.Length)}
+    while(@($streams|Where-Object {!$_.Done}).Count -or !$Process.HasExited){
+        if($CheckCancellation){& $CheckCancellation}
+        if($clock.Elapsed.TotalSeconds -ge $TimeoutSeconds){throw 'MXC command timed out.'}
+        foreach($s in $streams){
+            if($s.Done -or !$s.Task.IsCompleted){continue}
+            $count=$s.Task.GetAwaiter().GetResult()
+            if($count -eq 0){$s.Done=$true;continue}
+            if($s.Text.Length+$count -gt $Limit){throw 'MXC command output exceeded its bound.'}
+            $null=$s.Text.Append($s.Buffer,0,$count)
+            $s.Task=$s.Reader.ReadAsync($s.Buffer,0,$s.Buffer.Length)
+        }
+        Start-Sleep -Milliseconds 20
+    }
+    return [pscustomobject]@{ExitCode=$Process.ExitCode;Output=$streams[0].Text.ToString();Diagnostic=$streams[1].Text.ToString()}
+}
+
+function Invoke-SandboxProbeProcess([string] $ProviderName,[string[]] $Arguments,[int]$TimeoutSeconds=60,[scriptblock]$CheckCancellation,[scriptblock]$BeforeStart,[ValidateRange(0,32768)][int]$MaxOutputCharacters=0) {
     # Reuse the same narrow child wrapper as real agents, but only run Codex's
     # no-model sandbox command. Never alter the parent process environment.
     $request = Join-Path ([IO.Path]::GetTempPath()) ("issuepilot-sandbox-probe-"+[guid]::NewGuid().ToString('N')+'.json')
@@ -131,6 +155,7 @@ function Invoke-SandboxProbeProcess([string] $ProviderName,[string[]] $Arguments
         foreach ($arg in @('-NoProfile','-File',"$PSScriptRoot/agent.ps1",$request)) { $info.ArgumentList.Add($arg) }
         if ($BeforeStart){& $BeforeStart}
         $proc=[Diagnostics.Process]::Start($info)
+        if($MaxOutputCharacters){return (Read-BoundedSandboxOutput $proc $MaxOutputCharacters $TimeoutSeconds $CheckCancellation)}
         $stdout=$proc.StandardOutput.ReadToEndAsync()
         $stderr=$proc.StandardError.ReadToEndAsync()
         $clock=[Diagnostics.Stopwatch]::StartNew()

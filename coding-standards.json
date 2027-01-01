@@ -40,6 +40,16 @@
         "If the stated requirements cannot be met without such state, explain why it is necessary, which alternatives were considered and what specific design needs human approval. Once the owner explicitly approves an exception, protect the required invariants using appropriate synchronization. Apply to new or changed state within the issue scope; do not refactor unrelated existing code."
       ],
       "examples": []
+    },
+    {
+      "id": "complexity-and-coupling-heuristics",
+      "title": "Prefer a small cohesive implementation; consider deterministic complexity and coupling evidence.",
+      "level": "advisory",
+      "instructions": [
+        "Use repository-owned deterministic measurements of changed code, including complexity, fan-out, dependency edges and affected modules where supported. Consider simpler composition without weakening requirements or merely moving complexity.",
+        "A bounded reconsideration is enough; if improvement would compromise correctness, clarity or safety, hand over measured evidence and rationale. Elevated or missing measurements alone are not defects or blocking verdicts."
+      ],
+      "examples": []
     }
   ]
 }
