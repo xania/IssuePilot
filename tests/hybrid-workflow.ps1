@@ -101,7 +101,7 @@ function Invoke-Checked($File,$Arguments) {
         $sha=$Matches[1];$endpoint=$Matches[2]
         if($endpoint -eq 'check-runs'){
             $evidenceSha=if($key -eq 'stale-ci-evidence'){'previous-head'}else{$sha}
-            return @{name='tests';head_sha=$evidenceSha;status='completed';conclusion='success'}|ConvertTo-Json -Compress
+            return @{name='tests';head_sha=$evidenceSha;status='completed';conclusion='success';id=456;details_url='https://github.com/fixture/project/actions/runs/123/job/456';suite=11;app=15368}|ConvertTo-Json -Compress
         }
         return @{sha=$sha;statuses=@()}|ConvertTo-Json -Compress
     }
@@ -642,6 +642,8 @@ try {
                 @{name='tests';head_sha=$actual;status='completed';conclusion='success';app=15368;suite=11;id=456;details_url=$snapshotJob}
                 if($case -ceq 'rerun'){
                     @{name='tests';head_sha=$actual;status='in_progress';conclusion=$null;app=15368;suite=11;id=$latestJob;details_url=$rerunJob}
+                }else{
+                    @{name='tests';head_sha=$actual;status='completed';conclusion='success';app=15368;suite=11;id=456;details_url=$snapshotJob}
                 }
             ).GetEnumerator()
             $invokeFixture=Get-Command Invoke-Checked
@@ -664,14 +666,15 @@ try {
                 & $invokeFixture $File $Arguments
             }
             Invoke-HybridReview ("Historical issue CI failed. " + (Get-CodingStandards)) $actual 'base' -CloudOnly:($case -cne 'hybrid')
+            $expectedState=if($case -ceq 'rerun'){'unverified'}else{'passed'}
             if(!$capturedPaidPrompt.Contains("Exact head: $actual.") -or
-                !$capturedPaidPrompt.Contains('CI required checks: passed. All checks: passed. Exact commit verification: passed.') -or
+                !$capturedPaidPrompt.Contains("CI required checks: $expectedState. All checks: $expectedState. Exact commit verification: $expectedState.") -or
                 !$capturedPaidPrompt.Contains('Historical issue CI failed.') -or $capturedPaidPrompt.Length -gt 16000){
                 throw 'Independent review request lost compact exact-head evidence'
             }
             if($case -ceq 'rerun'){
                 if(!$capturedPaidPrompt.Contains('result links unavailable') -or $capturedPaidPrompt.Contains($rerunJob) -or $capturedPaidPrompt.Contains($snapshotJob)){
-                    throw 'Same-head rerun replaced the job link for the recorded CI snapshot'
+                    throw 'Same-head rerun presented superseded CI evidence or a mismatched link'
                 }
             }elseif(!$capturedPaidPrompt.Contains($snapshotJob)){
                 throw 'Verified exact-head job link missing from paid review request'

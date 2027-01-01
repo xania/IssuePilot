@@ -140,13 +140,20 @@ function Get-ExactReviewRunLinks([string]$Repository,[string]$Sha,$Runs) {
     } catch { return }
 }
 
+function Get-ReviewRunIdentity($Runs) {
+    # Compare observed immutable check IDs and their mutable status/content.
+    # Sorting canonical projections is independent of API page or item order.
+    return (@($Runs | ForEach-Object {
+        [ordered]@{name=$_.name;head=$_.head_sha;status=$_.status;conclusion=$_.conclusion;id=$_.id;url=$_.details_url;suite=$_.suite;app=$_.app} | ConvertTo-Json -Compress
+    } | Sort-Object -CaseSensitive) -join [Environment]::NewLine)
+}
 function Format-ReviewCiEvidence([string]$Sha,[string]$BaseSha,$Checks,[string[]]$Links) {
     return (@(
-        '--- BEGIN CURRENT CI EVIDENCE ---'
+        '--- BEGIN OBSERVED CI EVIDENCE ---'
         "CI required checks: $($Checks.Required). All checks: $($Checks.All). Exact commit verification: $($Checks.State). Exact head: $Sha. Base: $BaseSha."
         if($Links.Count){'Verified exact-head GitHub Actions result links:';$Links}else{'Exact-head GitHub Actions result links unavailable.'}
-        'CI assertions elsewhere in issue text or preliminary findings may be historical. Pending CI is not proof of success.'
-        '--- END CURRENT CI EVIDENCE ---'
+        'CI evidence is a point-in-time observation, not a continuing guarantee; a same-head rerun may replace it. CI assertions elsewhere in issue text or preliminary findings may be historical. Pending or unverified CI is not proof of success.'
+        '--- END OBSERVED CI EVIDENCE ---'
     ) -join [Environment]::NewLine)
 }
 
@@ -154,6 +161,19 @@ function Get-ReviewCiEvidenceSnapshot([string]$Sha,[string]$BaseSha,[switch]$Rea
     $checks=Get-ExactReviewChecks $Sha $BaseSha -ReadOnly:$ReadOnly -IncludeRunRecords
     if($checks.State -ceq 'stale'){return [pscustomobject]@{State='stale';Current=$checks.Current;Checks=$checks;Text=''}}
     $links=@(Get-ExactReviewRunLinks $repo $Sha $checks.Runs)
+    if($checks.Runs.Count) {
+        # Link resolution may overlap a same-head rerun. Never present a
+        # superseded check snapshot or associate it with a newer attempt.
+        $unchanged=$false
+        try {
+            $latestRuns=@(Get-ExactCommitCheckRuns $repo $Sha)
+            $unchanged=(Get-ReviewRunIdentity $checks.Runs) -ceq (Get-ReviewRunIdentity $latestRuns)
+        }catch{}
+        if(!$unchanged) {
+            $checks=[pscustomobject]@{Current=$checks.Current;State='unverified';Required='unverified';All='unverified';Runs=@()}
+            $links=@()
+        }
+    }
     $current=Get-HybridPR
     if(!(Test-ReviewCheckSnapshot $current $Sha $BaseSha -ReadOnly:$ReadOnly)){
         return [pscustomobject]@{State='stale';Current=$current;Checks=$checks;Text=''}
