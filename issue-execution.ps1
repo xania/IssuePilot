@@ -2,7 +2,7 @@
 # they do not read/write this ledger or acquire new locks. The dispatcher uses
 # an exclusive issue-ledger file lock for the atomic compare-and-replace.
 function Get-IssueExecutionPath([string]$Root,[string]$Repository,[int]$Issue) {
-    if($Repository -cnotmatch '\A[a-zA-Z0-9-]+/[a-zA-Z0-9_.-]+\z' -or $Issue -le 0 -or $Repository.Split('/')[1] -in '.','..'){throw 'Invalid issue scope.'}
+    if($Repository -cnotmatch '\A[a-zA-Z0-9-]+/[a-zA-Z0-9_.-]+\z' -or $Issue -le 0 -or ($Repository.Split('/')[1] -in '.','..' -or $Repository.EndsWith('.'))){throw 'Invalid issue scope.'}
     $name=$Repository.ToLowerInvariant().Replace('/','!')+"!$Issue.json"
     Join-Path (Join-Path $Root 'issue-execution-v1') $name
 }
@@ -20,7 +20,7 @@ function Test-IssueExecutionIdentity($State,[string]$Repository,[int]$Issue) {
         throw 'Invalid issue execution state.'
     }
     if($State.fence -isnot [ValueType] -or $State.fence -lt 0 -or
-       ($State.claim -and ($State.claim.actor -cnotmatch '\A[a-f0-9]{32}\z' -or $State.claim.fence -ne $State.fence))){throw 'Invalid issue claim.'}
+       ($State.claim -and ($State.claim.actor -cnotmatch '\A[a-f0-9]{32}\z' -or $State.claim.fence -ne $State.fence -or $State.claim.processId -le 0 -or $State.claim.processStartTicks -le 0 -or !$State.claim.machine))){throw 'Invalid issue claim.'}
     if($State.events.Count -and $State.events[-1].sequence -ne $State.events.Count){throw 'Invalid issue event sequence.'}
 }
 function New-IssueExecutionActorId { [guid]::NewGuid().ToString('N') }
@@ -28,13 +28,38 @@ function Assert-IssueExecutionClaim($State,[string]$Actor,[long]$Fence) {
     if($Actor -cnotmatch '\A[a-f0-9]{32}\z' -or !$State.claim -or $State.claim.actor -cne $Actor -or
        $State.fence -ne $Fence -or $State.claim.fence -ne $Fence){throw 'Issue claim is absent or owned by a different actor.'}
 }
+function New-IssueExecutionClaimRecord([string]$Actor,[long]$Fence) {
+    [pscustomobject]@{actor=$Actor;fence=$Fence;machine=[Environment]::MachineName;processId=$PID;processStartTicks=(Get-Process -Id $PID -ErrorAction Stop).StartTime.ToUniversalTime().Ticks}
+}
+function Test-AbandonedIssueExecutionClaim($Claim) {
+    # Never infer death merely from elapsed wall-clock time. The machine and
+    # original process start identity must be known; PID reuse is safe.
+    if(!$Claim -or $Claim.machine -ine [Environment]::MachineName -or $Claim.processId -le 0 -or $Claim.processStartTicks -le 0){return $false}
+    try {
+        $process=@(Get-Process -Id $Claim.processId -ErrorAction Stop)
+        return ($process.Count -eq 1 -and $process[0].StartTime.ToUniversalTime().Ticks -ne [long]$Claim.processStartTicks)
+    }catch {
+        # Get-Process reports a specific no-process condition; access-denied
+        # and any other inspection error must not authorize takeover.
+        return ($_.FullyQualifiedErrorId -like 'NoProcessFoundForGivenId,*')
+    }
+}
+function Transfer-AbandonedIssueExecutionClaim($State,[string]$Actor) {
+    Test-IssueExecutionIdentity $State $State.repository $State.issue
+    if($Actor -cnotmatch '\A[a-f0-9]{32}\z' -or !(Test-AbandonedIssueExecutionClaim $State.claim)){throw 'Prior claim is not proven abandoned.'}
+    $next=Copy-IssueExecutionState $State
+    $next.fence=[long]$State.fence+1
+    $next.claim=New-IssueExecutionClaimRecord $Actor $next.fence
+    $next.revision=[long]$State.revision+1
+    $next
+}
 function Claim-IssueExecutionState($State,[string]$Actor) {
     Test-IssueExecutionIdentity $State $State.repository $State.issue
     if($Actor -cnotmatch '\A[a-f0-9]{32}\z'){throw 'Invalid actor identity.'}
     if($State.claim){Assert-IssueExecutionClaim $State $Actor $State.fence;return $State}
     $next=Copy-IssueExecutionState $State
     $next.fence=[long]$next.fence+1
-    $next.claim=[pscustomobject]@{actor=$Actor;fence=$next.fence}
+    $next.claim=New-IssueExecutionClaimRecord $Actor $next.fence
     $next.revision=[long]$next.revision+1
     $next
 }
@@ -136,7 +161,7 @@ function Read-IssueExecutionState([string]$Root,[string]$Repository,[int]$Issue)
     Test-IssueExecutionIdentity $value $Repository $Issue
     $value
 }
-function Write-IssueExecutionState([string]$Root,$State,[long]$ExpectedRevision,[string]$Actor) {
+function Write-IssueExecutionState([string]$Root,$State,[long]$ExpectedRevision,[string]$Actor,[switch]$RecoverAbandoned) {
     Test-IssueExecutionIdentity $State $State.repository $State.issue
     if($Actor -cnotmatch '\A[a-f0-9]{32}\z'){throw 'Invalid actor identity.'}
     $path=Get-IssueExecutionPath $Root $State.repository $State.issue
@@ -152,7 +177,11 @@ function Write-IssueExecutionState([string]$Root,$State,[long]$ExpectedRevision,
     try {
         $current=Read-IssueExecutionState $Root $State.repository $State.issue
         if($current.revision -ne $ExpectedRevision -or $State.revision -ne $ExpectedRevision+1){throw 'Stale issue execution revision.'}
-        if($current.claim){
+        if($RecoverAbandoned){
+            # The trusted caller holds the existing worker issue lock.
+            # Recheck process death inside the atomic ledger lock as well.
+            if(!(Test-AbandonedIssueExecutionClaim $current.claim) -or !$State.claim -or $State.claim.actor -cne $Actor -or $State.fence -ne $current.fence+1){throw 'Abandoned claim transfer not authorized.'}
+        }elseif($current.claim){
             Assert-IssueExecutionClaim $current $Actor $State.fence
             if($State.claim -and ($State.claim.actor -cne $Actor -or $State.claim.fence -ne $current.fence)){throw 'Illegal claim transfer.'}
         } elseif(!$State.claim -or $State.claim.actor -cne $Actor -or $State.fence -ne $current.fence+1){
@@ -160,7 +189,7 @@ function Write-IssueExecutionState([string]$Root,$State,[long]$ExpectedRevision,
         }
         # A claim or release is only an ownership transition, never a
         # backdoor for changing events or cursor while changing ownership.
-        if(!$current.claim -or !$State.claim){
+        if($RecoverAbandoned -or !$current.claim -or !$State.claim){
             foreach($field in 'cursor','events','tasks'){
                 if((ConvertTo-Json -InputObject $State.$field -Depth 16 -Compress) -cne (ConvertTo-Json -InputObject $current.$field -Depth 16 -Compress)){throw 'Claim transition changed execution data.'}
             }

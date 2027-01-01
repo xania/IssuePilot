@@ -104,6 +104,48 @@ try{
     Assert-Throws {Close-IssueExecutionAttempt $root $dispatch completed}
     $done=Close-IssueExecutionAttempt $root $review deferred
     if($done.claim -or $done.cursor -ne 6 -or $done.tasks.Count -ne 2 -or $done.tasks[1].status -cne 'deferred'){throw 'Deferred review attempt not preserved.'}
+    # Real abandoned dispatcher process, not a fabricated timestamp or PID.
+    # Both race children have exited, so the just-released job's claim may
+    # actually be abandoned. Use an independent live owner to test refusal.
+    $live=Open-IssueExecutionAttempt $root 'fixture/live' 13 implementation normal $actor
+    Assert-Throws {Open-IssueExecutionAttempt $root 'fixture/live' 13 implementation normal $other -RecoverAbandoned}
+    $null=Close-IssueExecutionAttempt $root $live completed
+    $dispatcherModule=(Resolve-Path -LiteralPath "$PSScriptRoot/../issue-execution-dispatch.ps1").Path
+    $crashed=Start-Job -ArgumentList $module,$dispatcherModule,$root -ScriptBlock {
+        param($ModulePath,$DispatcherPath,$Root)
+        $ErrorActionPreference='Stop'
+        . $ModulePath
+        . $DispatcherPath
+        function Move-StateFileWithRetry($Source,$Destination){[IO.File]::Move($Source,$Destination,$true)}
+        $id=New-IssueExecutionActorId
+        Open-IssueExecutionAttempt $Root 'fixture/dead' 17 implementation high $id
+    }
+    try{
+        $null=$crashed|Wait-Job -Timeout 30
+        if($crashed.State -ne 'Completed'){throw 'Crash fixture did not create claim.'}
+        $prior=$crashed|Receive-Job -ErrorAction Stop
+    }finally{if($crashed.State -in 'Running','NotStarted'){Stop-Job $crashed};Remove-Job $crashed}
+    $dead=Read-IssueExecutionState $root 'fixture/dead' 17
+    if(!(Test-AbandonedIssueExecutionClaim $dead.claim)){throw 'Actual exited dispatcher was not proven abandoned.'}
+    # The production caller holds its ordinary worker lock; this synthetic
+    # issue has no worker. Transfer rejects any still-live actor.
+    $resumed=Open-IssueExecutionAttempt $root 'fixture/dead' 17 implementation high $other -RecoverAbandoned
+    $recovered=Read-IssueExecutionState $root 'fixture/dead' 17
+    if($recovered.tasks.Count -ne 2 -or $recovered.tasks[0].status -cne 'cancelled' -or $recovered.tasks[1].status -cne 'claimed' -or $resumed.fence -le $prior.fence){throw 'Abandoned attempt was lost or reused.'}
+    Assert-Throws {Close-IssueExecutionAttempt $root $prior completed}
+    $null=Close-IssueExecutionAttempt $root $resumed completed
+    # Discovery persists a queue entry before job start, not just an attempt.
+    $q1=Prepare-IssueExecutionTask $root 'fixture/queued' 66 implementation normal $actor
+    $snapshot=Read-IssueExecutionState $root 'fixture/queued' 66
+    $q2=Prepare-IssueExecutionTask $root 'fixture/queued' 66 implementation normal $other
+    $unchanged=Read-IssueExecutionState $root 'fixture/queued' 66
+    if($q1.task -cne $q2.task -or $snapshot.revision -ne $unchanged.revision -or $unchanged.cursor -ne 1 -or $unchanged.claim){throw 'Discovery replay produced duplicate queue events.'}
+    $q3=Prepare-IssueExecutionTask $root 'fixture/queued' 66 implementation high $other
+    $current=Read-IssueExecutionState $root 'fixture/queued' 66
+    if($q3.task -eq $q1.task -or $current.tasks[0].status -ne 'cancelled' -or $current.tasks[1].status -ne 'queued'){throw 'Changed eligibility not reflected in local queue.'}
+    $opened=Open-IssueExecutionAttempt $root 'fixture/queued' 66 implementation high $actor -PreparedTask $q3.task
+    if($opened.context.task -cne $q3.task){throw 'Dispatcher created a second task instead of using pending queue entry.'}
+    $null=Close-IssueExecutionAttempt $root $opened completed
     'PASS: per-issue durable events, cursor, idempotent replay, exact task identity, scope isolation and atomic revisions.'
 }finally{
     $resolved=(Resolve-Path -LiteralPath $root).Path

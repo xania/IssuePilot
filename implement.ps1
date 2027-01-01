@@ -201,6 +201,30 @@ try {
                 $queue.Clear()
                 foreach ($item in $items) {
                     if($pause -and $item.Kind -notin 'ci-gate','closed'){continue}
+                    if($executionEnabled){
+                        $phase=Get-IssueExecutionPhase $item.Kind
+                        if($phase){
+                            $prepareLock=Enter-Lock $item.Key
+                            if(!$prepareLock){continue}
+                            try {
+                                $head=$base=''
+                                if($phase -cin 'review','merge'){
+                                    $pull=Get-OpenPR $item.Repo $item.Number
+                                    if(!$pull -or $pull.headRefOid -cnotmatch '^[a-f0-9]{40}$' -or $pull.baseRefOid -cnotmatch '^[a-f0-9]{40}$'){throw 'Exact candidate unavailable.'}
+                                    $head=$pull.headRefOid;$base=$pull.baseRefOid
+                                }
+                                $existing=Read-IssueExecutionState $executionRoot $item.Repo $item.Number
+                                if($existing.claim){
+                                    if(!(Test-AbandonedIssueExecutionClaim $existing.claim)){continue}
+                                    # Recovery is performed at safe dispatch under the worker lock.
+                                }else{
+                                    $prepared=Prepare-IssueExecutionTask $executionRoot $item.Repo $item.Number $phase $item.ExecutionPriority $executionActor $head $base
+                                    $item|Add-Member NoteProperty PreparedTask $prepared.task -Force
+                                }
+                            }catch{Write-Warning "Local queue preparation deferred $($item.Key): $_";continue}
+                            finally{$prepareLock.Dispose()}
+                        }
+                    }
                     $queue.Enqueue($item)
                     Write-Host "$($item.Kind) $($item.Repo)#$($item.Number) $($item.Title)"
                 }
@@ -222,6 +246,7 @@ try {
             $dir = Join-Path $run "$($item.Key)-$([guid]::NewGuid().ToString('N'))"
             $execution=$null
             $taskContext=''
+            $claimContext=''
             if($executionEnabled){
                 $phase=Get-IssueExecutionPhase $item.Kind
                 if($phase){
@@ -232,13 +257,22 @@ try {
                             if(!$pull -or $pull.headRefOid -cnotmatch '^[a-f0-9]{40}$' -or $pull.baseRefOid -cnotmatch '^[a-f0-9]{40}$'){throw 'Exact candidate unavailable for local task.'}
                             $head=$pull.headRefOid;$base=$pull.baseRefOid
                         }
-                        $execution=Open-IssueExecutionAttempt $executionRoot $item.Repo $item.Number $phase $item.ExecutionPriority $executionActor $head $base
+                        # No abandoned claim may be transferred while a worker
+                        # still holds the ordinary issue lock.
+                        $workerLock=Enter-Lock $item.Key
+                        if(!$workerLock){continue}
+                        try {
+                            $preparedId=if($item.PSObject.Properties['PreparedTask']){[string]$item.PreparedTask}else{''}
+                            $execution=Open-IssueExecutionAttempt $executionRoot $item.Repo $item.Number $phase $item.ExecutionPriority $executionActor $head $base -RecoverAbandoned -PreparedTask $preparedId
+                        }
+                        finally {$workerLock.Dispose()}
+                        $claimContext=ConvertTo-Json -InputObject @{actor=$execution.actor;fence=$execution.fence} -Compress
                         $taskContext=ConvertTo-Json -InputObject $execution.context -Compress
                     }catch{Write-Warning "Local execution claim deferred $($item.Key): $_";continue}
                 }
             }
             try {
-                $job = Start-Job -ScriptBlock { param($scriptFile) & $scriptFile @args } -ArgumentList "$PSScriptRoot/worker.ps1",$ConfigPath,$item.Repo,$item.Number,$checkout,$dir,$cancel,$selectedProvider,$Mode,$allowCloudFallback,$allowHybridReview,$allowAutoMerge,$allowErrorTriage,$maxTriageAgents,$allowPaidReview,$taskContext
+                $job = Start-Job -ScriptBlock { param($scriptFile) & $scriptFile @args } -ArgumentList "$PSScriptRoot/worker.ps1",$ConfigPath,$item.Repo,$item.Number,$checkout,$dir,$cancel,$selectedProvider,$Mode,$allowCloudFallback,$allowHybridReview,$allowAutoMerge,$allowErrorTriage,$maxTriageAgents,$allowPaidReview,$taskContext,$claimContext
             }catch{
                 if($execution){$null=Close-IssueExecutionAttempt $executionRoot $execution 'failed'}
                 throw

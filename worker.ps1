@@ -1,5 +1,5 @@
 #requires -Version 7.0
-param($ConfigPath,$repo,[int]$n,$checkout,$runDir,$cancel,$Provider,[ValidateSet('Implement','Review','All','Pipeline')] [string]$Mode = 'Implement',[bool]$AllowCloudFallback = $false,[bool]$AllowHybridReview = $false,[bool]$AllowAutoMerge = $false,[bool]$AllowErrorTriage = $false,[int]$MaxTriageAgents = 3,[bool]$AllowPaidReview = $true,[string]$ExecutionTaskJson = '')
+param($ConfigPath,$repo,[int]$n,$checkout,$runDir,$cancel,$Provider,[ValidateSet('Implement','Review','All','Pipeline')] [string]$Mode = 'Implement',[bool]$AllowCloudFallback = $false,[bool]$AllowHybridReview = $false,[bool]$AllowAutoMerge = $false,[bool]$AllowErrorTriage = $false,[int]$MaxTriageAgents = 3,[bool]$AllowPaidReview = $true,[string]$ExecutionTaskJson = '',[string]$ExecutionClaimJson = '')
 . "$PSScriptRoot/review-policy.ps1"
 # Validate/snapshot before any issue is claimed or model invoked.
 $codingStandards = Get-CodingStandards
@@ -13,6 +13,7 @@ $codingStandards = Get-CodingStandards
 . "$PSScriptRoot/merge-conflict.ps1"
 . "$PSScriptRoot/verification.ps1"
 . "$PSScriptRoot/review-followups.ps1"
+. "$PSScriptRoot/issue-execution.ps1"
 Assert-Repository $repo
 $verificationPolicy=Get-RepositoryVerification $cfg $repo
 $null = New-Item -Type Directory -Path $runDir -Force
@@ -426,6 +427,15 @@ $issueLock = Enter-Lock $key
 if (!$issueLock) { Write-Host "$repo#$n is already active."; return }
 try {
     Test-Cancellation
+    if($executionTask){
+        # An orphan worker starting after another dispatcher recovered the
+        # issue must not execute against a superseded local ownership claim.
+        $claim=$ExecutionClaimJson|ConvertFrom-Json -ErrorAction Stop
+        $ledger=Read-IssueExecutionState (Split-Path $locks -Parent) $repo $n
+        Assert-IssueExecutionClaim $ledger $claim.actor $claim.fence
+        $currentTask=Get-IssueExecutionTask $ledger $executionTask.task
+        if($currentTask.status -cne 'claimed' -or $currentTask.phase -cne $executionTask.phase -or $currentTask.head -cne $executionTask.head -or $currentTask.base -cne $executionTask.base){throw 'Dispatcher task changed before worker start.'}
+    }
     $issue = Invoke-Checked gh @('api',"repos/$repo/issues/$n") | ConvertFrom-Json
     $kind = Get-JobKind $issue $repo
     if (!$kind -or !(Test-JobMode $kind $Mode)) { return }

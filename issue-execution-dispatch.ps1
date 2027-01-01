@@ -17,16 +17,61 @@ function Get-IssueExecutionPhase([string]$Kind) {
         default {return}
     }
 }
-function Open-IssueExecutionAttempt([string]$Root,[string]$Repository,[int]$Issue,[string]$Phase,[string]$Priority,[string]$Actor,[string]$Head='', [string]$Base='') {
+function Prepare-IssueExecutionTask([string]$Root,[string]$Repository,[int]$Issue,[string]$Phase,[string]$Priority,[string]$Actor,[string]$Head='', [string]$Base='') {
+    # Discovery imports the currently eligible task into durable local state
+    # before selection. An unchanged discovery replay does not add events.
     $initial=Read-IssueExecutionState $Root $Repository $Issue
-    # The dispatcher never quietly steals a claim. An explicit recovery
-    # operation must first prove that no prior actor or worker is active.
-    if($initial.claim){throw 'Existing issue execution claim; resolve or resume it first.'}
+    if($initial.claim){throw 'Issue already owned by a dispatcher.'}
+    $pending=@($initial.tasks|Where-Object {$_.status -in 'queued','deferred' -and $_.phase -ceq $Phase -and $_.head -ceq $Head -and $_.base -ceq $Base -and $_.priority -ceq $Priority})
+    if($pending.Count -gt 1){throw 'Ambiguous pending issue task.'}
+    if($pending.Count -eq 1){return Get-IssueExecutionTask $initial $pending[0].id}
     $state=Claim-IssueExecutionState $initial $Actor
     Write-IssueExecutionState $Root $state $initial.revision $Actor
-    $task=[guid]::NewGuid().ToString('N')
-    $queued=New-IssueTaskEvent ([guid]::NewGuid().ToString('N')) $task $Phase queued $Priority $Head $Base 'Dispatch attempt queued.'
-    $state=Publish-IssueExecutionEvent $Root $state $queued $Actor
+    # An issue has one currently eligible workflow edge. Preserve superseded
+    # queued attempts as cancelled history; never silently launch them.
+    foreach($old in @($state.tasks|Where-Object status -in 'queued','deferred')){
+        $event=New-IssueTaskEvent ([guid]::NewGuid().ToString('N')) $old.id $old.phase cancelled $old.priority $old.head $old.base 'Superseded by current eligible workflow task.'
+        $state=Publish-IssueExecutionEvent $Root $state $event $Actor
+    }
+    $id=[guid]::NewGuid().ToString('N')
+    $event=New-IssueTaskEvent ([guid]::NewGuid().ToString('N')) $id $Phase queued $Priority $Head $Base 'Eligible workflow task queued.'
+    $state=Publish-IssueExecutionEvent $Root $state $event $Actor
+    $released=Release-IssueExecutionState $state $Actor $state.fence
+    Write-IssueExecutionState $Root $released $state.revision $Actor
+    Get-IssueExecutionTask $released $id
+}
+function Open-IssueExecutionAttempt([string]$Root,[string]$Repository,[int]$Issue,[string]$Phase,[string]$Priority,[string]$Actor,[string]$Head='', [string]$Base='', [switch]$RecoverAbandoned,[string]$PreparedTask='') {
+    $initial=Read-IssueExecutionState $Root $Repository $Issue
+    if($initial.claim){
+        if(!$RecoverAbandoned){throw 'Existing issue execution claim; resolve or resume it first.'}
+        # Caller holds the existing worker issue lock; stale workers must
+        # validate their claim under that same lock before doing any work.
+        $state=Transfer-AbandonedIssueExecutionClaim $initial $Actor
+        Write-IssueExecutionState $Root $state $initial.revision $Actor -RecoverAbandoned
+        $replayed=Advance-IssueExecutionCursor $state $Actor $state.fence
+        if($replayed.revision -ne $state.revision){Write-IssueExecutionState $Root $replayed $state.revision $Actor}
+        $state=$replayed
+        foreach($old in @($state.tasks|Where-Object status -in 'queued','claimed')){
+            $event=New-IssueTaskEvent ([guid]::NewGuid().ToString('N')) $old.id $old.phase cancelled $old.priority $old.head $old.base 'Recovered abandoned attempt. Remote state rechecked before scheduling.'
+            $state=Publish-IssueExecutionEvent $Root $state $event $Actor
+        }
+    }else{
+        $state=Claim-IssueExecutionState $initial $Actor
+        Write-IssueExecutionState $Root $state $initial.revision $Actor
+    }
+    if($PreparedTask){
+        $candidate=Get-IssueExecutionTask $state $PreparedTask
+        if($candidate.status -cnotin 'queued','deferred' -or $candidate.phase -cne $Phase -or $candidate.priority -cne $Priority -or $candidate.head -cne $Head -or $candidate.base -cne $Base){
+            $released=Release-IssueExecutionState $state $Actor $state.fence
+            Write-IssueExecutionState $Root $released $state.revision $Actor
+            throw 'Prepared task changed before dispatch.'
+        }
+        $task=$candidate.task
+    }else{
+        $task=[guid]::NewGuid().ToString('N')
+        $queued=New-IssueTaskEvent ([guid]::NewGuid().ToString('N')) $task $Phase queued $Priority $Head $Base 'Dispatch attempt queued.'
+        $state=Publish-IssueExecutionEvent $Root $state $queued $Actor
+    }
     $claimed=New-IssueTaskEvent ([guid]::NewGuid().ToString('N')) $task $Phase claimed $Priority $Head $Base 'Dispatch attempt claimed.'
     $state=Publish-IssueExecutionEvent $Root $state $claimed $Actor
     [pscustomobject]@{actor=$Actor;fence=$state.fence;context=(Get-IssueExecutionTask $state $task)}
