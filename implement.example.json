@@ -5,6 +5,7 @@
   "windowsSandbox": null,
   "selfMaintenanceRepositories": [],
   "verificationAdapters": {},
+  "strictVerificationFixtures": {},
   "validationAdapters": {},
   "measurementAdapters": {},
   "submoduleOwner": null,

@@ -114,31 +114,63 @@ function Set-LocalAgentEnvironment($Info) {
     Set-ProcessEnvironmentOverrides $Info (Get-LocalAgentEnvironmentOverrides)
 }
 
-
-function Read-BoundedSandboxOutput($Process,[int]$Limit,[int]$TimeoutSeconds,[scriptblock]$CheckCancellation) {
+# Drain both streams concurrently with fixed-size buffers and bounded retained
+# output. Check limits during capture, not after an untrusted child exits.
+function Read-BoundedSandboxOutput(
+    [Diagnostics.Process]$Process,
+    [ValidateRange(1,32768)][int]$Limit,
+    [ValidateRange(1,1200)][int]$TimeoutSeconds,
+    [scriptblock]$CheckCancellation,
+    [ValidateRange(1,32768)][int]$DiagnosticLimit=$Limit
+){
+    $stdoutBuffer=[char[]]::new(1024)
+    $stderrBuffer=[char[]]::new(1024)
+    $stdout=[Text.StringBuilder]::new()
+    $stderr=[Text.StringBuilder]::new()
     $clock=[Diagnostics.Stopwatch]::StartNew()
-    $streams=@(
-        [pscustomobject]@{Reader=$Process.StandardOutput;Buffer=[char[]]::new(1024);Task=$null;Text=[Text.StringBuilder]::new();Done=$false},
-        [pscustomobject]@{Reader=$Process.StandardError;Buffer=[char[]]::new(1024);Task=$null;Text=[Text.StringBuilder]::new();Done=$false}
-    )
-    foreach($s in $streams){$s.Task=$s.Reader.ReadAsync($s.Buffer,0,$s.Buffer.Length)}
-    while(@($streams|Where-Object {!$_.Done}).Count -or !$Process.HasExited){
-        if($CheckCancellation){& $CheckCancellation}
-        if($clock.Elapsed.TotalSeconds -ge $TimeoutSeconds){throw 'MXC command timed out.'}
-        foreach($s in $streams){
-            if($s.Done -or !$s.Task.IsCompleted){continue}
-            $count=$s.Task.GetAwaiter().GetResult()
-            if($count -eq 0){$s.Done=$true;continue}
-            if($s.Text.Length+$count -gt $Limit){throw 'MXC command output exceeded its bound.'}
-            $null=$s.Text.Append($s.Buffer,0,$count)
-            $s.Task=$s.Reader.ReadAsync($s.Buffer,0,$s.Buffer.Length)
+    $drainClock=$null
+    try{
+        $outTask=$Process.StandardOutput.ReadAsync($stdoutBuffer,0,$stdoutBuffer.Length)
+        $errTask=$Process.StandardError.ReadAsync($stderrBuffer,0,$stderrBuffer.Length)
+        while($outTask -or $errTask -or !$Process.HasExited){
+            if($CheckCancellation){& $CheckCancellation}
+            if($clock.Elapsed.TotalSeconds -ge $TimeoutSeconds){throw 'MXC command timed out.'}
+            if($Process.HasExited){
+                if(!$drainClock){$drainClock=[Diagnostics.Stopwatch]::StartNew()}
+                if($drainClock.Elapsed.TotalSeconds -ge 5){throw 'MXC command output was incomplete.'}
+            }
+            if($outTask -and $outTask.IsCompleted){
+                $count=$outTask.GetAwaiter().GetResult()
+                if(!$count){$outTask=$null}
+                else{
+                    if($stdout.Length+$count -gt $Limit){throw 'MXC command output limit exceeded.'}
+                    $null=$stdout.Append($stdoutBuffer,0,$count)
+                    $outTask=$Process.StandardOutput.ReadAsync($stdoutBuffer,0,$stdoutBuffer.Length)
+                }
+            }
+            if($errTask -and $errTask.IsCompleted){
+                $count=$errTask.GetAwaiter().GetResult()
+                if(!$count){$errTask=$null}
+                else{
+                    if($stderr.Length+$count -gt $DiagnosticLimit){throw 'MXC command output limit exceeded.'}
+                    $null=$stderr.Append($stderrBuffer,0,$count)
+                    $errTask=$Process.StandardError.ReadAsync($stderrBuffer,0,$stderrBuffer.Length)
+                }
+            }
+            $tasks=@(if($outTask){$outTask};if($errTask){$errTask})
+            if($tasks.Count){$null=[Threading.Tasks.Task]::WaitAny([Threading.Tasks.Task[]]$tasks,100)}
+            elseif(!$Process.HasExited){$null=$Process.WaitForExit(100)}
         }
-        Start-Sleep -Milliseconds 20
+        return [pscustomobject]@{ExitCode=$Process.ExitCode;Output=$stdout.ToString();Diagnostic=$stderr.ToString()}
+    }catch{
+        if(!$Process.HasExited){
+            $Process.Kill($true)
+            if(!$Process.WaitForExit(5000)){throw 'MXC command termination could not be confirmed.'}
+        }
+        throw
     }
-    return [pscustomobject]@{ExitCode=$Process.ExitCode;Output=$streams[0].Text.ToString();Diagnostic=$streams[1].Text.ToString()}
 }
-
-function Invoke-SandboxProbeProcess([string] $ProviderName,[string[]] $Arguments,[int]$TimeoutSeconds=60,[scriptblock]$CheckCancellation,[scriptblock]$BeforeStart,[ValidateRange(0,32768)][int]$MaxOutputCharacters=0) {
+function Invoke-SandboxProbeProcess([string] $ProviderName,[string[]] $Arguments,[int]$TimeoutSeconds=60,[scriptblock]$CheckCancellation,[scriptblock]$BeforeStart,[ValidateRange(0,32768)][int]$MaxOutputCharacters=0,[ValidateRange(0,32768)][int]$MaxDiagnosticCharacters=0) {
     # Reuse the same narrow child wrapper as real agents, but only run Codex's
     # no-model sandbox command. Never alter the parent process environment.
     $request = Join-Path ([IO.Path]::GetTempPath()) ("issuepilot-sandbox-probe-"+[guid]::NewGuid().ToString('N')+'.json')
@@ -155,7 +187,11 @@ function Invoke-SandboxProbeProcess([string] $ProviderName,[string[]] $Arguments
         foreach ($arg in @('-NoProfile','-File',"$PSScriptRoot/agent.ps1",$request)) { $info.ArgumentList.Add($arg) }
         if ($BeforeStart){& $BeforeStart}
         $proc=[Diagnostics.Process]::Start($info)
-        if($MaxOutputCharacters){return (Read-BoundedSandboxOutput $proc $MaxOutputCharacters $TimeoutSeconds $CheckCancellation)}
+        if($MaxOutputCharacters -or $MaxDiagnosticCharacters){
+            if(!$MaxOutputCharacters){throw 'Standard output limit is required.'}
+            $diagnosticLimit=if($MaxDiagnosticCharacters){$MaxDiagnosticCharacters}else{$MaxOutputCharacters}
+            return (Read-BoundedSandboxOutput $proc $MaxOutputCharacters $TimeoutSeconds $CheckCancellation $diagnosticLimit)
+        }
         $stdout=$proc.StandardOutput.ReadToEndAsync()
         $stderr=$proc.StandardError.ReadToEndAsync()
         $clock=[Diagnostics.Stopwatch]::StartNew()
