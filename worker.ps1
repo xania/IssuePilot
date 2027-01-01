@@ -344,13 +344,16 @@ Follow with a concise public Markdown review including evidence, file locations 
         if($checks.State -ceq 'stale'){Requeue-StaleReview $checks.Current $sha $reviewBase;return}
         $text += [Environment]::NewLine+"Current required checks: $($checks.Required). All checks: $($checks.All). Exact CI evidence: $($checks.State). $($pr.url)/checks"
         $reviewPhaseTrial=$null
+        $reviewPromptEvidence=$null
         try{
             $phaseRoot=Join-Path (Split-Path $locks -Parent) 'knowledge-v1'
             $phaseGoal=Get-KnowledgeHash "$($issue.title)|$($issue.body)"
             $phasePaths=@((Invoke-GuardedCheckoutGit $local @('diff','--name-only',"$mergeBase..$sha")) -split '\r?\n'|Where-Object {$_})
             $phaseResolve={param($path) Get-PhaseBlob $worktree $sha $path}
             $reviewPhaseTrial=New-PhaseKnowledgeTrial $phaseRoot $cfg $repo $n $sha $reviewBase 'review' $phaseGoal $phasePaths $runDir $phaseResolve $pr.number -RecordOnlyWhenOff
-            $text=Add-PhaseKnowledgePrompt $text $reviewPhaseTrial
+            $reviewPrompt=New-PhaseKnowledgePrompt $text $reviewPhaseTrial
+        $text=$reviewPrompt.prompt
+        $reviewPromptEvidence=$reviewPrompt.evidence
         }catch{Write-Warning 'Optional phase knowledge unavailable; direct review continues.'}
         $text+=[Environment]::NewLine+(Get-ReviewFollowupInstructions)
         # A review is a paid GPT session, regardless of the implementation provider.
@@ -385,9 +388,9 @@ Follow with a concise public Markdown review including evidence, file locations 
         $null = Invoke-Checked gh @('pr','comment',$pr.url,'--body',$note)
         if($reviewPhaseTrial){
             try {
-                $phaseOutput=Read-PhaseKnowledgeOutput $phaseLines $reviewPhaseTrial $phaseResolve
-                $reviewPhaseTrial.deliveryConfirmed=$true
-                Complete-KnowledgeTrial $reviewPhaseTrial $phaseOutput.feedback $verdict $file -ReviewDiscovery $phaseOutput.discovery
+                $phaseOutput=Read-PhaseKnowledgeOutput $phaseLines $reviewPhaseTrial $phaseResolve $reviewPromptEvidence
+                $completedReviewTrial=New-CompletedReviewTrial $reviewPhaseTrial $reviewPromptEvidence
+                Complete-KnowledgeTrial $completedReviewTrial $phaseOutput.feedback $verdict $file -ReviewDiscovery $phaseOutput.discovery
                 Save-PhaseObservations $phaseRoot $phaseOutput.records
                 Save-PhaseHandover $phaseRoot $repo $n $sha $reviewBase 'review' $phaseGoal $phasePaths $phaseOutput.records $pr.number $verdict $phaseOutput.findings -Verification $checks.State -ReviewHistory $phaseOutput.reviewHistory
             }catch{Write-Warning 'Optional direct review telemetry could not be persisted.'}
