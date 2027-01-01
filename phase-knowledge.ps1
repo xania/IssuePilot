@@ -484,24 +484,34 @@ function Get-ImplementationReceiptFolder([string]$Root,[string]$Repository,[int]
     Join-Path (Join-Path $Root 'implementation-attempts') (Get-KnowledgeHash "$($Repository.ToLowerInvariant())|$Issue|$Pull")
 }
 function Test-ImplementationReceiptText([string]$Text,[switch]$LegacyPunctuation) {
-    # Prior four-field summaries allowed parentheses. They remain ordinary
-    # prose, not syntax authorizing a command, and use the same command checks.
+    # Bounded advisory prose is data, not authority to execute anything.
+    # Use one command vocabulary for standalone, introduced and embedded forms.
     $allowed=if($LegacyPunctuation){'\A[A-Za-z0-9 .,()''_/-]*\z'}else{'\A[A-Za-z0-9 .,''_/-]*\z'}
-    $Text.Length -le 240 -and $Text -cmatch $allowed -and
-        # Short shell aliases and relative command paths are unsafe even when
-        # embedded in prose, not just as the first token of a field.
-        $Text -notmatch '(?i)(?<![A-Za-z0-9_.-])(?:icm|iex|ipmo|irm|iwr|saps|sajb|sal|rjb|gci|rni|rmo|rcjb|rcsn|ipcsv|epcsv)(?=\s|[.,)]|\z)' -and
-        $Text -notmatch '(?i)(?<![A-Za-z0-9_])\.{1,2}/\S|(?<![A-Za-z0-9_.-])(?:\.{1,2}/|/|[A-Za-z0-9_-]+/)*[A-Za-z0-9_.-]+\.(?:ps1|psm1|exe|com|bat|cmd|sh|bash|py|js|mjs|vbs|wsf)(?=\s|[.,)]|\z)' -and
-        $Text -notmatch '(?i)\b(?:run|execute|invoke|launch|call|please) +(?:the +)?(?:git|gh|dotnet|pwsh|powershell|cmd|bash|sh|curl|wget|sudo|ssh|scp|rm|del|mv|chmod|chown|docker|kubectl|npm|pnpm|yarn|pip|python(?:[0-9]+(?:\.[0-9]+)?)?|node|terraform|az|rg|grep|echo|cat|ls|cd|mkdir|touch|clear|compare|copy|group|history|mount|move|measure|select|set|sleep|sort|start|type|where|write|dir|erase|kill|man|net|reg|sc|schtasks|taskkill|cmdkey|whoami|shutdown|tee)\b' -and
-        # A brief is prose, never an executable instruction. Reject command-shaped
-        # fields even with no arguments, PowerShell aliases at sentence start,
-        # and executable/script paths. The consumer must still treat it as data.
-        $Text -notmatch '(?i)(?:\A|\.\s+|\(\s*|\b(?:run|execute|invoke|launch|call|please) +(?:the +)?)\s*(?:git|gh|dotnet|pwsh|powershell|cmd|bash|sh|curl|wget|sudo|ssh|scp|rm|del|mv|chmod|chown|docker|kubectl|npm|pnpm|yarn|pip|python(?:[0-9]+(?:\.[0-9]+)?)?|node|terraform|az|rg|grep|echo|cat|ls|cd|mkdir|touch|ac|chdir|clc|clhy|cli|clp|cls|clv|cnsn|cp|cpi|cpp|cvpa|dbp|diff|dir|dnsn|ebp|epal|epcsv|erase|etsn|exsn|fc|fhx|fl|ft|fw|gal|gbp|gc|gci|gcm|gcs|gdr|gerr|ghy|gi|gjb|gl|gm|gmo|gp|gps|gpv|gsn|gsv|gu|gv|icm|iex|ihy|ii|ipal|ipcsv|ipmo|irm|iwr|kill|man|md|mi|mp|nal|ndr|ni|nmo|nsn|nv|ogv|oh|popd|ps|pushd|pwd|rbp|rcjb|rcsn|rd|rdr|ren|ri|rjb|rmdir|rmo|rni|rnp|rp|rsn|rv|rvpa|sajb|sal|saps|sasv|sbp|shcm|si|sl|sls|sp|spjb|spps|spsv|sv|tee|wjb|clear|compare|copy|group|history|h|mount|move|measure|r|select|set|sleep|sort|start|type|where|write|whoami|shutdown|taskkill|schtasks|cmdkey|reg|net)(?:\.exe)?(?=\s|[.,)]|\z)' -and
-        $Text -notmatch '(?i)(?:\A|\.\s+|\(\s*)\s*(?:\.{1,2}/|/|[A-Za-z0-9_-]+/)*[A-Za-z0-9_.-]+\.(?:ps1|psm1|exe|com|bat|cmd|sh|bash|py|js|mjs|vbs|wsf)(?=\s|[.,)]|\z)' -and
-        $Text -notmatch '(?i)\b(?:Add|Approve|Assert|Backup|Block|Build|Checkpoint|Clear|Close|Compare|Complete|Compress|Confirm|Connect|Convert|ConvertFrom|ConvertTo|Copy|Debug|Deny|Deploy|Disable|Disconnect|Dismount|Edit|Enable|Enter|Exit|Expand|Export|Find|Format|Get|Grant|Group|Hide|Import|Initialize|Install|Invoke|Join|Limit|Lock|Measure|Merge|Mount|Move|New|Open|Optimize|Out|Ping|Pop|Protect|Publish|Push|Read|Receive|Redo|Register|Remove|Rename|Repair|Request|Reset|Resize|Resolve|Restart|Restore|Resume|Revoke|Save|Search|Select|Send|Set|Show|Skip|Split|Start|Step|Stop|Submit|Suspend|Switch|Sync|Test|Trace|Unblock|Undo|Uninstall|Unlock|Unprotect|Unpublish|Unregister|Update|Use|Wait|Watch|Write)-(?!only\b|driven\b|before\b|after\b|time\b|based\b|specific\b|level\b|bound\b|case\b|sensitive\b|insensitive\b)[A-Za-z][A-Za-z0-9-]*\b(?=\s*(?:\z|[.,)]))' -and
-        # Keep prose about verification, not runnable shell invocations.
-        $Text -notmatch '(?i)\b(?:git|gh|dotnet|pwsh|powershell|cmd|bash|sh|curl|wget|sudo|ssh|scp|rm|del|mv|chmod|chown|docker|kubectl|npm|pnpm|yarn|pip|python(?:[0-9]+(?:\.[0-9]+)?)?|node|terraform|az|rg|grep|echo|cat|ls|cd|mkdir|touch)(?:\.exe)?[ ]+\S|\b(?:Invoke-Expression|Invoke-Command|Invoke-WebRequest|Start-Process|Remove-Item|Set-Content|Get-Content|Add-Content|Copy-Item|Move-Item|New-Item|Stop-Process)\b|\b(?:Add|Approve|Assert|Backup|Block|Build|Clear|Close|Compare|Complete|Compress|Confirm|Connect|Convert|Copy|Debug|Deny|Disable|Disconnect|Dismount|Edit|Enable|Enter|Exit|Expand|Export|Find|Format|Get|Grant|Group|Hide|Import|Initialize|Install|Invoke|Join|Limit|Lock|Measure|Merge|Mount|Move|New|Open|Optimize|Out|Protect|Publish|Push|Read|Receive|Redo|Register|Remove|Rename|Repair|Reset|Resize|Resolve|Restart|Restore|Resume|Revoke|Save|Search|Select|Send|Set|Show|Skip|Sort|Split|Start|Stop|Submit|Suspend|Switch|Sync|Test|Trace|Unblock|Undo|Uninstall|Unlock|Unprotect|Unpublish|Unregister|Update|Use|Wait|Watch|Write)-(?!only\b|driven\b|before\b|after\b|time\b)[A-Za-z][A-Za-z0-9-]*[ ]+\S' -and
-        $Text -notmatch '(?i)ghp_|github_pat_|sk-[a-z0-9]{12,}|bearer[ ]+[a-z0-9_-]{16,}|[a-z0-9_-]{40,}|password|secret|api.key|token[ ]'
+    if($Text.Length -gt 240 -or $Text -cnotmatch $allowed){return $false}
+    $tools='git|gh|dotnet|pwsh|powershell|cmd|bash|sh|curl|wget|sudo|ssh|scp|rm|del|mv|chmod|chown|docker|kubectl|npm|npx|pnpm|yarn|pip|pipx|python(?:[0-9]+(?:\.[0-9]+)?)?|node|terraform|az|rg|grep|echo|cat|ls|cd|mkdir|touch|whoami|shutdown|taskkill|schtasks|cmdkey|reg|net|sc|make|msbuild|java|javac|mvn|gradle|ruby|perl|php|go|cargo|rustc|dnf|apt|winget|choco|bun|deno|robocopy|xcopy|icacls|takeown|diskpart|systemctl|service|killall|pkill'
+    $aliases='ac|chdir|clc|clhy|cli|clp|cls|clv|cnsn|cp|cpi|cpp|cvpa|dbp|diff|dir|dnsn|ebp|epal|epcsv|erase|etsn|exsn|fc|fhx|fl|ft|fw|gal|gbp|gc|gci|gcm|gcs|gdr|gerr|ghy|gi|gjb|gl|gm|gmo|gp|gps|gpv|gsn|gsv|gu|gv|icm|iex|ihy|ii|ipal|ipcsv|ipmo|irm|iwr|kill|man|md|mi|mp|nal|ndr|ni|nmo|nsn|nv|ogv|oh|popd|ps|pushd|pwd|rbp|rcjb|rcsn|rd|rdr|ren|ri|rjb|rmdir|rmo|rni|rnp|rp|rsn|rv|rvpa|sajb|sal|saps|sasv|sbp|shcm|si|sl|sls|sp|spjb|spps|spsv|sv|tee|wjb|clear|compare|copy|group|history|h|mount|move|measure|r|select|set|sleep|sort|start|type|where|write'
+    $introducer='\b(?:run|execute|invoke|launch|call|please|try|perform|start|open) +(?:the +)?'
+    $boundary="(?:\A|\.\s+|\(\s*|$introducer)\s*"
+    $command="(?:$tools|$aliases)(?:\.exe)?"
+    if($Text -match "(?i)$boundary$command(?=\s|[.,)]|\z)" -or
+        $Text -match "(?i)(?<![A-Za-z0-9_.-])(?:$tools)(?:\.exe)?[ ]+\S" -or
+        $Text -match '(?i)(?<![A-Za-z0-9_.-])(?:icm|iex|ipmo|irm|iwr|saps|sajb|sal|rjb|gci|rni|rmo|rcjb|rcsn|ipcsv|epcsv)(?=\s|[.,)]|\z)'){return $false}
+    $path='(?:[A-Za-z0-9_-]+/)*[A-Za-z0-9_.-]+\.(?:ps1|psm1|exe|com|bat|cmd|sh|bash|py|js|mjs|vbs|wsf)(?=\s|[.,)]|\z)'
+    # Never treat a relative executable invocation or an introduced path as a source reference.
+    if($Text -match '(?i)(?<![A-Za-z0-9_])\.{1,2}/\S' -or
+        $Text -match "(?i)$boundary(?:/)?$path"){return $false}
+    foreach($match in [regex]::Matches($Text,"(?i)(?<![A-Za-z0-9_./-])(?:/)?$path")){
+        # A constrained past-tense description can name a source file without running it.
+        # Binary/command paths, absolute paths and imperative clauses remain rejected.
+        if($match.Value -notmatch '(?i)^[A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]+)*\.(?:ps1|psm1|sh|bash|py|js|mjs)(?=\z)'){return $false}
+        $prefix=$Text.Substring(0,$match.Index)
+        $clause=($prefix -split '\.\s+')[-1]
+        if($clause -notmatch '(?i)^\s*(?:Updated|Reviewed|Changed|Modified|Added|Removed|Inspected|Checked|Documented|Examined|Read|Edited|Tested)\s+' -or
+            $clause -match "(?i)$introducer"){return $false}
+    }
+    $verbs='Add|Approve|Assert|Backup|Block|Build|Checkpoint|Clear|Close|Compare|Complete|Compress|Confirm|Connect|Convert|ConvertFrom|ConvertTo|Copy|Debug|Deny|Deploy|Disable|Disconnect|Dismount|Edit|Enable|Enter|Exit|Expand|Export|Find|Format|Get|Grant|Group|Hide|Import|Initialize|Install|Invoke|Join|Limit|Lock|Measure|Merge|Mount|Move|New|Open|Optimize|Out|Ping|Pop|Protect|Publish|Push|Read|Receive|Redo|Register|Remove|Rename|Repair|Request|Reset|Resize|Resolve|Restart|Restore|Resume|Revoke|Save|Search|Select|Send|Set|Show|Skip|Sort|Split|Start|Step|Stop|Submit|Suspend|Switch|Sync|Test|Trace|Unblock|Undo|Uninstall|Unlock|Unprotect|Unpublish|Unregister|Update|Use|Wait|Watch|Write'
+    if($Text -match "(?i)\b(?:$verbs)-(?!only\b|driven\b|before\b|after\b|time\b|based\b|specific\b|level\b|bound\b|case\b|sensitive\b|insensitive\b)[A-Za-z][A-Za-z0-9-]*\b"){return $false}
+    return $Text -notmatch '(?i)ghp_|github_pat_|sk-[a-z0-9]{12,}|bearer[ ]+[a-z0-9_-]{16,}|[a-z0-9_-]{40,}|password|secret|api.key|token[ ]'
 }
 function Save-ImplementationReceipt($Trial,[string]$Goal,[string]$AttemptId,[string]$State,[string]$Report='') {
     if(!$Trial -or $Goal -cnotmatch '^[a-f0-9]{64}$' -or $AttemptId -cnotmatch '^[a-f0-9]{64}$' -or

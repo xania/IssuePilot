@@ -389,11 +389,16 @@ try {
         if(!$filtered -or $filtered.agentSummary -or !$filtered.reviewHistory.overflow){throw 'Unsafe legacy summary retained or valid review history lost'}
     }
     $legitimate=$phaseOut.summary.PSObject.Copy()
-    $legitimate.assumptions='Updated README.md.'
-    $legitimate.verification='Checked CLI behavior.'
+    $legitimate.assumptions='Updated worker.ps1.'
+    $legitimate.verification='Reviewed src/worker.ps1 and tests.'
+    $legitimate.decisions='Updated README.md.'
+    $legitimate.changes='Checked CLI behavior.'
     if(!(Read-CompactReviewBrief $legitimate)){throw 'Ordinary prose rejected by brief filter'}
     $validEnvelope='IMPLEMENTATION_HANDOVER_JSON: '+(ConvertTo-Json @{summary='Fixture change.';next='Review.';review=$legitimate} -Depth 5 -Compress)
     if(!(Read-ImplementationHandoverEnvelope @('COMPLETE',$validEnvelope))){throw 'Ordinary prose rejected at envelope ingestion'}
+    Save-PhaseHandover $root $repo $repeatIssue $head $base 'implementation' $goal $paths @() 103 'published' -Summary $legitimate -Verification 'clean-candidate'
+    $legitimateReplay=New-PhaseKnowledgeTrial $root $config $repo $repeatIssue $head $base 'review' $goal $paths 'descriptive-path' $resolve 103
+    if(!$legitimateReplay.reviewBrief -or $legitimateReplay.reviewBrief.assumptions -cne $legitimate.assumptions){throw 'Descriptive source reference lost on replay'}
     $malformedOrigin=$repeatFinding.Replace('"independent"','["independent"]')
     $malformed=Read-PhaseKnowledgeOutput @('CHANGES_REQUESTED',$malformedOrigin) $repeatFirst $resolve
     if($malformed.discovery -and $malformed.discovery.independentOnly -gt 0){throw 'Array origin inflated independent discovery'}
@@ -409,7 +414,7 @@ try {
     $capped.priorReviewHistory=[pscustomobject]@{identities=@(foreach($i in 1..64){[pscustomobject]@{id=(Get-KnowledgeHash "historical $i");origin='unknown'}});overflow=$true}
     $uncertain=Read-PhaseKnowledgeOutput @('CHANGES_REQUESTED','PHASE_FINDINGS_JSON: [{"key":"unknown-after-cap","path":"src/a.ps1","description":"Not provably new.","severity":"blocking","state":"open","origin":"independent"}]') $capped $resolve
     if($uncertain.discovery.newTotal -ne 0 -or $uncertain.discovery.uncertainNew -ne 1 -or !$uncertain.reviewHistory.overflow){throw 'Overflow history inflated new findings'}
-    foreach($unsafeText in @('git push origin main','git -C . status','npm test',('One tenant.'+[char]10),'Remove-Item /tmp/file','dotnet test','Start-Service Spooler','Clear-Content ./file','start-service Spooler','Get-Process','Clear-Host','git','iex payload','iwr example.com','gci','ri file','Run ri file','Execute rmo file','Please gci file','Invoke the ri file','./deploy.ps1','../build.cmd','tools/setup.sh','run.exe','Get-ChildItem.','One tenant. iwr example.com','(iwr example.com)','(./deploy.ps1)','Observed (iwr example.com).','Run ./deploy.ps1','Please iwr example.com','Run tools/setup.sh','Please iex payload','Run copy file','Before launch try ../deploy.cmd','Please powershell','Run git','Execute cmd','Invoke bash','whoami','Run python3 -V','python3 -V')){
+    foreach($unsafeText in @('git push origin main','git -C . status','npm test',('One tenant.'+[char]10),'Remove-Item /tmp/file','dotnet test','Start-Service Spooler','Clear-Content ./file','start-service Spooler','Get-Process','Clear-Host','git','iex payload','iwr example.com','gci','ri file','Run ri file','Execute rmo file','Please gci file','Invoke the ri file','./deploy.ps1','../build.cmd','tools/setup.sh','run.exe','Get-ChildItem.','One tenant. iwr example.com','(iwr example.com)','(./deploy.ps1)','Observed (iwr example.com).','Run ./deploy.ps1','Please iwr example.com','Run tools/setup.sh','Please iex payload','Run copy file','Before launch try ../deploy.cmd','Please powershell','Run git','Execute cmd','Invoke bash','whoami','Run python3 -V','python3 -V','sc query Spooler','npx prettier --version','Run npx prettier','Reviewed worker.ps1 and run deploy.ps1','Updated /tmp/worker.ps1','Updated run.exe')){
         $unsafeBrief=$phaseOut.summary.PSObject.Copy()
         $unsafeBrief.assumptions=$unsafeText
         if(Read-CompactReviewBrief $unsafeBrief){throw 'Unsafe local brief text accepted'}
