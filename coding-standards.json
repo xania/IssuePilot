@@ -3,24 +3,31 @@
   "rules": [
     {
       "id": "function-composition",
-      "title": "Use function composition rather than introducing unnecessary implicit or explicit dependencies.",
+      "title": "Compose, do not embed. Keep independent responsibilities independently changeable.",
       "level": "hard",
       "instructions": [
-        "If A independently computes a value and B consumes that value, A must return the result and a caller must compose the functions. Do not couple A to B directly or inject a service solely to forward the result.",
-        "Keep A and B independent, reusable, individually testable and chainable. Dependencies, side effects and intentional orchestration necessary for the function's own responsibility, contract or invariant remain valid; this rule prohibits needless handoff coupling, not all calls or dependency injection. Apply within new or changed code in the issue scope."
+        "Apply this rule during implementation and independent review in every repository, at the appropriate level for functions, classes, services, modules and complete processes. Review new or changed code within the issue scope. Do not refactor unrelated existing code solely to satisfy this rule.",
+        "When independent responsibility A produces a result consumed by independent responsibility B, A must expose the result through an explicit, minimal contract. A must not invoke B as part of the handoff, inject B solely to forward the result, or read or write B's implementation or internal state. The caller, composition root or orchestrator decides the sequence, conditions and transformations and passes only the input B needs.",
+        "Each workflow phase owns its responsibility and explicit inputs and outputs. Keep cross-component orchestration visible at the appropriate composition boundary so each participant can be used, tested and replaced independently.",
+        "Use the smallest useful dependency and context boundary while retaining evidence needed for safety and review. An ordinary change to A should require understanding and testing A and its relevant public contracts. A cross-component change must have a concrete requirement or invariant. Document any required cross-cutting dependency, why it is needed and its explicit contract. Use a straightforward caller when it suffices. Avoid pass-through abstractions, generic workflow engines and oversized orchestrators.",
+        "Calls, dependency injection, intentional orchestration and side effects intrinsic to a component's responsibility, contract, ownership or invariant remain valid. Keep mandatory authorization, provenance, CI and review checks enforced, preserve transaction integrity, and keep cross-boundary behavior visible to independent review. Never move a required gate into an optional caller or bypass, duplicate or weaken mandatory checks."
       ],
       "examples": [
         {
-          "label": "Avoid coupling A directly to B",
-          "code": "function a() { int i = ...; b(i); }"
+          "label": "Function composition",
+          "code": "Avoid A(input) { result = Calculate(input); B(result); return result; }, including injecting B solely to forward result. Prefer A(input) { return Calculate(input); } with the caller invoking B(A(input))."
         },
         {
-          "label": "Prefer returning A's result and composing at the caller",
-          "code": "function a() { int i = ...; return i; }; b(a());"
+          "label": "Process composition",
+          "code": "Avoid Implement calling Verify, Review and Publish internally. At a trusted composition boundary: candidate = Implement(issue); verification = Verify(candidate); review = Review(candidate); PublishIfAuthorized(candidate, verification, review). The mandatory publication gate independently enforces exact-head verification. Follow the existing safety workflow and run phases concurrently only if policy permits."
         },
         {
-          "label": "Avoid injecting a service merely to pass along A's result",
-          "code": "function a(service: IBService) { int i = ...; service.b(i); }"
+          "label": "Module composition",
+          "code": "Avoid Forms.SavePrivateInstance publishing an assignment as a side effect. The caller saves the private instance and calls Assignments.CreateAndPublish(allowedTypeId, safeSummary, opaqueReference) only if the owner explicitly offers it. Forms remains independent of Assignments' implementation and database."
+        },
+        {
+          "label": "Necessary dependency",
+          "code": "AuthorizeAndSave(actor, request) { authorization.RequireOwner(actor, request); repository.Save(request); } keeps mandatory authorization and owned persistence within the operation's contract."
         }
       ]
     },
