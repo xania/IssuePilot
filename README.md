@@ -36,9 +36,9 @@ Apply `implement` to a trusted, approved issue. Use `agent-review` to request an
 | `human-review` | A decision or PR link is needed. Respond and reapply the appropriate queue label |
 | `error` | Inspect the run log. Retry explicitly by reapplying a queue label |
 
-The issue and repository guidance determine what to do and how to check it. The shared rules in `coding-standards.json` are validated and rendered by `review-policy.ps1` into every implementation and review prompt, including corrections and cloud fallback. All coding standards are hard rules. Currently they require function composition rather than needless implicit or explicit dependencies solely to hand a result off, and prohibit new global/shared mutable state without explicit human approval. Necessary dependencies for a function's own purpose and intentional orchestration remain valid. A mandatory workflow envelope applies to every rule: inability to comply means implementation returns `REVIEW`, not `NEEDS_CLOUD` or `COMPLETE`; confirmed violations or unapproved exceptions require `HUMAN_REVIEW` from the reviewer. Ordinary non-policy defects use `CHANGES_REQUESTED`. Only an explicit owner decision can approve a specific exception. No toolchain or verification sequence is assumed. A completed task without a diff or open PR closes as completed. An implementation needing human input posts its question and keeps the issue open. Errors are isolated to their worker.
+The issue and repository guidance determine what to do and how to check it. The shared rules in `coding-standards.json` are validated and rendered by `review-policy.ps1` into every implementation and review prompt, including corrections and cloud fallback. All coding standards are hard rules. They require explicit composition across functions, classes, services, modules and processes, and prohibit new global/shared mutable state without explicit human approval. Dependencies intrinsic to a component's contract and intentional orchestration remain valid. A mandatory workflow envelope applies to every rule: inability to comply means implementation returns `REVIEW`, not `NEEDS_CLOUD` or `COMPLETE`; confirmed violations or unapproved exceptions require `HUMAN_REVIEW` from the reviewer. Ordinary non-policy defects use `CHANGES_REQUESTED`. Only an explicit owner decision can approve a specific exception. No toolchain or verification sequence is assumed. A completed task without a diff or open PR closes as completed. An implementation needing human input posts its question and keeps the issue open. Errors are isolated to their worker.
 
-When changes are published, the worker creates or reuses a draft PR, applies `agent-review`, verifies the closing link and returns in the default implementation mode. A separate `-Mode Review -Provider Codex` invocation starts the independent read-only review session; `-Mode All` preserves the combined flow. Select `-Provider Codex` explicitly for hosted inference. Without it, the configured provider is used. The reviewer examines the PR commit in a separate detached worktree, comments on the PR and sets the outcome label. A review-only job finds an open PR by the issue branch or GitHub's linked closing PRs. A missing PR goes to `human-review`. New commits invalidate approval on the next scan. IssuePilot never merges a PR.
+When changes are published, the worker creates or reuses a draft PR, applies `agent-review`, verifies the closing link and returns in the default implementation mode. A separate `-Mode Review -Provider Codex` invocation starts the independent read-only review session; `-Mode All` preserves the combined flow. Select `-Provider Codex` explicitly for hosted inference. Without it, the configured provider is used. The reviewer examines the PR commit in a separate detached worktree, comments on the PR and sets the outcome label. A review-only job finds an open PR by the issue branch or GitHub's linked closing PRs. A missing PR goes to `human-review`. New commits invalidate approval on the next scan. Automatic merge is opt-in.
 
 ### Pull request lifecycle
 
@@ -71,6 +71,7 @@ Verify device and policy compatibility before switching: consult the [official W
 
 - `errorTriage: true` enables a paid, read-only Codex diagnosis of `error` issues before normal implementation. It emits `REPAIR` or `HUMAN_REVIEW`; a concrete repair becomes a high-priority job using the selected implementation provider, with at most one automatic repair before escalation. Error diagnosis ranks first, error repair second, reviews next and ordinary implementation last. The implementation agent receives one machine-marked GitHub issue comment, selected deterministically by authenticated author, issue, PR and pending flag. The original commit ID is informative only; it does not determine whether a comment is selected. The hidden marker moves pending → claimed → done after successful publish (or blocked on failure). All eligible pending comments for that issue and PR are included in ID order, subject to bounded context. The per-issue lock serializes claims on this computer; interrupted jobs can resume claimed comments. Do not run the same issue on multiple computers concurrently. Cloud review corrections use the same handoff format. Raw run logs are not transmitted by triage; only fixed diagnostic categories. `-NoCloudFallback` prevents new paid triage.
 
+- Branch integration uses Git without a model when conflict-free. Actual conflicts honor the selected implementation provider: Codex uses the configured implementation model and effort and shared quota gate; explicitly local Ollama runs use only the installed local model. Existing scope, retained-work, CI and review checks remain required.
 - `workflowMode: Pipeline` dispatches implementation and review as distinct worker jobs. Reviews use paid Codex independently of the implementation provider. `hybridReview: true` enables a separate, exact-head paid review with bounded correction handoffs and CI-gated merge support. Paid review can send up to two correction rounds back to the selected implementation provider as new jobs. Invalid/missing verdicts or unchanged correction heads require human review. `autoMerge: true` separately enables exact-head squash merge only after paid approval, successful required CI checks and normal branch rules; draft remains unmerged if checks are absent, failed, pending beyond the bounded wait, or the head/base changes. No admin overrides or branch deletion. `-NoCloudFallback` disables all automatic cloud steps and automatic merge. Defaults remain off in the example; enable only for repositories you trust.
 
 - Set `cloudFallback` to `true` in your local configuration to explicitly authorize a hosted Codex implementation retry after an incomplete local Ollama attempt. It is off by default. `-NoCloudFallback` overrides it for a strictly local run. Genuine human decisions use `human-review`, not cloud fallback. An implementation model may return `NEEDS_CLOUD` or `CODE_FAILURE` for a substantive code problem; a confirmed unresolved local code-verification failure can also trigger the configured fallback. A generic `BLOCKED` or unknown failure does not establish model incapacity. Known infrastructure, permission, sandbox, authentication, network, or dispatcher-owned publication/CI failures do not trigger a stronger-model implementation retry, even if the agent requested one. Work is preserved and follows the existing bounded error-triage or human-review route. Quota pauses remain unchanged. Attempt logs record the reason and available input, cached-input and output token metrics. Existing work is retained. Codex uses the configured `codex.fallback` model/reasoning effort (or its normal model when unspecified); a quota pause waits locally and resumes the same fallback, without restarting the local model. There is no automatic review fallback.
@@ -83,6 +84,31 @@ Verify device and policy compatibility before switching: consult the [official W
 - When Codex reports exhausted usage (not a generic command error), IssuePilot records the reset time in the local user's shared lock directory. It stops launching AI tasks and defers any running AI workers, keeping unpublished changes and the issue's current implementation or review state. Both `implement` and `implement -Watch` wait locally without spending model tokens, including across concurrent invocations. At the reset time, one worker attempts to resume; additional workers wait for that probe. If Codex reports a later reset, the pause extends. If no reset time is available, wait 15 minutes before one probe. Real errors still follow the existing error/fallback path. The local pause survives closing the application or rebooting; run the same command again to continue. IssuePilot does not register a Windows scheduled task automatically, so leave the dispatcher running for unattended resume (or configure Task Scheduler yourself). `-DryRun` still previews without starting agents or changing the pause.
 - The dispatcher prints the run directory. Each task has its own command log, agent reports and session output. Treat this directory as sensitive. A worktree does not isolate credentials or the OS. Use a restricted account and only trusted repositories.
 
+### Repository verification adapters
+
+Add an entry to `verificationAdapters` in the trusted dispatcher configuration to opt a repository into independent local verification. Omit the entry to retain the existing workflow. Each entry is keyed by the full repository name and has four fields.
+
+| Field | Value |
+| --- | --- |
+| `script` | Absolute path to an owner-installed PowerShell verifier outside the clone, worktree and dispatcher state roots. The existing MXC profile must already give the sandbox read-only access to this script and its trusted dependencies. |
+| `sha256` | SHA-256 of the installed script. Update it through trusted configuration when the script changes. |
+| `requiredCheck` | Unique name of the protected CI check that runs the full build, tests and strict audit on the exact candidate head. |
+| `checkAppId` | Numeric GitHub App ID of the trusted producer of that check. Require this check from that producer in normal branch protection, including for human merges. Protect its definition and execution policy from candidate changes. |
+
+The verifier receives the candidate directory and full commit SHA as positional arguments. It runs without a model in strict MXC, with the existing managed permissions and a twenty-minute limit. Keep the verifier and its dependencies out of candidate-controlled locations. Use the candidate's files only inside the sandbox and keep build artifacts ignored. The verifier returns exit zero and one JSON object on stdout with `version: 1`, `head` equal to the supplied SHA, and `status` equal to `passed` or `audit-pending`. Return nonzero on any other outcome. Capture command output within the verifier and keep stderr empty for either successful result.
+
+For NuGet, `adapters/nuget-audit.ps1` supplies the evidence classifier for an owner-installed repository verifier. Start with a fresh strict restore that actually runs audit, with `NuGetAudit=true`, `NuGetAuditMode=all`, `NuGetAuditLevel=low` and NU1900–NU1904 treated as errors. Supply the classifier a completed restore record with `complete`, integer `exitCode` and a `diagnostics` array of structured objects with `code`, `severity` and `category`. The trusted logger must account for every warning and error and certify completion, including audit execution. Use `advisory-source-unavailable` only for a confirmed advisory-source availability failure. Missing packages, permissions, incomplete logs, unexpected output and findings must fail verification.
+
+Use a fresh strict retry if trusted infrastructure can validate the official public advisory data with a bounded refresh and expose the verified snapshot through an existing read-only cache path. IssuePilot has no native verified read-only NuGet cache handoff. Where that path is unavailable, retry only a strict `retry-eligible` result, retaining every audit setting and making only NU1900 nonfatal through the local restore command's `WarningsNotAsErrors` policy. Pass that retry's evidence to the classifier with `-LocalRetry`. A clean result under this retry policy requires a fresh strict restore to certify `passed`. Run the full build and tests against that restore without implicit restore. Produce the JSON result only after both succeed. An explicitly local verifier may instead treat only NU1900 as nonfatal from the start and conservatively return audit-pending for every local success; this is not evidence of a passed audit. The ServiceHub verifier uses this simpler policy. Configure an independent CI run with the strict settings and no NU1900 exception.
+
+Version 2 adds a bounded warnings array (maximum 20 entries) and warningsDropped count to the legacy fields. Each warning has code, a safe description as message, and a repository-relative location. The dispatcher validates warning data, fingerprints repository/code/location, and creates or updates an issue in that same repository with verification-warning, priority-low, and implement. Regular implementation comes first. The verifier does not contact GitHub; it must never emit executable instructions, secrets, raw logs or absolute local paths. Repeated observations of the same warning on the same candidate are idempotent; reporting failures preserve verification evidence and are retried at review without blocking actual work. Ordinary warnings can be nonfatal while actual failures and mandatory review/CI/audit requirements remain strict. Repositories without a verifier remain unchanged.
+
+
+### Independent review follow-ups
+
+An independent review may append a single `FOLLOW_UPS_JSON: [...]` line to its ordinary verdict. Each entry has `code`, `location`, and `message`; only bounded, public-safe maintainability, composition, naming, documentation, or test-clarity improvements are permitted. Functional defects, security/privacy concerns, failed acceptance criteria, missing evidence, and hard-rule violations remain blocking. A plain advisory observation need not create an issue. A valid optional finding does not change the review verdict or force a new review. The dispatcher deduplicates low-priority follow-ups in the same repository, records the source issue and exact reviewed commit, and creates a real dependency on the source issue before enabling implementation. Publication failures retain local reporting evidence and can be retried without another model call. CI and independent exact-head approval are unchanged.
+The dispatcher stores verification by candidate head and reuses matching local evidence. An `audit-pending` result permits draft publication. Exact-head independent approval, all existing CI gates and a fresh success from the configured required check are mandatory before automatic merge. Failed or missing CI leaves the draft gated and preserves independent approval for the same head. A later successful check can clear the merge gate without another implementation or review job. Configure and deploy the adapter only through the normal trusted deployment process.
+
 ## Tests
 
 Run `pwsh -NoProfile -File tests/windows-sandbox.ps1` for mock-only native sandbox selection and credential isolation checks. This does not verify device MXC capability; use the official no-model probe for that.
@@ -91,26 +117,101 @@ Run `pwsh -NoProfile -File tests/coding-standards.ps1` when changing the schema 
 
 Run `pwsh -NoProfile -File tests/integration.ps1` in a separate process. It uses a temporary local Git remote and substitutes GitHub and Codex commands. Run `pwsh -NoProfile -File tests/worktree-cleanup.ps1` for the real-Git submodule and retained-worktree regression; it uses only disposable local repositories.
 
-### Prioritized merge-conflict repair
+Configure `submoduleOwner` in trusted dispatcher configuration as an account login and numeric GitHub user ID, for example `{"login":"your-account","id":123456}`. A repository without submodules needs no policy. Each HTTPS GitHub source (including nested modules) must resolve to that account. For each exact gitlink, validate the complete range above that repository's current default-branch tip using GitHub metadata, and require an owner-attributable verified signature and matching owner author and committer for every new commit. GitHub web-flow signature alone is insufficient for an unmerged commit; trusted dispatcher receipts are deferred to #28. Existing default-branch history is excluded. Fail closed before fetching or checking out an unverifiable pin. The dispatcher disables recursive implicit pulls, executable hooks and untrusted filters, verifies the actual pins again immediately before agent handover and publication, and preserves work on failure. Full PR provenance, including trusted dispatcher receipts, follows in issue #28. The isolated Git fixture and provenance tests cover these boundaries.
 
-In Implement, All, and Pipeline mode, a confirmed GitHub conflict on a managed,
-in-scope PR is queued ahead of ordinary implementation (after error triage and
-repair). The dispatcher uses the existing exclusive implementation slot. It
-does not treat unknown mergeability or other merge blockers as a conflict.
-Human-review holds and open dependencies continue to apply.
+Run `tests/merge-conflict-queue.ps1`, `tests/merge-conflict.ps1` and
+`tests/hybrid-workflow.ps1` separately with `pwsh -NoProfile -File` to check
+dispatch priority, real Git integration, and the independent review and CI gates.
 
-Git first integrates the current target commit in an isolated worktree. Only
-if the merge has actual unresolved files does IssuePilot invoke the configured
-local Ollama model, in a fresh bounded workspace-write session, even if Codex
-is the implementation provider. Both the sandbox and local model must be ready;
-there is no cloud fallback for this operation. The model cannot publish the
-result. IssuePilot checks the conflict set, exact merge parents, current PR
-head/base, issue status and dependencies before a normal push to the existing
-PR. Existing pending implementation remains queued rather than being declared
-complete by a conflict repair. CI and ordinary review/merge gates still apply.
+### Prioritized branch integration
 
-Failed or interrupted conflict repairs retain their isolated worktree and log.
-An unchanged interrupted attempt will require human review rather than another
-model call. Inspect retained work before clearing the per-issue
-`merge-conflict.json` attempt record for a deliberate retry. Never force-delete
-or force-push a conflict repair.
+In Implement, All, and Pipeline mode, eligible managed PRs that need base
+integration are queued ahead of ordinary implementation, after error triage and
+repair. Integration uses the existing exclusive implementation slot and honors
+human-review holds and open dependencies.
+
+IssuePilot compares the named base and head on GitHub even when a mergeable
+PR reports `CLEAN`. Both tips must match the fetched Git commits. The PR's
+base SHA must match the live tip or the Git common ancestor. Git integrates
+the verified base in an isolated worktree. Conflict-free integration needs no
+model call. If Git leaves unresolved paths, IssuePilot uses the selected
+implementation provider in a workspace-write session scoped to those paths.
+Both providers must pass the sandbox preflight. Codex uses the configured
+implementation model and reasoning effort and waits at the shared quota gate
+during a quota pause. Ollama alone requires a local model preflight, defaults
+to `gpt-oss:20b` when `ollamaModel` is omitted, and has a 20-minute conflict
+repair timeout. Conflict repair does not switch providers.
+
+The dispatcher checks the merge parents, issue eligibility, PR identity, and
+live refs before publishing normally to the existing PR. Publication clears the
+previous approval. Automatic merge requires a fresh independent cloud review
+and passing required CI checks on the new head. Any queued implementation
+work remains pending.
+
+Failed or interrupted integrations retain their isolated worktree and
+`merge-conflict.json` attempt record. An unresolved record blocks another
+integration even when a branch has moved. Inspect both before clearing the
+record for a deliberate retry. Never force-delete or force-push a repair.
+
+### Isolated IssuePilot self-maintenance
+
+The trusted local dispatcher configuration may explicitly set
+    "selfMaintenanceRepositories": ["xania/IssuePilot"]
+to permit issue-relevant source edits, including candidate worker.ps1, only in
+the exact managed linked worktree. The default is disabled, and other
+repositories retain their existing restrictions. Issue text cannot enable it.
+Strict Windows MXC, verified repository/branch identity and non-linked
+candidate paths are required. Effective Git hook directories must be
+verifiable, plain, and disjoint from the writable candidate; relative hook
+overrides or overlapping/linked hook locations are rejected, not disabled.
+An enabled Git filesystem monitor is also held for human review, rather than
+executing an unverified monitor command. The monitor must be unset or false.
+Configured executable filters, diff/merge drivers and common Git helpers
+are checked against the narrow self-maintenance command policy (standard
+Git LFS, Git Credential Manager and the standard Windows text converter).
+Unverified custom commands cause a human hold; no configuration is rewritten.
+Before a workspace-write model invocation,
+a no-model sandbox probe must demonstrate allowed candidate writes and denied
+writes to a disposable file outside the candidate. It never touches live
+source. If isolation cannot be proved, implementation stops without fallback
+or permission changes. The dispatcher owns publication and deployment; the
+agent must not install or execute candidate code as a new dispatcher.
+Review and required exact-head CI remain mandatory.
+
+Self-maintenance uses the existing verified installation checkout directly;
+it never clones a missing installation or searches other checkouts. Fresh
+self-maintenance worktrees are registered without checkout, verified using
+their effective Git configuration, then populated only after verification. A
+retained detached worktree must be at or behind the trusted remote base,
+never at an unrelated or ahead commit. The separate conflict-worktree
+route is deliberately held for human review for opted-in self-maintenance
+until it has equivalent isolation; ordinary repository conflict handling
+remains unchanged.
+
+### Error-triggered local knowledge pilot
+
+The optional local configuration property `"knowledgePilot": "experiment"` selects a deterministic observe/retrieve cohort for each eligible error triage. `off` (default) disables it; `observe` records matching candidates without loading them, while `retrieve` supplies at most three matching advisory records. Normal successful phases only retrieve relevant indexed facts and exact local handovers, never the full knowledge base. Known error signatures index repository/environment-scoped JSON, and code observations require source commit and matching blob hashes; stale evidence is excluded on the inspected commit.
+
+The agent may return optional bounded local observation/feedback JSON. The dispatcher strips those sections from public handoffs, records found, loaded, used, helpful, harmful, unused and unknown separately, estimates added prompt tokens, captures the actual model turn usage when available, and records elapsed time and triage verdict. A triage verdict is not proof of a completed repair; recovery remains unknown until a matching trusted handoff response can be correlated. The report can also correlate existing repair-attempt token metrics, without treating a completed handoff as a merged PR. Repeatedly harmful records are deprioritized or omitted. All observations and feedback are advisory and cannot weaken security, testing, or review gates. No extra paid calls collect telemetry.
+
+For the local JSON report, run `. ./knowledge.ps1; Get-KnowledgePilotReport (Join-Path $env:LOCALAPPDATA 'IssuePilot/knowledge-v1') (Join-Path $PWD '.readypilot/runs') | ConvertTo-Json -Depth 5`. Compare like error signatures/environments across observe/retrieve cohorts, including usage sample counts and missing measurements; do not infer causal savings without evidence.
+
+### PR-driven CI selection (opt-in)
+
+Full regression remains the default. Add `ci:targeted` (minimum required groups), `ci:integration`, `ci:implementation-base`, `ci:merge-conflict`, `ci:parallel-review`, `ci:remaining`, or `ci:full-regression` to the pull request, not the issue. The planner reads live PR labels and exact head/base, uses the trusted base's conservative changed-path mapping, and unions requested groups with the minimum. Unknown/shared/security/workflow changes, missing planner, foreign PRs or full-regression requests run all five groups. A documentation-only targeted PR runs the lightweight syntax job. The existing `build` check always requires the selected groups to succeed and rechecks PR identity and labels.
+
+The implementer may propose `CI_GROUPS_JSON: ["remaining"]` in its completion report. The reviewer can request wider coverage using the same marker with an approved code review; the dispatcher adds labels (never removes them), waits for the existing run to finish, and requests a full workflow rerun for the same exact commit. A mere label change does not trigger a workflow. The exact merge gate requires fresh successful coverage after CI-label changes; a stale narrow run cannot satisfy an expanded request. Main pushes always run all five groups. Review and security gates remain mandatory.
+
+Known isolated paths are explicitly enumerated in `ci-plan.ps1`. Error-triage and its knowledge-module pilot require the integration and/or remaining group as mapped. Extend the map conservatively when dependencies change; changes to the planner itself run full regression.
+
+### Ordinary phase handovers
+
+The dispatcher uses the approved GitHub issue as the plan. Its planning receipt ties the requirements link and specification hash to the analysis source commit, target base and explicit file scope. During ordinary implementation the agent can supply a compact summary of the approach, decisions, contract impact and open questions in its existing response. The dispatcher records the exact candidate identity, changed paths, comparison link and available verification status before review. Without a usable agent summary, the dispatcher receipt still identifies the candidate, the authoritative requirements and the scope reviewers need to inspect. With the learning pilot off, ordinary phases still record receipts and available usage; only the immediately preceding same-issue implementation attempt remains a mandatory advisory hint for a retry. Optional reusable knowledge retrieval is disabled.
+
+The existing local `knowledge-v1/phase-handovers` store holds version 2 JSON. A directory hashes repository, issue and PR. A phase subdirectory retains up to eight completed receipts keyed by head and target base. PR zero is reserved for a plan made before a PR exists. Each JSON receipt contains that identity, the goal hash, source links, outcome, verification state and dispatcher facts, with room for up to 30 paths, two observations and five findings. Agent assertions have their own fields. The dispatcher replaces an exact receipt atomically under existing issue ownership. Reads ignore incompatible schemas, malformed or oversized receipts, interrupted temporary files and identities that differ from the requested candidate. Review finding IDs carry forward by path and stable key. Candidate and blob evidence must resolve before a finding can be used, and an implementation correction stays pending until current independent review verifies it.
+
+The reviewer inspects the entire current diff and exact CI evidence and can inspect additional source, dependencies or evidence links as needed. Indexed code observations are repository and environment scoped and checked against relevant blobs. Review inputs omit historical attempt receipts, which remain available for implementation retries. A missing or stale hint falls back to ordinary inspection. The local correction record binds the source head and base, round, content hash and claim state. Missing required correction evidence stops automatic correction. Human escalation publishes validated actionable findings, and malformed private response sections route to human review without publishing their contents.
+
+Use `Get-KnowledgePilotReport ... -ByIssue` for cohort summaries grouped by issue, PR and phase. Review rounds count recorded independent review trials, including incomplete reviews. Each ordinary model invocation has a separate durable usage receipt in `phase-invocations`, with provider/model, candidate identity, launch state and measured completed-turn tokens; an interrupted or missing measurement is explicitly partial or unknown, not zero. `Get-KnowledgeInvocationReport ... -TotalsByIssue` aggregates across phases and PR identities (including initial PR=0); `Get-KnowledgeBaselineComparison ...` presents matched descriptive record/observe versus retrieve samples by issue, model, environment and phase/role, without asserting equivalent tasks or causal savings. Trial JSON contains individual candidate identities, per-record feedback, elapsed time, context bytes and estimated context tokens. Measured input, cached input, uncached input and output come from emitted model usage. Compare observe and retrieve samples on comparable ordinary work with the same model, environment and review scope. Report sample counts and missing usage with totals and any per-round averages. A historical baseline requires genuine recorded usage from comparable runs. Fixture usage verifies arithmetic and cannot establish real token savings. No extra model calls are made to produce receipts or metrics.
+
+Every ordinary implementation attempt writes a durable local start receipt before the model call and a bounded outcome receipt when available, including failed or interrupted attempts. The next implementation receives the latest same-issue, same-PR attempt as historical advisory context even in the observe cohort; changed goals suppress old free-text summaries. Successful publication also binds the current receipt to the exact PR candidate. Review receives the exact phase handover, not a duplicate historical attempt summary. Receipt history is not verification or permission. No extra model call is made.

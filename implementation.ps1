@@ -1,3 +1,5 @@
+    $verifiedRoot=Get-Variable -Name selfMaintenanceRoot -ValueOnly -ErrorAction SilentlyContinue
+    $sourcePolicy=if ($verifiedRoot) { Get-SelfMaintenanceSourcePolicy $verifiedRoot } else { 'Do not change the worker or modify unrelated files.' }
     $prompt = @"
 Carry out the instructions in approved GitHub issue #$n in this worktree.
 Inspect repository guidance, existing branch commits and pending changes. Continue previous work towards the issue, preserving existing edits.
@@ -9,15 +11,22 @@ $($issue.body)
 --- END ISSUE ---
 Stay within the requested scope. Follow applicable repository instructions and perform checks appropriate to the issue and the actual changes. Do not invent unrelated setup or verification steps.
 $codingStandards
-Do not access or disclose credentials, change the worker, push, commit, make GitHub changes, or modify unrelated files. Do not weaken checks.
+Do not access or disclose credentials, push, commit, or make GitHub changes. Do not weaken checks.
+$sourcePolicy
 Start your final response with one status on its own line. Use REVIEW if a human decision or approval is needed before proceeding, even without file changes. Use COMPLETE if the task is fulfilled and required checks passed or none apply. Use NEEDS_CLOUD or CODE_FAILURE only for a known substantive implementation difficulty or a code verification defect requiring another model. Use INFRASTRUCTURE for confirmed tooling, sandbox, permission, network, authentication or verification-environment problems. Use BLOCKED for unknown failures. Publication and remote CI are dispatcher responsibilities; do not report these as implementation failure if local work and required local checks are complete. For REVIEW, write only the public clarification question after the status, without secrets or local details. Otherwise briefly report the outcome, checks performed, and any decision needed.
 "@
-    $correction = Get-LocalCorrectionPrompt
-    if ($correction) { $prompt += [Environment]::NewLine + $correction }
+    if ($repo -ceq 'xania/IssuePilot') { $prompt += [Environment]::NewLine + 'On COMPLETE you may propose CI scope with one CI_GROUPS_JSON: line, a JSON array of integration, implementation-base, merge-conflict, parallel-review, remaining, targeted (minimum only) or full-regression. Conservative default is full. The dispatcher validates the selection; never change GitHub labels yourself.' }
+    if (Get-Variable -Name verificationPolicy -ValueOnly -ErrorAction SilentlyContinue) {
+        $prompt += [Environment]::NewLine + 'The trusted dispatcher independently runs the required repository build and tests in strict isolation on the final commit. Leave that verification to the dispatcher. Report COMPLETE for completed implementation work and describe only checks you actually ran.'
+    }
+    if(Get-Variable -Name implementationPhaseTrial -ValueOnly -ErrorAction SilentlyContinue){
+        $prompt=Add-PhaseKnowledgePrompt $prompt $implementationPhaseTrial
+    }
+    $correctionHandoff = Get-LocalCorrectionHandoff
     $repair=Get-Variable -Name errorRepairPrompt -ValueOnly -ErrorAction SilentlyContinue
     if ($repair) { $prompt += [Environment]::NewLine + $repair }
     $attempt = 0
-    $useCloudFallback = $AllowCloudFallback -and $selectedProvider -eq 'Ollama' -and !$correction -and !$repair
+    $useCloudFallback = $AllowCloudFallback -and $selectedProvider -eq 'Ollama' -and !$correctionHandoff -and !$repair
     $resumeCloud = $useCloudFallback -and (Test-Path -LiteralPath $cloudFallbackMarker)
     if ($selectedProvider -eq 'Ollama') {
         # Complexity is not a human decision. Request a stronger model only for work
@@ -25,6 +34,8 @@ Start your final response with one status on its own line. Use REVIEW if a human
         $prompt += [Environment]::NewLine + 'If the task is too complex for you or a substantive code verification fails without a reliable fix, use NEEDS_CLOUD on the first line (not COMPLETE). Use INFRASTRUCTURE for confirmed environmental or permissions failures. Use REVIEW only for a genuine decision requiring the issue owner.'
     }
     if (!$resumeCloud) {
+        $correction = Get-LocalCorrectionPrompt $correctionHandoff
+        if ($correction) { $prompt += [Environment]::NewLine + $correction }
         while ($true) {
             try {
                 $stage = 'implementation'
@@ -37,16 +48,17 @@ Start your final response with one status on its own line. Use REVIEW if a human
                 if ($outcome -cnotin 'COMPLETE','REVIEW') {
                     throw "Task completion not confirmed. See $report."
                 }
-                if ($outcome -ceq 'COMPLETE' -and (Test-ImplementationVerificationBlocked $report)) {
+                if ($outcome -ceq 'COMPLETE' -and (Test-ImplementationVerificationBlocked $report -ExcludeDispatcherHints:([bool]$verifiedRoot))) {
                     throw 'Implementation claimed completion despite unresolved verification failure.'
                 }
                 $model = if ($selectedProvider -eq 'Ollama') { [string](Get-Variable localModel -ValueOnly -ErrorAction SilentlyContinue) } elseif ($settings -and $settings.PSObject.Properties['model']) { [string]$settings.model } else { $selectedProvider }
                 Write-ImplementationAttemptMetric $report $model $outcome
                 break
             } catch {
+                if ((Test-SubmoduleInfrastructureError $_) -or ($verifiedRoot -and (Test-SelfMaintenanceIsolationError $_))) { throw }
                 if (Test-UsagePauseError $_) { throw }
                 Test-Cancellation
-                $reason = Get-ImplementationFallbackReason $report ([string]$_)
+                $reason = Get-ImplementationFallbackReason $report ([string]$_) -ExcludeDispatcherHints:([bool]$verifiedRoot)
                 $model = if ($selectedProvider -eq 'Ollama') { [string](Get-Variable localModel -ValueOnly -ErrorAction SilentlyContinue) } elseif ($settings -and $settings.PSObject.Properties['model']) { [string]$settings.model } else { $selectedProvider }
                 Write-ImplementationAttemptMetric $report $model $reason
                 if ($reason -ne 'substantive-code-failure') {
@@ -69,11 +81,15 @@ Start your final response with one status on its own line. Use REVIEW if a human
     }
     if ($resumeCloud) {
         $stage='implementation cloud fallback'
-        $result=Invoke-CloudImplementationFallback $prompt
+        $result=Invoke-CloudImplementationFallback $prompt -ExcludeDispatcherHints:([bool]$verifiedRoot)
         $report=$result.Report
         $outcome=$result.Outcome
     }
 
     $stage = 'commit'
+    $expectedStart=Get-Variable -Name implementationStartHead -ValueOnly -ErrorAction SilentlyContinue
+    if($expectedStart -and (Invoke-Checked git @('-C',$worktree,'rev-parse','HEAD')) -cne $expectedStart){
+        throw (New-ImplementationIntegrationError 'Implementation agent changed HEAD instead of leaving commits to the dispatcher.')
+    }
     Save-IssueChanges "Implement issue #$n"
     Remove-Item -LiteralPath $cloudFallbackMarker -ErrorAction SilentlyContinue

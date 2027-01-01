@@ -1,6 +1,14 @@
 $ErrorActionPreference = 'Stop'
 . (Join-Path $PSScriptRoot '../review-policy.ps1')
 . (Join-Path $PSScriptRoot '../workspace.ps1')
+. (Join-Path $PSScriptRoot '../knowledge.ps1')
+. (Join-Path $PSScriptRoot '../hybrid-review.ps1')
+. (Join-Path $PSScriptRoot '../phase-knowledge.ps1')
+$commonAst=[Management.Automation.Language.Parser]::ParseFile((Join-Path $PSScriptRoot '../common.ps1'),[ref]$null,[ref]$null)
+foreach($name in 'Read-CiReviewApproval','Test-CiReviewApproval'){
+    $definition=$commonAst.Find({param($node) $node -is [Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -eq $name},$true)
+    . ([scriptblock]::Create($definition.Extent.Text))
+}
 $codingStandards=Get-CodingStandards
 foreach ($rule in (Read-CodingStandards)) {
     if (@([regex]::Matches($codingStandards, [regex]::Escape((Format-CodingStandard $rule)))).Count -ne 1) { throw "Missing or duplicated shared policy: $($rule.id)" }
@@ -27,20 +35,44 @@ if (!$def) { throw 'Invoke-Review function missing' }
 $root = Join-Path ([IO.Path]::GetTempPath()) ('issuepilot-review-policy-' + [guid]::NewGuid().ToString('N'))
 $root = (New-Item -ItemType Directory -Path $root).FullName
 function Test-Cancellation {}
+function Prepare-WorktreeSubmodules($Tree,$Config,$Head) {
+    if ($Head -cne 'bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb') { throw 'Review prepared a different commit' }
+}
+function Open-GuardedDetachedWorktree($Checkout,$Path,$Head,$Config) {
+    if ($Head -cne 'bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb') {throw 'Review requested a different commit'}
+    Prepare-WorktreeSubmodules $Path $Config $Head
+}
+function Invoke-GuardedCheckoutGit($Path,$Arguments) { Invoke-Checked git (@('-C',$Path)+$Arguments) }
+function Assert-SubmoduleGitConfig {}
+function Get-SubmodulePins {return}
+function Assert-SubmoduleTopology {}
+function New-AgentCheckoutAuthorization($Tree,$Head) {return [pscustomobject]@{Tree=$Tree;Head=$Head;MergeHead=''}}
 function Test-UsagePauseError($ErrorRecord) { return $false }
 function Set-ClosedPRStatus($Pull) { throw 'Unexpected closed PR' }
 function Request-Human($Message) { $script:status = 'human-review'; $script:reason = $Message }
 function Set-IssueStatus($Label,$Color) { $script:status = $Label }
+function Write-HybridRecord($Suffix,$Record) {
+    $Record | ConvertTo-Json | Set-Content -LiteralPath (Join-Path $locks "$key.$Suffix.json")
+}
+function Get-HybridPR { $script:latest }
+function Get-LiveBranchCommit($Repository,$Branch) {
+    if($Repository -cne 'fixture/project' -or $Branch -cne 'main'){throw 'Incorrect direct review target branch'}
+    $script:liveBase
+}
+function Get-ExactReviewChecks($Sha,$Base,[switch]$ReadOnly) {
+    if(!$ReadOnly -or $Sha -cne 'bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb' -or $Base -cne 'cccccccccccccccccccccccccccccccccccccccc'){throw 'Incorrect direct CI snapshot'}
+    @{State='pending';Required='pending';All='pending'}
+}
 function Invoke-Checked($File,$Arguments) {
     if ($File -eq 'git') {
-        if ('merge-base' -in $Arguments) { return 'base-sha' }
+        if ('rev-parse' -in $Arguments) { return 'cccccccccccccccccccccccccccccccccccccccc' }
+        if ('merge-base' -in $Arguments) { return 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa' }
         if ('--name-status' -in $Arguments) { return 'M src/File.cs' }
-        if ('worktree' -in $Arguments -and 'remove' -in $Arguments -and $script:failCleanup) { throw 'Mock git worktree remove error' }
+        if ('worktree' -in $Arguments -and 'remove' -in $Arguments) { if ($script:case -eq 'GUARD') {throw 'Guard failure cleanup attempted'}; if ($script:failCleanup) {throw 'Mock git worktree remove error'} }
         return
     }
-    if ($File -eq 'gh' -and 'view' -in $Arguments) { return '{"headRefOid":"head-sha","state":"OPEN","number":1,"url":"https://example.invalid/pr/1"}' }
     if ($File -eq 'gh' -and 'comment' -in $Arguments) {
-        $script:posted = Get-Content -LiteralPath $Arguments[-1] -Raw
+        $script:posted = $Arguments[-1]
         return
     }
     throw 'Unexpected mocked operation'
@@ -51,17 +83,25 @@ function Invoke-Codex($Settings,$PromptText,$Sandbox,$OutputFile) {
     if ($selectedProvider -ne 'Codex') { throw 'Review did not select paid Codex' }
     if ($script:case -eq 'TIMEOUT') { throw [TimeoutException]::new('Mock timeout') }
     if ($script:case -eq 'FAIL') { throw 'Actual review failed' }
+    if ($script:case -eq 'GUARD') {
+        $failure=[InvalidOperationException]::new('Guard fixture')
+        $failure.Data['issuepilot-submodule-infrastructure']=$true
+        throw $failure
+    }
     if ($script:case -eq 'MISSING') { return }
     [IO.File]::WriteAllText($OutputFile,$script:case)
 }
-$pr = @{number=1;url='https://example.invalid/pr/1';headRefOid='head-sha';baseRefName='main'}
+$pr = @{number=1;url='https://example.invalid/pr/1';headRefOid='bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb';baseRefName='main';baseRefOid='cccccccccccccccccccccccccccccccccccccccc';state='OPEN'}
+$script:latest=$pr.Clone()
+$script:liveBase='cccccccccccccccccccccccccccccccccccccccc'
 $n = 36
+$repo='fixture/project'
 $issue = @{title='Fixture';body='Tests required'}
 $cfg = @{codex=@{review=@{}}}
 $AllowPaidReview=$true; $AllowHybridReview=$false
-$labels = @{human='human-review';approved='agent-approved';changes='changes-requested'}
+$labels = @{human='human-review';approved='agent-approved';changes='changes-requested';review='agent-review'}
 $local=$root
-$locks=$root
+$locks=(New-Item -ItemType Directory (Join-Path $root 'locks')).FullName
 $key='fixture'
 $cancel=Join-Path $root 'cancel'
 $script:LogFile=Join-Path $root 'run.log'
@@ -85,6 +125,52 @@ try {
         if ($c.provider -eq 'Ollama' -and $c.response -eq 'APPROVED' -and $script:posted -notmatch '^APPROVED') { throw 'Cloud verdict not published' }
         if ($c.response -in 'MISSING','TIMEOUT','COMPLETE' -and $script:reason -notmatch 'Existing draft') { throw 'Existing draft not preserved in human-review reason' }
     }
+    # Independent direct review: optional diagnostics never weaken a blocking verdict.
+    $repo='fixture/project'; $labels.implement='implement'
+    function Record-IndependentReviewFollowups($Review,$Repository,$Issue,$Pull,$Head,$Directory,$Label) {
+        if($Repository -cne 'fixture/project' -or $Issue -ne 36 -or $Pull -ne 1 -or $Head -cne 'bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb' -or $Review.warnings.Count -ne 1){throw 'Incorrect direct review follow-up handoff'}
+        $script:directFollowups++
+    }
+    foreach($v in 'APPROVED','CHANGES_REQUESTED','HUMAN_REVIEW') {
+        $selectedProvider='Codex';$script:directFollowups=0;$script:status=''
+        $script:case="$v`nConcrete review evidence.`nFOLLOW_UPS_JSON: [{`"code`":`"NAMING`",`"location`":`"src/File.cs`",`"message`":`"Clarify names.`"}]"
+        $runDir=Join-Path $root ([guid]::NewGuid().ToString('N'));$null=New-Item -ItemType Directory -Path $runDir
+        Invoke-Review
+        $expected=@{APPROVED='agent-approved';CHANGES_REQUESTED='changes-requested';HUMAN_REVIEW='human-review'}[$v]
+        if($script:status -cne $expected -or $script:directFollowups -ne 1){throw "Direct optional follow-up changed $v disposition"}
+    }
+    $script:case="APPROVED`nFOLLOW_UPS_JSON: [{`"code`":`"CRITICAL`",`"location`":`"src/File.cs`",`"message`":`"Security defect.`"}]"
+    $script:directFollowups=0;$script:status='';$runDir=Join-Path $root ([guid]::NewGuid().ToString('N'));$null=New-Item -ItemType Directory -Path $runDir
+    Invoke-Review
+    if($script:status -cne 'human-review' -or $script:directFollowups){throw 'Invalid critical optional finding approved directly'}
+    $script:case="HUMAN_REVIEW`nPublic question.`nPHASE_FINDINGS_JSON: [`n{""description"":""private payload""}`n]"
+    $script:posted='';Invoke-Review
+    if($script:status -cne 'human-review' -or $script:posted -or $script:reason -match 'private payload'){throw 'Multiline private data escaped direct review'}
+    $approved=Read-CiReviewApproval $key
+    if(!(Test-CiReviewApproval $approved $script:latest)){throw 'Direct review did not record the exact target base'}
+    foreach($changed in 'baseRefOid','headRefOid'){
+        $script:latest=$pr.Clone()
+        $script:latest[$changed]='advanced'
+        $script:case='APPROVED';$script:posted=''
+        Invoke-Review
+        if($script:status -cne 'agent-review' -or $script:posted -or (Test-CiReviewApproval (Read-CiReviewApproval $key) $script:latest)){
+            throw "Direct approval survived a change to $changed"
+        }
+    }
+    $script:latest=$pr.Clone()
+    $script:liveBase='advanced'
+    $script:posted='';Invoke-Review
+    if($script:status -cne 'agent-review' -or $script:posted){throw 'Direct review trusted base metadata over the live branch'}
+    $script:liveBase='cccccccccccccccccccccccccccccccccccccccc'
+    # Missing base identity, whether from a deserialized object or a fixture map, must fail before an agent runs.
+    $savedPR=$pr
+    $missing=$pr.Clone();$missing.Remove('baseRefOid')
+    foreach($pr in @($missing,[pscustomobject]$missing)) {
+        $script:case='FAIL';$script:posted='';$script:status=''
+        Invoke-Review
+        if($script:status -cne 'human-review' -or $script:posted -or $script:reason -notmatch 'base identity unavailable'){throw 'Missing base identity did not fail closed'}
+    }
+    $pr=$savedPR
     $script:failCleanup=$true
     $selectedProvider='Codex'; $script:case='APPROVED'; $script:status=''
     $runDir=Join-Path $root ([guid]::NewGuid().ToString('N')); $null=New-Item -ItemType Directory -Path $runDir
@@ -94,6 +180,13 @@ try {
     $runDir=Join-Path $root ([guid]::NewGuid().ToString('N')); $null=New-Item -ItemType Directory -Path $runDir
     $message=''; try { Invoke-Review } catch { $message=$_.Exception.Message }
     if ($message -ne 'Actual review failed') { throw "Cleanup masked genuine review failure: $message" }
+    $script:case='GUARD'; $script:failCleanup=$false; $retained=$false
+    $runDir=Join-Path $root ([guid]::NewGuid().ToString('N')); $null=New-Item -ItemType Directory -Path $runDir
+    $retained=& {
+        function Remove-WorktreeSafely {throw 'Guard failure cleanup attempted'}
+        try { Invoke-Review;return $false } catch { return (Test-SubmoduleInfrastructureError $_) }
+    }
+    if(!$retained) {throw 'Tagged launch failure was swallowed during review'}
     'PASS: real review function, seven mocked dispositions including hard-rule human review, cleanup outcome isolation, sandbox retained'
 } finally {
     $temp = [IO.Path]::GetFullPath([IO.Path]::GetTempPath()).TrimEnd([IO.Path]::DirectorySeparatorChar) + [IO.Path]::DirectorySeparatorChar

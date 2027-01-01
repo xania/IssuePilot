@@ -1,5 +1,8 @@
 if ($args -contains 'get-url') { 'https://github.com/fixture/project.git'; exit 0 }
-if ($args[0] -eq 'clone') { $args[1] = "$env:FIXTURE/remote" }
+if ('clone' -in $args -and @($args | Where-Object {$_ -like 'https://github.com/fixture/*'}).Count) {
+    for ($i=0;$i -lt $args.Count;$i++) {if($args[$i] -like 'https://github.com/fixture/*'){$args[$i]="$env:FIXTURE/remote"}}
+    $args=@('-c','protocol.file.allow=always')+$args
+}
 if ($args -contains 'worktree' -and $args -contains 'remove') {
     $path = $args[-1]
     if ($path -match '[/\\]issue-(21|22)$' -or $path -match '[/\\]fixture!project!(21)-[a-f0-9]+[/\\]review-tree$') {

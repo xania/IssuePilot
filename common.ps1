@@ -1,4 +1,5 @@
 . "$PSScriptRoot/native.ps1"
+. "$PSScriptRoot/handoff.ps1"
 function Get-ConfiguredWindowsSandbox($Config) {
     if (!$Config.PSObject.Properties['windowsSandbox'] -or $null -eq $Config.windowsSandbox) { return '' }
     if ($Config.windowsSandbox -isnot [string] -or $Config.windowsSandbox -cnotin 'mxc','elevated') {
@@ -50,11 +51,10 @@ if ($selectedProvider -eq 'Ollama') {
 $locks = Join-Path ([Environment]::GetFolderPath('LocalApplicationData')) 'IssuePilot/locks'
 $null = New-Item -ItemType Directory -Path $locks -Force
 
-function Assert-LocalModelReady {
-    if ($selectedProvider -ne 'Ollama') { return }
+function Assert-LocalModelReady([string]$Model) {
     try { $tags = Invoke-RestMethod -Uri 'http://127.0.0.1:11434/api/tags' -TimeoutSec 5 }
     catch { throw 'Local Ollama is not reachable on 127.0.0.1:11434. Start Ollama or explicitly select -Provider Codex.' }
-    if ($localModel -notin @($tags.models | ForEach-Object { $_.name })) { throw "Local Ollama model '$localModel' is not installed. Run ollama list, or configure an installed model." }
+    if ($Model -notin @($tags.models | ForEach-Object { $_.name })) { throw "Local Ollama model '$Model' is not installed. Run ollama list, or configure an installed model." }
 }
 function Get-AgentArguments($Settings,$Sandbox,$OutputFile,$Worktree) {
     $argsList = @('-a','never')
@@ -114,7 +114,7 @@ function Set-LocalAgentEnvironment($Info) {
     Set-ProcessEnvironmentOverrides $Info (Get-LocalAgentEnvironmentOverrides)
 }
 
-function Invoke-SandboxProbeProcess([string] $ProviderName,[string[]] $Arguments) {
+function Invoke-SandboxProbeProcess([string] $ProviderName,[string[]] $Arguments,[int]$TimeoutSeconds=60,[scriptblock]$CheckCancellation,[scriptblock]$BeforeStart) {
     # Reuse the same narrow child wrapper as real agents, but only run Codex's
     # no-model sandbox command. Never alter the parent process environment.
     $request = Join-Path ([IO.Path]::GetTempPath()) ("issuepilot-sandbox-probe-"+[guid]::NewGuid().ToString('N')+'.json')
@@ -129,15 +129,24 @@ function Invoke-SandboxProbeProcess([string] $ProviderName,[string[]] $Arguments
         $info.RedirectStandardOutput=$info.RedirectStandardError=$true
         if ($ProviderName -eq 'Ollama') { Set-ProcessEnvironmentOverrides $info (Get-LocalAgentEnvironmentOverrides) }
         foreach ($arg in @('-NoProfile','-File',"$PSScriptRoot/agent.ps1",$request)) { $info.ArgumentList.Add($arg) }
+        if ($BeforeStart){& $BeforeStart}
         $proc=[Diagnostics.Process]::Start($info)
         $stdout=$proc.StandardOutput.ReadToEndAsync()
         $stderr=$proc.StandardError.ReadToEndAsync()
-        if (!$proc.WaitForExit(60000)) { throw 'MXC readiness probe timed out.' }
+        $clock=[Diagnostics.Stopwatch]::StartNew()
+        while (!$proc.WaitForExit(250)) {
+            if ($CheckCancellation) { & $CheckCancellation }
+            if ($clock.Elapsed.TotalSeconds -ge $TimeoutSeconds) { throw 'MXC command timed out.' }
+        }
+        if (![Threading.Tasks.Task]::WaitAll(@($stdout,$stderr),5000)) { throw 'MXC command output was incomplete.' }
         return [pscustomobject]@{ExitCode=$proc.ExitCode;Output=$stdout.GetAwaiter().GetResult();Diagnostic=$stderr.GetAwaiter().GetResult()}
     } finally {
         if ($proc) {
             try {
-                if (!$proc.HasExited) { $proc.Kill($true); $proc.WaitForExit() }
+                if (!$proc.HasExited) {
+                    $proc.Kill($true)
+                    if (!$proc.WaitForExit(5000)) { throw 'MXC command termination could not be confirmed.' }
+                }
             } finally { $proc.Dispose() }
         }
         Remove-Item -LiteralPath $request -ErrorAction SilentlyContinue
@@ -194,15 +203,27 @@ function Assert-LocalSandboxReady([switch] $IncludeCodex) {
         [Environment]::SetEnvironmentVariable('CODEX_OSS_BASE_URL',$originalUrl,'Process')
     }
 }
+
+# Windows can report a transient reader/antivirus sharing denial as either
+# IOException or UnauthorizedAccessException. Never change ACLs or overwrite
+# through a different path; retry the same atomic operation for a short bound.
+function Move-StateFileWithRetry([string]$Source,[string]$Destination) {
+    for($attempt=0;$attempt -lt 40;$attempt++){
+        try {[IO.File]::Move($Source,$Destination,$true);return}
+        catch {
+            $cause=$_.Exception
+            while($cause.InnerException -and $cause -isnot [IO.IOException] -and $cause -isnot [UnauthorizedAccessException]){$cause=$cause.InnerException}
+            if(($cause -isnot [IO.IOException] -and $cause -isnot [UnauthorizedAccessException]) -or $attempt -eq 39){throw}
+            Start-Sleep -Milliseconds 50
+        }
+    }
+}
 function Set-RunStage([string] $Value) {
     $path=Join-Path $runDir 'stage'
     $temp="$path.$PID.tmp"
     try {
         Set-Content -LiteralPath $temp -Value $Value
-        for($i=0;$i -lt 20;$i++) {
-            try { [IO.File]::Move($temp,$path,$true); return }
-            catch [IO.IOException] { if($i -eq 19){throw}; Start-Sleep -Milliseconds 50 }
-        }
+        Move-StateFileWithRetry $temp $path
     } finally { Remove-Item -LiteralPath $temp -ErrorAction SilentlyContinue }
 }
 function Get-GitHubRepository([string] $Url) {
@@ -219,10 +240,11 @@ function Test-ImplementationKind([string]$Kind) {
 }
 function Test-CloudTriageKind([string]$Kind) { return $Kind -in 'triage','cloud-review' }
 function Test-JobCapacity([string]$Kind,[string[]]$ActiveKinds,[string]$Provider,[int]$MaxAgents,[int]$MaxTriageAgents) {
+    if($Kind -eq 'ci-gate'){return 'ci-gate' -notin $ActiveKinds}
     if (Test-CloudTriageKind $Kind) { return @($ActiveKinds|Where-Object {Test-CloudTriageKind $_}).Count -lt $MaxTriageAgents }
     # Any implementation, local or paid fallback, is exclusive; triage has a separate pool.
     if ((Test-ImplementationKind $Kind) -and @($ActiveKinds|Where-Object {Test-ImplementationKind $_}).Count) { return $false }
-    $nonTriage=@($ActiveKinds|Where-Object {!(Test-CloudTriageKind $_)}).Count
+    $nonTriage=@($ActiveKinds|Where-Object {$_ -ne 'ci-gate' -and !(Test-CloudTriageKind $_)}).Count
     if ($Provider -eq 'Ollama') { return $nonTriage -lt 1 }
     return $nonTriage -lt $MaxAgents
 }
@@ -252,7 +274,7 @@ function Write-UsagePause($Record) {
     $temp = "$usagePauseFile.$PID.$([guid]::NewGuid().ToString('N')).tmp"
     try {
         $Record | ConvertTo-Json -Compress | Set-Content -LiteralPath $temp -Encoding utf8
-        [IO.File]::Move($temp,$usagePauseFile,$true)
+        Move-StateFileWithRetry $temp $usagePauseFile
     } finally { Remove-Item -LiteralPath $temp -ErrorAction SilentlyContinue }
 }
 function Test-UsageProbe($Record) {
@@ -360,8 +382,20 @@ function Get-UsageLimit($Jsonl,$Stderr) {
     return @{resumeAt=$resume+1}
 }
 
+function Get-LiveBranchCommit([string]$Repository,[string]$Branch) {
+    Assert-Repository $Repository
+    if (!$Branch -or $Branch.StartsWith('-')) { throw 'Invalid branch name.' }
+    $ref="refs/heads/$Branch"
+    $null=Invoke-Checked git @('check-ref-format',$ref)
+    $null=Invoke-Checked git @('check-ref-format','--branch',$Branch)
+    $encoded=($Branch.Split('/') | ForEach-Object { [uri]::EscapeDataString($_) }) -join '/'
+    $record=Invoke-Checked gh @('api',"repos/$Repository/git/ref/heads/$encoded") | ConvertFrom-Json
+    if ($record.ref -cne $ref -or $record.object.type -cne 'commit' -or
+        $record.object.sha -isnot [string] -or $record.object.sha -cnotmatch '^[a-f0-9]{40}\z') { throw 'GitHub did not verify the named branch commit.' }
+    return $record.object.sha
+}
 function Get-OpenPR($Name,$Number) {
-    $fields = 'number,url,headRefOid,headRefName,baseRefName,baseRefOid,isCrossRepository,state,mergeable'
+    $fields = 'number,url,headRefOid,headRefName,baseRefName,baseRefOid,isDraft,isCrossRepository,state,mergeable,mergeStateStatus'
     $prs = @( (Invoke-Checked gh @('pr','list','-R',$Name,'--state','open','--head',"readypilot/issue-$Number",'--json',$fields) | ConvertFrom-Json) | Where-Object { -not $_.isCrossRepository })
     if (!$prs.Count) {
         $links = (Invoke-Checked gh @('issue','view',"$Number",'-R',$Name,'--json','closedByPullRequestsReferences') | ConvertFrom-Json).closedByPullRequestsReferences
@@ -380,7 +414,7 @@ function Get-TrackedPR($Name,$Number) {
     $record = Join-Path $locks "$(Get-Key $Name $Number).pr"
     if (Test-Path -LiteralPath $record) {
         $id = [int](Get-Content -LiteralPath $record -Raw)
-        $tracked = Invoke-Checked gh @('pr','view',"$id",'-R',$Name,'--json','number,url,state,headRefOid') | ConvertFrom-Json
+        $tracked = Invoke-Checked gh @('pr','view',"$id",'-R',$Name,'--json','number,url,state,headRefOid,baseRefOid') | ConvertFrom-Json
         if ($tracked.state -ne 'OPEN') {
             # A replacement may have been opened since the previous scan.
             $replacement = Get-OpenPR $Name $Number
@@ -401,17 +435,49 @@ function Test-RecordedProcess($Path) {
     $process = Get-Process -Id $owner.pid -ErrorAction SilentlyContinue
     return ($process -and $process.StartTime.ToUniversalTime().Ticks -eq $owner.started)
 }
-function Test-PendingErrorRepair([string]$Key) {
+function Test-PendingErrorRepair([string]$Key,[string]$Repository,[int]$IssueNumber,[switch]$Resume) {
     $path=Join-Path $locks "$Key.error-repair.json"
-    if(Test-Path -LiteralPath $path) {
-        try { return ((Get-Content -LiteralPath $path -Raw|ConvertFrom-Json).state -eq 'pending') } catch { return $false }
-    }
-    return $false
+    if(!(Test-Path -LiteralPath $path)){return $false}
+    try {
+        $record=Get-Content -LiteralPath $path -Raw|ConvertFrom-Json -ErrorAction Stop
+        if($record.state -ne 'pending'){return $false}
+        $current=Get-OpenPR $Repository $IssueNumber
+        $disposition=Get-AgentHandoffRecordDisposition $record 'error-repair' $Repository $IssueNumber $current -Resume:$Resume
+        if($disposition -in 'stale','done','blocked'){
+            $correctionPath=Join-Path $locks "$Key.correction.json"
+            if(Test-Path -LiteralPath $correctionPath){
+                $correction=Get-Content -LiteralPath $correctionPath -Raw|ConvertFrom-Json -ErrorAction Stop
+                if((Get-AgentHandoffRecordDisposition $correction 'review-correction' $Repository $IssueNumber $current -Resume:$Resume) -eq 'current'){return $false}
+            }
+        }
+        # Invalid/stale records without a verified replacement route to the
+        # locked worker for explicit reconciliation, never ordinary implementation.
+        return $true
+    } catch {return $true}
 }
-function Get-JobPriority([string]$Kind) {
-    switch ($Kind) { 'triage' { return -3 }; 'repair' { return -2 }; 'repair-recover' { return -2 }; 'merge-conflict' { return -1.5 }; 'cloud-review' {return -1}; 'review' {return 0}; default { return 1 } }
+
+# An exact code-review approval is independent of the asynchronous CI gate.
+# This read-only record is written by the trusted worker under its issue lock.
+function Read-CiReviewApproval([string]$Key) {
+    $path=Join-Path $locks "$Key.ci-review.json"
+    if(!(Test-Path -LiteralPath $path)){return}
+    try {$record=Get-Content -LiteralPath $path -Raw|ConvertFrom-Json -ErrorAction Stop}catch{return}
+    if(!$record -or @('verdict','pr','sha','base','url'|Where-Object {!$record.PSObject.Properties[$_]}).Count -or
+        $record.verdict -cne 'APPROVED' -or $record.pr -notmatch '^[1-9][0-9]*$' -or
+        $record.sha -isnot [string] -or !$record.sha -or $record.base -isnot [string] -or !$record.base -or
+        $record.url -isnot [string] -or !$record.url){return}
+    return $record
+}
+function Test-CiReviewApproval($Record,$Pull) {
+    return ($Record -and $Pull -and $Pull.state -ceq 'OPEN' -and $Record.pr -eq $Pull.number -and
+        $Record.url -ceq $Pull.url -and $Record.sha -ceq $Pull.headRefOid -and $Record.base -ceq $Pull.baseRefOid)
+}
+function Get-JobPriority([string]$Kind,[string[]]$IssueLabels=@()) {
+    if ($Kind -eq 'implement' -and 'priority-low' -in $IssueLabels -and ('verification-warning' -in $IssueLabels -or 'review-followup' -in $IssueLabels)) { return 2 }
+    switch ($Kind) { 'triage' { return -3 }; 'repair' { return -2 }; 'repair-recover' { return -2 }; 'merge-conflict' { return -1.5 }; 'cloud-review' {return -1}; 'ci-gate' {return -0.5}; 'review' {return 0}; default { return 1 } }
 }
 function Test-JobMode([string] $Kind,[string] $Mode) {
+    if ($Kind -eq 'ci-gate') { return $Mode -in 'Pipeline','Review','All' -and [bool](Get-Variable -Name AllowAutoMerge -ValueOnly -ErrorAction SilentlyContinue) }
     if ($Kind -eq 'merge-conflict') { return $Mode -in 'Pipeline','Implement','All' }
     if ($Kind -eq 'triage') { return [bool](Get-Variable -Name AllowErrorTriage -ValueOnly -ErrorAction SilentlyContinue) -and $Mode -in 'Pipeline','Implement','All' }
     if ($Kind -in 'repair','repair-recover') { return $Mode -in 'Pipeline','Implement','All' }
@@ -427,28 +493,51 @@ function Test-JobMode([string] $Kind,[string] $Mode) {
         default { throw "Invalid workflow mode: $Mode" }
     }
 }
-function Test-ManagedMergeConflict($Pull,[int]$Number) {
-    return ($null -ne $Pull -and $Pull.PSObject.Properties['mergeable'] -and
-        $Pull.mergeable -eq 'CONFLICTING' -and $Pull.state -eq 'OPEN' -and
-        $Pull.PSObject.Properties['isCrossRepository'] -and !$Pull.isCrossRepository -and
-        $Pull.PSObject.Properties['headRefName'] -and $Pull.headRefName -ceq "readypilot/issue-$Number")
+function Test-IntegrationPR($Pull,$Expected,[string]$Repository,[int]$IssueNumber) {
+    return ($Pull -and $Pull.number -match '^[1-9][0-9]*\z' -and $Pull.number -eq $Expected.number -and
+        $Pull.url -eq "https://github.com/$Repository/pull/$($Pull.number)" -and
+        $Pull.state -ceq 'OPEN' -and $Pull.isCrossRepository -is [bool] -and !$Pull.isCrossRepository -and
+        $Pull.headRefName -ceq "readypilot/issue-$IssueNumber" -and
+        $Pull.baseRefName -and $Pull.baseRefName -ceq $Expected.baseRefName -and $Pull.baseRefName -cne $Pull.headRefName -and
+        $Pull.headRefOid -cmatch '^[a-f0-9]{40}\z' -and $Pull.headRefOid -ceq $Expected.headRefOid)
+}
+function Test-ManagedIntegrationCandidate($Pull,[int]$Number,[string]$Repository) {
+    if (!$Pull -or !$Pull.PSObject.Properties['mergeable'] -or $Pull.state -ne 'OPEN' -or
+        $Pull.isCrossRepository -or $Pull.headRefName -cne "readypilot/issue-$Number") { return $false }
+    if (!(Test-IntegrationPR $Pull $Pull $Repository $Number)) { throw 'Invalid managed PR identity.' }
+    # Mergeability can be unknown, or lag behind the current branch tips.
+    $baseTip=Get-LiveBranchCommit $Repository $Pull.baseRefName
+    $headTip=Get-LiveBranchCommit $Repository $Pull.headRefName
+    if ($headTip -cne $Pull.headRefOid) { throw 'The managed PR head changed during queue classification.' }
+    if ($baseTip -ceq $headTip) { return $false }
+    $comparison=Invoke-Checked gh @('api',"repos/$Repository/compare/$baseTip...${headTip}?per_page=1",
+        '--jq','{base_commit, status, behind_by}') | ConvertFrom-Json
+    $behind=$comparison.status -cin 'behind','diverged'
+    if ($comparison.base_commit.sha -cne $baseTip -or $comparison.status -cnotin 'ahead','behind','diverged' -or
+        $comparison.behind_by -notmatch '^[0-9]+\z' -or ($comparison.behind_by -gt 0) -ne $behind) {
+        throw 'The exact branch comparison could not be verified.'
+    }
+    return $behind
 }
 function Get-JobKind($Item,$Name) {
     $names = @($Item.labels | ForEach-Object { $_.name })
     $key = Get-Key $Name $Item.number
     if ($Item.state -ne 'open') { return }
+    # A terminal local safety hold takes priority over stale remote labels.
+    if ((Test-Path -LiteralPath (Join-Path $locks "$key.isolation-hold")) -or (Test-Path -LiteralPath (Join-Path $locks "$key.handoff-hold")) -or (Test-Path -LiteralPath (Join-Path $locks "$key.integration-hold"))) { return }
     if (Test-RecordedProcess (Join-Path $locks "$key.agent")) { return }
     if ($names -contains $labels.error -and (Get-Variable -Name AllowErrorTriage -ValueOnly -ErrorAction SilentlyContinue)) { return 'triage' }
     if ($names -contains $labels.inProgress) {
         $marker = Join-Path $locks "$key.running"
         if (!(Test-Path -LiteralPath $marker)) { return }
         if (Test-RecordedProcess $marker) { return }
-        if (Test-PendingErrorRepair $key) { return 'repair-recover' }
+        if (Test-PendingErrorRepair $key $Name $Item.number -Resume) { return 'repair-recover' }
         return 'recover'
     }
     if ($names -contains $labels.implement -and $names -notcontains $labels.review -and $names -notcontains $labels.human) {
-        if (Test-PendingErrorRepair $key) { return 'repair' }
-        if (Test-ManagedMergeConflict (Get-OpenPR $Name $Item.number) $Item.number) { return 'merge-conflict' }
+        if (Test-PendingErrorRepair $key $Name $Item.number) { return 'repair' }
+        # Pending implementation integrates its own base. The review path
+        # retains post-publication branch integration as a safety net.
         return 'implement'
     }
     if ($names -contains $labels.human) {
@@ -463,7 +552,14 @@ function Get-JobKind($Item,$Name) {
         $pr = Get-TrackedPR $Name $Item.number
         if ($pr -and $pr.state -eq 'MERGED') { return }
         if ($pr -and $pr.state -eq 'CLOSED') { return 'closed' }
-        if (Test-ManagedMergeConflict (Get-OpenPR $Name $Item.number) $Item.number) { return 'merge-conflict' }
+        $managed=Get-OpenPR $Name $Item.number
+        if (Test-ManagedIntegrationCandidate $managed $Item.number $Name) { return 'merge-conflict' }
+        if((Get-Variable -Name AllowAutoMerge -ValueOnly -ErrorAction SilentlyContinue) -and
+            ($names -contains $labels.review -or $names -contains $labels.approved)){
+            $codeApproval=Read-CiReviewApproval $key
+            if(Test-CiReviewApproval $codeApproval $managed){return 'ci-gate'}
+            if($codeApproval -and $managed){return 'review'}
+        }
         $record = Join-Path $locks "$key.pr"
         if ($pr -and (Test-Path $record) -and $pr.number -ne [int](Get-Content $record -Raw)) { return 'review' }
         if ($names -contains $labels.review) {
@@ -471,8 +567,7 @@ function Get-JobKind($Item,$Name) {
             return 'review'
         }
         if ($pr -and $names -contains $labels.approved) {
-            $record = Join-Path $locks "$key.approved"
-            if (!(Test-Path $record) -or (Get-Content $record -Raw).Trim() -ne "$($pr.number):$($pr.headRefOid)") { return 'review' }
+            if (!(Test-CiReviewApproval (Read-CiReviewApproval $key) $pr)) { return 'review' }
         }
     }
 }

@@ -16,6 +16,8 @@ param(
 $null = Read-CodingStandards
 $ConfigPath = (Resolve-Path -LiteralPath $ConfigPath -ErrorAction Stop).Path
 . "$PSScriptRoot/common.ps1"
+. "$PSScriptRoot/verification.ps1"
+. "$PSScriptRoot/review-followups.ps1"
 foreach ($flag in 'cloudFallback','hybridReview','autoMerge','errorTriage') {
     if ($cfg.PSObject.Properties[$flag] -and $cfg.$flag -isnot [bool]) { throw "$flag must be a boolean." }
 }
@@ -41,7 +43,6 @@ if (!$DryRun) {
             finally { $selectedProvider=$implementationProvider }
         }
     } else {
-        Assert-LocalModelReady
         Assert-LocalSandboxReady -IncludeCodex:($allowCloudFallback -or $allowHybridReview -or $allowErrorTriage -or ($allowPaidReview -and $Mode -ne 'Implement'))
     }
 }
@@ -100,6 +101,7 @@ function Find-Issues {
     }
 }
 function Get-Queue {
+    if (!$DryRun) {Publish-PendingReviewFollowups $Repo $locks $labels.implement @($cfg.owners)}
     $seen = @{}
     foreach ($item in (Find-Issues)) {
         if ($item.PSObject.Properties['pull_request']) { continue }
@@ -115,7 +117,7 @@ function Get-Queue {
             if (!$kind -or !(Test-JobMode $kind $Mode)) { continue }
             if ($kind -ne 'closed' -and (Test-Blocked $item $name)) { Write-Host "Blocked: $name#$($item.number)"; continue }
             [pscustomobject]@{Key=$key; Repo=$name; Number=$item.number; Title=$item.title; Kind=$kind
-                Priority=(Get-JobPriority $kind); Created=[datetime]$item.created_at}
+                Priority=(Get-JobPriority $kind @($item.labels.name)); Created=[datetime]$item.created_at}
         } catch { Write-Warning "$name#$($item.number) skipped: $_"; $script:failed++ }
     }
 }
@@ -157,7 +159,7 @@ try {
                     $completed++
                     if (Test-Path -LiteralPath (Join-Path $entry.Dir 'pipeline-next')) {
                         $next = Get-Content -LiteralPath (Join-Path $entry.Dir 'pipeline-next') -TotalCount 1
-                        if ($Mode -eq 'Pipeline' -or ($Mode -in 'Implement','All' -and $next -eq 'error-repair') -or ($Mode -in 'Review','All' -and $next -in 'cloud-review','review')) { $deferred = $true }
+                        if ($Mode -eq 'Pipeline' -or ($Mode -in 'Implement','All' -and $next -in 'error-repair','error-triage') -or ($Mode -in 'Review','All' -and $next -in 'cloud-review','review','ci-gate')) { $deferred = $true }
                     }
                 }
             } catch {
@@ -169,6 +171,7 @@ try {
         }
         $pause = if ($selectedProvider -eq 'Codex' -and !$DryRun -and !$signals) { Get-BlockingUsagePause }
         if ($pause) {
+            if(!$lastPause -and $allowAutoMerge){$nextScan=[datetime]::UtcNow}
             $deferred = $true
             $notice = if (Test-UsageProbe $pause) { 'Waiting for the single quota recovery probe.' }
                 else { "Codex paused until $([DateTimeOffset]::FromUnixTimeSeconds($pause.resumeAt).ToLocalTime().ToString('f'))." }
@@ -177,25 +180,27 @@ try {
             Write-Host 'Codex quota pause elapsed; resuming pending work.'
             $lastPause = $null
         }
-        if (!$signals -and !$pause -and ($deferred -or [datetime]::UtcNow -ge $nextScan)) {
+        if (!$signals -and ((!$pause -and ($deferred -or [datetime]::UtcNow -ge $nextScan)) -or
+            ($pause -and $allowAutoMerge -and [datetime]::UtcNow -ge $nextScan))) {
             try {
                 $items = @(Get-Queue | Sort-Object Priority,Created,Key)
-                $deferred = $false
+                $deferred = [bool]$pause
                 $queue.Clear()
                 foreach ($item in $items) {
+                    if($pause -and $item.Kind -notin 'ci-gate','closed'){continue}
                     $queue.Enqueue($item)
                     Write-Host "$($item.Kind) $($item.Repo)#$($item.Number) $($item.Title)"
                 }
                 if (!$queue.Count) { Write-Host 'No eligible issues.' }
             } catch { if (!$Watch) { throw }; Write-Warning "Scan failed: $_" }
-            $nextScan = if ($Watch) { [datetime]::UtcNow.AddSeconds($cfg.pollSeconds) } else { [datetime]::MaxValue }
+            $nextScan = if ($Watch -or $pause) { [datetime]::UtcNow.AddSeconds($cfg.pollSeconds) } else { [datetime]::MaxValue }
             if ($DryRun) { break }
         }
         $remaining=$queue.Count
-        while (!$signals -and !$pause -and $queue.Count -and $remaining -gt 0) {
+        while (!$signals -and $queue.Count -and $remaining -gt 0) {
             $remaining--
-            if ($selectedProvider -eq 'Codex' -and (Get-BlockingUsagePause)) { $deferred = $true; break }
             $item = $queue.Dequeue()
+            if ($selectedProvider -eq 'Codex' -and (Get-BlockingUsagePause) -and $item.Kind -notin 'ci-gate','closed') { $deferred = $true; continue }
             $activeKinds=@($active.Values|ForEach-Object {$_.Item.Kind})
             if (!(Test-JobCapacity $item.Kind $activeKinds $selectedProvider $cfg.maxAgents $maxTriageAgents)) { $queue.Enqueue($item); continue }
             # Ready repair work outranks ordinary implementation. Let short-lived triage

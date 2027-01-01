@@ -13,6 +13,25 @@ $cfg.cloneRoot = "$dir/clones"
 $cfg.owners = @('fixture')
 $cfg.codex.executable = "$PSScriptRoot/fixtures/agent-mock.ps1"
 $null = New-Item -Type Directory $dir
+$dispatcherFixture = (New-Item -ItemType Directory "$dir/dispatcher").FullName
+Copy-Item "$PSScriptRoot/../*.ps1","$PSScriptRoot/../coding-standards.json" $dispatcherFixture
+# Jobs dot-source this copy in separate processes. Keep fixture locks and
+# sandbox homes separate from running dispatchers.
+$fixtureCommon = "$dispatcherFixture/common.ps1"
+$commonSource = Get-Content -LiteralPath $fixtureCommon -Raw
+$appData = '([Environment]::GetFolderPath(''LocalApplicationData''))'
+if (!$commonSource.Contains($appData)) { throw 'Dispatcher fixture could not isolate application data.' }
+$commonSource.Replace($appData, '(Join-Path $env:FIXTURE appdata)') | Set-Content -LiteralPath $fixtureCommon
+@'
+function Invoke-RestMethod {
+    if (Test-Path -LiteralPath (Join-Path $env:FIXTURE 'ollama-unavailable')) {
+        'request' | Add-Content -LiteralPath (Join-Path $env:FIXTURE 'ollama-unexpected-probe')
+        throw 'Ollama is unavailable in the integration fixture.'
+    }
+    return @{models=@(@{name=$localModel})}
+}
+'@ | Add-Content -LiteralPath $fixtureCommon
+$dispatcher = "$dispatcherFixture/implement.ps1"
 $cfg | ConvertTo-Json -Depth 8 | Set-Content "$dir/config.json"
 1..7 | ForEach-Object { 'implement' | Set-Content "$dir/$_" }
 'agent-review' | Set-Content "$dir/6"
@@ -22,13 +41,13 @@ $cfg | ConvertTo-Json -Depth 8 | Set-Content "$dir/config.json"
 Write-Host $dir
 Push-Location $dir
 try {
-    & "$PSScriptRoot/../implement.ps1" -Mode All -ConfigPath "$dir/config.json"
+    & $dispatcher -Mode All -ConfigPath "$dir/config.json"
     $actual = (1..7 | ForEach-Object {Get-Content "$dir/$_"}) -join ','
     if ($actual -ne 'closed,human-review,agent-approved,changes-requested,agent-approved,human-review,implement') {throw $actual}
     if (@(& $env:REAL_GIT -C "$dir/clones/fixture/project" worktree list).Count -ne 1) {throw 'Leaked worktree'}
     if (& $env:REAL_GIT -C "$dir/clones/fixture/project" branch --list 'readypilot/*') {throw 'Unexpected branch'}
     function Invoke-Scan([int]$Number, [switch]$Preview) {
-        & "$PSScriptRoot/../implement.ps1" -Mode All -ConfigPath "$dir/config.json" -Repo fixture/project -IssueNumber $Number -DryRun:$Preview
+        & $dispatcher -Mode All -ConfigPath "$dir/config.json" -Repo fixture/project -IssueNumber $Number -DryRun:$Preview
         if (!$?) { throw "Scan failed for #$Number" }
     }
     $pull = Get-Content "$dir/pr4" -Raw | ConvertFrom-Json
@@ -59,12 +78,12 @@ try {
     if ((Get-Content "$dir/5") -ne 'human-review' -or @(Get-Content "$dir/comments5").Count -ne 1) { throw 'Unverified link was not escalated once' }
     if ((Get-Content "$dir/pr5" -Raw | ConvertFrom-Json).body -cne $pull.body) { throw 'Duplicated closing reference' }
     'implement' | Set-Content "$dir/8"
-    & "$PSScriptRoot/../implement.ps1" -Mode All -ConfigPath "$dir/config.json" -Repo fixture/project -IssueNumber 8
+    & $dispatcher -Mode All -ConfigPath "$dir/config.json" -Repo fixture/project -IssueNumber 8
     if ($LASTEXITCODE -ne 1 -or (Get-Content "$dir/8") -ne 'error') {throw 'Missing failed status'}
     if ((& $env:REAL_GIT -C "$dir/clones/fixture/project" show readypilot/issue-8:unpublished.txt) -ne 'pending work') {throw 'Lost pending work'}
     if (& $env:REAL_GIT -C "$dir/remote" branch --list 'readypilot/issue-8') {throw 'Published a failed implementation'}
     $ConfigPath = "$dir/config.json"
-    . "$PSScriptRoot/../common.ps1"
+    . $fixtureCommon
     $script:LogFile = "$dir/assertions.log"
     $name = 'fixture/project'
     $key = Get-Key $name 3
@@ -164,15 +183,20 @@ try {
     'implement' | Set-Content "$dir/12"
     'implement' | Set-Content "$dir/13"
     # Prepare issue 13's PR first. A cloud review and one implementation can now overlap; two implementations cannot.
-    & "$PSScriptRoot/../implement.ps1" -Mode Implement -ConfigPath "$dir/config.json" -Repo fixture/project -IssueNumber 13
+    & $dispatcher -Mode Implement -ConfigPath "$dir/config.json" -Repo fixture/project -IssueNumber 13
     if ((Get-Content "$dir/13") -ne 'agent-review') { throw 'Parallel review fixture was not prepared' }
-    $scriptPath = (Resolve-Path "$PSScriptRoot/../implement.ps1").Path
+    $scriptPath = (Resolve-Path $dispatcher).Path
     $jobs = @(foreach ($number in 12,13) {
         Start-Job -ScriptBlock { param($path,$config,$number,$directory) Set-Location $directory; & $path -Mode All -ConfigPath $config -Repo fixture/project -IssueNumber $number } -ArgumentList $scriptPath,"$dir/config.json",$number,$dir
     })
     try {
-        $finished = @($jobs | Wait-Job -Timeout 90)
-        if ($finished.Count -ne 2) { throw 'Parallel pause/resume timed out' }
+        # The end-to-end bound includes real guarded Git, quota reset,
+        # retries and both final reviews. Keep all strict assertions below.
+        $finished = @($jobs | Wait-Job -Timeout 240)
+        if ($finished.Count -ne 2) {
+            foreach($job in $jobs){Receive-Job $job -Keep -ErrorAction Continue | Out-Host}
+            throw "Parallel pause/resume timed out (12: $(Get-Content "$dir/12"); 13: $(Get-Content "$dir/13"))"
+        }
         foreach ($job in $jobs) {
             Receive-Job $job -ErrorAction Stop | Out-Host
             if ($job.State -ne 'Completed') { throw 'Parallel dispatcher failed' }
@@ -186,26 +210,50 @@ try {
     }
     if ((& $env:REAL_GIT -C "$dir/remote" show readypilot/issue-12:partial.txt) -ne 'pending parallel work') { throw 'Lost active worker edits' }
     'implement' | Set-Content "$dir/14"
-    & "$PSScriptRoot/../implement.ps1" -Mode All -ConfigPath "$dir/config.json" -Repo fixture/project -IssueNumber 14
+    & $dispatcher -Mode All -ConfigPath "$dir/config.json" -Repo fixture/project -IssueNumber 14
     if ($LASTEXITCODE -ne 1 -or (Get-Content "$dir/14") -ne 'error' -or (Test-Path $usagePauseFile)) { throw 'Ordinary nonzero exit was incorrectly paused' }
     # Default mode publishes a draft without scheduling a review; the independent
     # reviewer picks up that exact draft and never implements unrelated queued work.
     'implement' | Set-Content "$dir/15"
-    & "$PSScriptRoot/../implement.ps1" -ConfigPath "$dir/config.json" -Repo fixture/project -IssueNumber 15
+    & $dispatcher -ConfigPath "$dir/config.json" -Repo fixture/project -IssueNumber 15
     if ((Get-Content "$dir/15") -ne 'agent-review' -or !(Test-Path "$dir/pr15")) { throw 'Default implementation did not defer review' }
     if (@(Get-Content "$dir/codex15").Count -ne 1 -or (Get-Content "$dir/codex15") -notlike 'implementation *') { throw 'Default implementation called a review agent' }
-    & "$PSScriptRoot/../implement.ps1" -ConfigPath "$dir/config.json" -Repo fixture/project -IssueNumber 15
+    & $dispatcher -ConfigPath "$dir/config.json" -Repo fixture/project -IssueNumber 15
     if (@(Get-Content "$dir/codex15").Count -ne 1) { throw 'Default implementation picked up deferred review' }
     'implement' | Set-Content "$dir/16"
-    & "$PSScriptRoot/../implement.ps1" -Mode Review -Provider Codex -ConfigPath "$dir/config.json" -Repo fixture/project -IssueNumber 16
+    & $dispatcher -Mode Review -Provider Codex -ConfigPath "$dir/config.json" -Repo fixture/project -IssueNumber 16
     if ((Get-Content "$dir/16") -ne 'implement' -or (Test-Path "$dir/codex16")) { throw 'Review-only mode implemented an issue' }
-    & "$PSScriptRoot/../implement.ps1" -Mode Review -Provider Codex -ConfigPath "$dir/config.json" -Repo fixture/project -IssueNumber 15
+    & $dispatcher -Mode Review -Provider Codex -ConfigPath "$dir/config.json" -Repo fixture/project -IssueNumber 15
     $calls = @(Get-Content "$dir/codex15")
     if ($calls.Count -ne 2 -or $calls[1] -notlike 'review *' -or (Get-Content "$dir/15") -ne 'agent-approved') { throw 'Independent review was not completed exactly once' }
     'PASS: default defer, review-only, and mode isolation'
+    # An already approved, apparently CLEAN PR still needs the new base.
+    $oldHead=& $env:REAL_GIT -C "$dir/remote" rev-parse refs/heads/readypilot/issue-15
+    & $env:REAL_GIT -C "$dir/source" commit -qm advance --allow-empty
+    & $env:REAL_GIT -C "$dir/remote" fetch -q "$dir/source" refs/heads/main:refs/heads/main
+    $tip=& $env:REAL_GIT -C "$dir/source" rev-parse HEAD
+    $cfg.hybridReview=$true; $cfg.autoMerge=$true
+    New-Item -ItemType File "$dir/ollama-unavailable" | Out-Null
+    $cfg.provider='Ollama'
+    $cfg | ConvertTo-Json -Depth 8 | Set-Content "$dir/config.json"
+    & $dispatcher -Mode Pipeline -ConfigPath "$dir/config.json" -Repo fixture/project -IssueNumber 15
+    if (Test-Path "$dir/ollama-unexpected-probe") { throw 'Clean integration or independent review probed an unused Ollama model' }
+    Remove-Item -LiteralPath "$dir/ollama-unavailable"
+    $cfg.provider='Codex'
+    $integrated=& $env:REAL_GIT -C "$dir/remote" rev-parse refs/heads/readypilot/issue-15
+    if ((& $env:REAL_GIT -C "$dir/remote" show -s --format=%P $integrated) -cne "$oldHead $tip") { throw 'Wrong integration parents' }
+    $calls=@(Get-Content "$dir/codex15")
+    if ($calls.Count -ne 3 -or $calls[2] -notlike 'review *' -or
+        (Get-Content (Join-Path $locks 'fixture!project!15.approved')) -cne "15:$integrated" -or
+        (Get-Content "$dir/required15" -Tail 1) -cne $integrated -or (Get-Content "$dir/merged15") -cne $integrated) {
+        throw 'Integration must get exactly one fresh paid review and required CI on the published commit.'
+    }
+    'PASS: clean integration, fresh approval, required CI and normal merge on the exact new head'
+    $cfg.hybridReview=$false; $cfg.autoMerge=$false
+    $cfg | ConvertTo-Json -Depth 8 | Set-Content "$dir/config.json"
     # Run only against the isolated copy whose Ollama preflights and agent process
     # environment are stubbed. The normal fixture uses the mock executable.
-    if ($env:ISSUEPILOT_HYBRID_TEST -eq '1') {
+    if ($env:ISSUEPILOT_HYBRID_TEST -ne '0') {
         'implement' | Set-Content "$dir/17"
         $cfg.provider='Ollama'
         $cfg.cloudFallback=$true
@@ -213,24 +261,49 @@ try {
         $cfg.hybridReview=$true
         $cfg.autoMerge=$true
         $cfg | ConvertTo-Json -Depth 8 | Set-Content "$dir/config.json"
-        & "$PSScriptRoot/../implement.ps1" -ConfigPath "$dir/config.json" -Repo fixture/project -IssueNumber 17
+        New-Item -ItemType File "$dir/defer-correction17" | Out-Null
+        & $dispatcher -ConfigPath "$dir/config.json" -Repo fixture/project -IssueNumber 17
+        if ((Get-Content "$dir/17") -ne 'implement' -or (@(Get-Content "$dir/codex17") -join ',') -ne 'Ollama/implementation,Codex/review' -or (Test-Path "$dir/merged17")) { throw 'Correction was consumed or escalated during Ollama outage' }
+        $recordPath=Join-Path $locks 'fixture!project!17.correction.json'
+        $recordBefore=Get-Content $recordPath -Raw
+        $commentPath="$dir/handoff-$((ConvertFrom-Json $recordBefore).commentId).json"
+        $commentBefore=Get-Content $commentPath -Raw
+        if ($commentBefore -notmatch 'state=pending') { throw 'Expected pending review handoff' }
+        & $dispatcher -ConfigPath "$dir/config.json" -Repo fixture/project -IssueNumber 17
+        if ((Get-Content "$dir/17") -ne 'implement' -or (Get-Content $recordPath -Raw) -cne $recordBefore -or (Get-Content $commentPath -Raw) -cne $commentBefore -or @(Get-Content "$dir/codex17").Count -ne 2) { throw 'Correction status or handoff changed despite unavailable model' }
+        Remove-Item -LiteralPath "$dir/ollama-unavailable","$dir/defer-correction17"
+        & $dispatcher -ConfigPath "$dir/config.json" -Repo fixture/project -IssueNumber 17
         $calls=@(Get-Content "$dir/codex17")
         if (($calls -join ',') -ne 'Ollama/implementation,Codex/review,Ollama/implementation,Codex/review') { throw "Unexpected hybrid pipeline calls: $calls" }
         if (!(Test-Path "$dir/merged17") -or (Get-Content "$dir/17") -ne 'closed') { throw 'Hybrid approved PR not merged' }
         'PASS: complete hybrid pipeline with separate correction session and gated merge'
         'implement'|Set-Content "$dir/24"
-        & "$PSScriptRoot/../implement.ps1" -ConfigPath "$dir/config.json" -Repo fixture/project -IssueNumber 24
+        & $dispatcher -ConfigPath "$dir/config.json" -Repo fixture/project -IssueNumber 24
         if ($LASTEXITCODE -ne 0 -or (Get-Content "$dir/24") -ne 'human-review' -or @(Get-Content "$dir/codex24").Count -ne 1 -or (Test-Path "$dir/pr24") -or !(Test-Path "$dir/comments24")) {throw 'Unavoidable shared state did not require human review without fallback'}
         'PASS: hard shared-state exception routed to human review without cloud fallback or PR'
     }
-    if ($env:ISSUEPILOT_ERROR_TEST -eq '1') {
+    if ($env:ISSUEPILOT_ERROR_TEST -ne '0') {
+        $env:ISSUEPILOT_ERROR_TEST='1'
         'error'|Set-Content "$dir/18"
         'error'|Set-Content "$dir/19"
         'implement'|Set-Content "$dir/20"
         $cfg.provider=if($env:ISSUEPILOT_ERROR_PROVIDER -eq 'Codex'){'Codex'}else{'Ollama'};$cfg.cloudFallback=$true;$cfg.errorTriage=$true
         $cfg.workflowMode='Pipeline';$cfg.hybridReview=$true;$cfg.autoMerge=$true
         $cfg|ConvertTo-Json -Depth 8|Set-Content "$dir/config.json"
-        & "$PSScriptRoot/../implement.ps1" -Mode Implement -ConfigPath "$dir/config.json" -Repo fixture/project
+        if ($cfg.provider -eq 'Ollama') { New-Item -ItemType File "$dir/defer-repair18" | Out-Null }
+        & $dispatcher -Mode Implement -ConfigPath "$dir/config.json" -Repo fixture/project
+        if ($cfg.provider -eq 'Ollama') {
+            if ((Get-Content "$dir/18") -ne 'implement' -or 'implement-18' -in @(Get-Content "$dir/error-order")) { throw 'Repair consumed or escalated during model outage' }
+            $recordPath=Join-Path $locks 'fixture!project!18.error-repair.json'
+            $recordBefore=Get-Content $recordPath -Raw
+            $commentPath="$dir/handoff-$((ConvertFrom-Json $recordBefore).commentId).json"
+            $commentBefore=Get-Content $commentPath -Raw
+            if ($commentBefore -notmatch 'state=pending') { throw 'Expected pending error-repair handoff' }
+            & $dispatcher -Mode Implement -ConfigPath "$dir/config.json" -Repo fixture/project -IssueNumber 18
+            if ((Get-Content "$dir/18") -ne 'implement' -or (Get-Content $recordPath -Raw) -cne $recordBefore -or (Get-Content $commentPath -Raw) -cne $commentBefore -or 'implement-18' -in @(Get-Content "$dir/error-order")) { throw 'Error repair status or handoff changed during outage' }
+            Remove-Item -LiteralPath "$dir/ollama-unavailable","$dir/defer-repair18"
+            & $dispatcher -Mode Implement -ConfigPath "$dir/config.json" -Repo fixture/project
+        }
         $order=@(Get-Content "$dir/error-order")
         if($order.Count -ne 4 -or 'triage-18' -notin $order -or 'triage-19' -notin $order -or $order[-1] -ne 'implement-20' -or [array]::IndexOf($order,'implement-18') -gt [array]::IndexOf($order,'implement-20')){throw "Incorrect priority order: $order"}
         if((Get-Content "$dir/18") -ne 'agent-review' -or (Get-Content "$dir/19") -ne 'human-review' -or (Get-Content "$dir/20") -ne 'agent-review'){throw 'Wrong recovery/human status'}
@@ -245,24 +318,24 @@ try {
     $cfg.hybridReview=$false;$cfg.autoMerge=$false;$cfg.workflowMode='Implement'
     $cfg|ConvertTo-Json -Depth 8|Set-Content "$dir/config.json"
     'implement'|Set-Content "$dir/21"
-    & "$PSScriptRoot/../implement.ps1" -Mode Implement -ConfigPath "$dir/config.json" -Repo fixture/project -IssueNumber 21
+    & $dispatcher -Mode Implement -ConfigPath "$dir/config.json" -Repo fixture/project -IssueNumber 21
     if ($LASTEXITCODE -ne 0 -or (Get-Content "$dir/21") -ne 'agent-review' -or !(Test-Path "$dir/pr21")) {throw 'Cleanup failure incorrectly overrode publication'}
     $retained=Join-Path $dir '.readypilot/worktrees/fixture_project/issue-21'
     if (!(Test-Path (Join-Path $retained 'file21')) -or @(Get-Content "$dir/cleanup-attempts21").Count -ne 1) {throw 'Published worktree not safely retained exactly once'}
-    & "$PSScriptRoot/../implement.ps1" -Mode Review -ConfigPath "$dir/config.json" -Repo fixture/project -IssueNumber 21
+    & $dispatcher -Mode Review -ConfigPath "$dir/config.json" -Repo fixture/project -IssueNumber 21
     if ($LASTEXITCODE -ne 0 -or (Get-Content "$dir/21") -ne 'agent-approved' -or @(Get-Content "$dir/cleanup-attempts21").Count -ne 2) {throw 'Review cleanup failure overrode review outcome'}
     # Resume the same retained issue branch, not a second clone or PR, then
     # allow normal cleanup to succeed.
     'implement'|Set-Content "$dir/21"; 'ok'|Set-Content "$dir/allow-cleanup21"
-    & "$PSScriptRoot/../implement.ps1" -Mode Implement -ConfigPath "$dir/config.json" -Repo fixture/project -IssueNumber 21
+    & $dispatcher -Mode Implement -ConfigPath "$dir/config.json" -Repo fixture/project -IssueNumber 21
     if ($LASTEXITCODE -ne 0 -or (Get-Content "$dir/21") -ne 'agent-review' -or (Test-Path $retained)) {throw 'Retained branch did not resume and clean up safely'}
     'implement'|Set-Content "$dir/22"
-    & "$PSScriptRoot/../implement.ps1" -Mode Implement -ConfigPath "$dir/config.json" -Repo fixture/project -IssueNumber 22
+    & $dispatcher -Mode Implement -ConfigPath "$dir/config.json" -Repo fixture/project -IssueNumber 22
     if ($LASTEXITCODE -ne 1 -or (Get-Content "$dir/22") -ne 'error' -or (Test-Path "$dir/pr22")) {throw 'Cleanup failure masked actual implementation failure'}
     $retainedFailure=Join-Path $dir '.readypilot/worktrees/fixture_project/issue-22'
     if (!(Test-Path (Join-Path $retainedFailure 'unpublished.txt')) -or @(Get-Content "$dir/cleanup-attempts22").Count -ne 1) {throw 'Failed worktree or original pending work was lost'}
     'implement'|Set-Content "$dir/23"
-    & "$PSScriptRoot/../implement.ps1" -Mode Implement -ConfigPath "$dir/config.json" -Repo fixture/project -IssueNumber 23
+    & $dispatcher -Mode Implement -ConfigPath "$dir/config.json" -Repo fixture/project -IssueNumber 23
     if ($LASTEXITCODE -ne 0 -or (Get-Content "$dir/23") -ne 'agent-review' -or !(Test-Path "$dir/pr23")) {throw 'Published branch cleanup failure overrode publication'}
     if (!(& $env:REAL_GIT -C "$dir/clones/fixture/project" branch --list 'readypilot/issue-23')) {throw 'Failed published branch cleanup lost local branch'}
     'PASS: cleanup errors remain local warnings; published/review outcomes preserved; retained branch retried; real failure remains error'
@@ -277,12 +350,12 @@ try {
         $env:OPENAI_API_KEY='test-key-not-real'
         $env:OLLAMA_NO_CLOUD=$null
         'implement'|Set-Content "$dir/26"
-        & "$PSScriptRoot/../implement.ps1" -Mode Implement -ConfigPath "$dir/config.json" -Repo fixture/project -IssueNumber 26
+        & $dispatcher -Mode Implement -ConfigPath "$dir/config.json" -Repo fixture/project -IssueNumber 26
         if($LASTEXITCODE -ne 0 -or (Get-Content "$dir/26") -ne 'agent-review' -or !(Test-Path "$dir/pr26")){throw 'MXC preflight did not allow mock implementation'}
         if ((@(Get-Content "$dir/mxc-probes") -join ',') -cne 'Ollama/:read-only,Ollama/:workspace,Codex/:read-only,Codex/:workspace'){throw 'Actual mock child preflight did not verify both homes/profiles'}
         if($env:CODEX_HOME -ne (Join-Path $dir 'mock-cloud-home') -or $env:OPENAI_API_KEY -ne 'test-key-not-real'){throw 'Preflight altered caller environment'}
         'implement'|Set-Content "$dir/27"; 'fail'|Set-Content "$dir/mxc-probe-fail"
-        $message='';try { & "$PSScriptRoot/../implement.ps1" -Mode Implement -ConfigPath "$dir/config.json" -Repo fixture/project -IssueNumber 27 } catch {$message=$_.Exception.Message}
+        $message='';try { & $dispatcher -Mode Implement -ConfigPath "$dir/config.json" -Repo fixture/project -IssueNumber 27 } catch {$message=$_.Exception.Message}
         if ($message -notmatch 'No issues claimed. No legacy fallback attempted.' -or (Get-Content "$dir/27") -ne 'implement' -or (Test-Path "$dir/pr27") -or @(Get-Content "$dir/mxc-probes").Count -ne 5) {throw 'Failed strict MXC preflight claimed work or used legacy'}
         'PASS: actual mocked MXC child preflight, per-child home isolation, fail-closed before claims'
     }
