@@ -8,8 +8,26 @@ $ErrorActionPreference='Stop'
 
 function Read-MeasurementRequest([string]$Json) {
     if($Json.Length -gt 32768){throw 'request-bound'}
-    $r=$Json|ConvertFrom-Json -AsHashtable -NoEnumerate -ErrorAction Stop
     $fields=@('version','repository','operation','phase','base','head','revision','scope','paths')
+    # Inspect raw JSON before ConvertFrom-Json can collapse duplicate keys.
+    $document=[System.Text.Json.JsonDocument]::Parse($Json)
+    try{
+        if($document.RootElement.ValueKind -ne [System.Text.Json.JsonValueKind]::Object){throw 'invalid-request'}
+        $keys=[Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
+        foreach($property in $document.RootElement.EnumerateObject()){
+            if($property.Name -cnotin $fields -or !$keys.Add($property.Name)){throw 'invalid-request'}
+            if($property.Name -ceq 'version'){
+                if($property.Value.ValueKind -ne [System.Text.Json.JsonValueKind]::Number){throw 'invalid-request'}
+            }elseif($property.Name -ceq 'paths'){
+                if($property.Value.ValueKind -ne [System.Text.Json.JsonValueKind]::Array){throw 'invalid-request'}
+                foreach($element in $property.Value.EnumerateArray()){
+                    if($element.ValueKind -ne [System.Text.Json.JsonValueKind]::String){throw 'invalid-request'}
+                }
+            }elseif($property.Value.ValueKind -ne [System.Text.Json.JsonValueKind]::String){throw 'invalid-request'}
+        }
+        if($keys.Count -ne $fields.Count){throw 'invalid-request'}
+    }finally{$document.Dispose()}
+    $r=$Json|ConvertFrom-Json -AsHashtable -NoEnumerate -ErrorAction Stop
     if($r -isnot [System.Collections.IDictionary] -or $r.Count -ne $fields.Count -or @($fields|Where-Object {$_ -cnotin $r.Keys}).Count){throw 'invalid-request'}
     if(($r.version -isnot [int] -and $r.version -isnot [long]) -or $r.version -ne 1 -or
        $r.repository -cne 'xania/issuepilot' -or $r.operation -cne 'measure' -or $r.scope -cne 'changed-code' -or
@@ -82,22 +100,49 @@ function Get-GitPowerShellSources([string]$Root,[string]$Revision,[string[]]$Pat
     }
     return ,$result
 }
+function Get-WorkingSourceItem([string]$Root,[string]$Path){
+    $current=$Root;$item=Get-Item -LiteralPath $current -Force -ErrorAction Stop
+    if($item.Attributes -band [IO.FileAttributes]::ReparsePoint -or $item.LinkType){throw 'unsupported-linked-source'}
+    foreach($segment in $Path.Split('/')){
+        $current=Join-Path $current $segment
+        try{$item=Get-Item -LiteralPath $current -Force -ErrorAction Stop}catch [System.Management.Automation.ItemNotFoundException]{return}
+        if($item.Attributes -band [IO.FileAttributes]::ReparsePoint -or $item.LinkType){throw 'unsupported-linked-source'}
+    }
+    if($item.PSIsContainer){throw 'unsupported-working-entry'}
+    return $item
+}
+function Read-BoundedWorkingSource([string]$Root,[string]$Path,[int]$Limit,$Before){
+    $length=$Before.Length;$lastWrite=$Before.LastWriteTimeUtc;$creation=$Before.CreationTimeUtc
+    $stream=[IO.File]::Open($Before.FullName,[IO.FileMode]::Open,[IO.FileAccess]::Read,[IO.FileShare]::Read)
+    try{
+        $opened=Get-WorkingSourceItem $Root $Path
+        if(!$opened -or $opened.Length -ne $length -or $opened.LastWriteTimeUtc -ne $lastWrite -or
+           $opened.CreationTimeUtc -ne $creation -or $stream.Length -ne $length){throw 'source-changed-during-measurement'}
+        $buffer=[byte[]]::new(4096);$bytes=[IO.MemoryStream]::new()
+        try{
+            # Never consume more than the actual byte budget plus one sentinel.
+            while($bytes.Length -le $Limit){
+                $read=$stream.Read($buffer,0,[Math]::Min($buffer.Length,$Limit+1-[int]$bytes.Length))
+                if($read -eq 0){break}
+                if($bytes.Length+$read -gt $Limit){throw 'source-size-bound'}
+                $bytes.Write($buffer,0,$read)
+            }
+            $after=Get-WorkingSourceItem $Root $Path
+            if(!$after -or $bytes.Length -ne $length -or $stream.Length -ne $length -or
+               $after.Length -ne $length -or $after.LastWriteTimeUtc -ne $lastWrite -or
+               $after.CreationTimeUtc -ne $creation){throw 'source-changed-during-measurement'}
+            return ,$bytes.ToArray()
+        }finally{$bytes.Dispose()}
+    }finally{$stream.Dispose()}
+}
 function Get-WorkingPowerShellSources([string]$Root,[string[]]$Paths){
     $result=[Collections.Generic.Dictionary[string,string]]::new([StringComparer]::Ordinal)
     $total=0
     foreach($p in $Paths){
-        $current=$Root;$item=$null
-        foreach($segment in $p.Split('/')){
-            $current=Join-Path $current $segment
-            try{$item=Get-Item -LiteralPath $current -Force -ErrorAction Stop}catch [System.Management.Automation.ItemNotFoundException]{$item=$null;break}
-            if($item.Attributes -band [IO.FileAttributes]::ReparsePoint -or $item.LinkType){throw 'unsupported-linked-source'}
-        }
+        $item=Get-WorkingSourceItem $Root $p
         if(!$item){continue}
-        if($item.PSIsContainer){throw 'unsupported-working-entry'}
-        $total+=$item.Length
-        if($item.Length -gt 262144 -or $total -gt 2097152){throw 'source-size-bound'}
-        $bytes=[IO.File]::ReadAllBytes($item.FullName)
-        if($bytes.Length -ne $item.Length){throw 'source-changed-during-measurement'}
+        $bytes=Read-BoundedWorkingSource $Root $p ([Math]::Min(262144,2097152-$total)) $item
+        $total+=$bytes.Length
         $result.Add($p,(ConvertFrom-MeasurementUtf8 $bytes))
     }
     return ,$result

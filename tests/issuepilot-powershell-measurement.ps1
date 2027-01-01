@@ -7,12 +7,13 @@ function Invoke-FixtureGit([string[]]$Arguments){
     if($LASTEXITCODE){throw 'Fixture git command failed'}
     return ($result -join [Environment]::NewLine)
 }
-function Invoke-Provider($Request,[string]$Tree){
+function Invoke-Provider($Request,[string]$Tree,[switch]$RawJson){
+    $json=if($RawJson){[string]$Request}else{ConvertTo-Json -InputObject $Request -Compress -Depth 6}
     $psi=[Diagnostics.ProcessStartInfo]::new((Get-Process -Id $PID).Path)
     $psi.WorkingDirectory=$Tree;$psi.UseShellExecute=$false;$psi.CreateNoWindow=$true
     $psi.RedirectStandardOutput=$psi.RedirectStandardError=$true
     $psi.StandardOutputEncoding=[Text.UTF8Encoding]::new($false,$true)
-    foreach($arg in '-NoProfile','-NonInteractive','-File',$provider,'-RequestJson',(ConvertTo-Json -InputObject $Request -Compress -Depth 6)){$psi.ArgumentList.Add($arg)}
+    foreach($arg in '-NoProfile','-NonInteractive','-File',$provider,'-RequestJson',$json){$psi.ArgumentList.Add($arg)}
     $process=[Diagnostics.Process]::Start($psi)
     try{
         $stdout=$process.StandardOutput.ReadToEndAsync();$stderr=$process.StandardError.ReadToEndAsync()
@@ -97,6 +98,31 @@ try{
     if($bounded.status -cne 'not-measured' -or $bounded.reason -cne 'scope-file-bound'){throw 'Scope limit ignored'}
     $invalid=[ordered]@{};foreach($k in $after.Keys){$invalid[$k]=$after[$k]};$invalid.paths=@('../escape.ps1')
     if((Invoke-Provider $invalid $root).ExitCode -eq 0){throw 'Traversal request accepted'}
+    # Raw schema rejects arrays for every identity, even one-element arrays that compare equal in PowerShell.
+    foreach($key in 'version','repository','operation','phase','base','head','revision','scope'){
+        $invalid=[ordered]@{};foreach($k in $after.Keys){$invalid[$k]=$after[$k]};$invalid[$key]=@($after[$key])
+        $rejected=Invoke-Provider $invalid $root
+        if($rejected.ExitCode -ne 2 -or $rejected.Output){throw "Array-valued $key accepted"}
+    }
+    $validRaw=ConvertTo-Json -InputObject $after -Compress -Depth 6
+    foreach($prefix in '{"version":999,','{"repository":"xania/issuepilot",','{"reposit\u006fry":"xania/issuepilot",'){
+        $rejected=Invoke-Provider ($prefix+$validRaw.Substring(1)) $root -RawJson
+        if($rejected.ExitCode -ne 2 -or $rejected.Output){throw 'Duplicate raw JSON key accepted'}
+    }
+    # Actual reads, not only file metadata: exact file bound succeeds; one extra byte is unknown.
+    $big=New-RepositoryProviderRequest 'xania/IssuePilot' $base $head 'working' @('large.ps1') 'measure' 'working'
+    # Spaces are valid PowerShell and keep AST parsing inexpensive.
+    [IO.File]::WriteAllText("$root/large.ps1",(' '*262144),[Text.UTF8Encoding]::new($false))
+    $atLimit=ConvertFrom-RepositoryProviderResult (Invoke-Provider $big $root) $big
+    if($atLimit.status -cne 'measured'){throw "Exact source bound rejected: $($atLimit.reason)"}
+    [IO.File]::AppendAllText("$root/large.ps1",' ')
+    $tooBig=ConvertFrom-RepositoryProviderResult (Invoke-Provider $big $root) $big
+    if($tooBig.status -cne 'not-measured' -or $tooBig.reason -cne 'source-size-bound' -or $tooBig.metrics.Count){throw 'Working source byte limit ignored'}
+    $manyPaths=@(1..9|ForEach-Object {"large$_.ps1"})
+    foreach($p in $manyPaths){[IO.File]::WriteAllText((Join-Path $root $p),(' '*262144),[Text.UTF8Encoding]::new($false))}
+    $allBig=New-RepositoryProviderRequest 'xania/IssuePilot' $base $head 'working' $manyPaths 'measure' 'working'
+    $snapshotBound=ConvertFrom-RepositoryProviderResult (Invoke-Provider $allBig $root) $allBig
+    if($snapshotBound.status -cne 'not-measured' -or $snapshotBound.reason -cne 'source-size-bound' -or $snapshotBound.metrics.Count){throw 'Remaining working snapshot byte budget ignored'}
     'PASS: real IssuePilot PowerShell AST provider; exact Git revisions, complexity, static import fanout/edges/cycle, affected modules, working changes, unsupported/invalid scope and deterministic output.'
 }finally{
     $resolved=[IO.Path]::GetFullPath($root)
