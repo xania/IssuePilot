@@ -216,7 +216,7 @@ function New-Scenario([string]$Scenario) {
     $null=Invoke-Checked git @('-C',$source,'commit','-qam','topic')
     $head=Invoke-Checked git @('-C',$source,'rev-parse','HEAD')
     $null=Invoke-Checked git @('-C',$source,'switch','-q','main')
-    if ($Scenario -in 'clean','cloud-clean','base-race','head-race','retarget','invalid-pr','invalid-base','divergent','push-delete','push-rewind','push-change','retain-clean','retain-no-marker','retain-wrong-base','retain-review-label') { 'base'|Set-Content "$source/base.txt" }
+    if ($Scenario -in 'clean','cloud-clean','base-race','head-race','retarget','invalid-pr','invalid-base','divergent','push-delete','push-rewind','push-change','retain-clean','retain-no-marker','retain-wrong-base','retain-review-label','retain-malformed-origin') { 'base'|Set-Content "$source/base.txt" }
     elseif($Scenario -eq 'retain-overlap'){(Get-Content "$source/conflict.txt") -replace '^end$','base'|Set-Content "$source/conflict.txt"}
     else { 'base'|Set-Content "$source/conflict.txt" }
     $null=Invoke-Checked git @('-C',$source,'add','.')
@@ -348,13 +348,15 @@ try {
     Invoke-MergeConflictRepair
     Assert-True ($script:agentCalls -eq 0 -and $script:status -eq $labels.review) 'Up-to-date branch was not a no-op'
     Assert-True ((Invoke-Checked git @('-C',$remote,'rev-parse','refs/heads/readypilot/issue-1')) -eq $prFixture.headRefOid) 'No-op moved the head'
-    foreach($case in 'retain-clean','retain-no-marker','retain-wrong-base','retain-review-label','retain-overlap','retain-conflict'){
+    foreach($case in 'retain-clean','retain-no-marker','retain-wrong-base','retain-review-label','retain-overlap','retain-conflict','retain-malformed-origin'){
         $remote=New-Scenario $case
         $oldHead=$prFixture.headRefOid
         $newBase=$prFixture.baseRefOid
         $oldBase=Invoke-Checked git @('-C',$remote,'merge-base',$oldHead,$newBase)
         $reviewedAt='2026-12-30T08:00:00.0000000Z'
-        Write-HybridRecord 'ci-review' @{pr=1;url=$prFixture.url;sha=$oldHead;base=$(if($case -eq 'retain-wrong-base'){$newBase}else{$oldBase});verdict='APPROVED';reviewedAt=$reviewedAt}
+        $approvalRecord=@{pr=1;url=$prFixture.url;sha=$oldHead;base=$(if($case -eq 'retain-wrong-base'){$newBase}else{$oldBase});verdict='APPROVED';reviewedAt=$reviewedAt}
+        if($case -eq 'retain-malformed-origin'){$approvalRecord.retainedFrom=@{sha='invalid';base=$oldBase}}
+        Write-HybridRecord 'ci-review' $approvalRecord
         if($case -ne 'retain-no-marker'){"1:$oldHead"|Set-Content -LiteralPath $approval}
         if($case -ne 'retain-review-label'){$script:status=$labels.approved}
         $oldRecord=Read-CiReviewApproval $key
@@ -373,6 +375,24 @@ try {
             $approvedItem=Get-Issue $n
             Assert-True ((Get-JobKind $approvedItem $repo) -ceq 'ci-gate') 'Retained approval did not reach exact fresh CI gate'
             $AllowAutoMerge=$false
+            # A second non-conflicting base update retains the original
+            # independent pair and timestamp, not the first derived pair.
+            $source=Join-Path (Join-Path $dir $case) 'source'
+            'second base'|Set-Content (Join-Path $source 'second-base.txt')
+            $null=Invoke-Checked git @('-C',$source,'add','--','second-base.txt')
+            $null=Invoke-Checked git @('-C',$source,'commit','-qm','second base')
+            $null=Invoke-Checked git @('-C',$source,'push',$remote,'main')
+            $secondBase=Invoke-Checked git @('-C',$remote,'rev-parse','refs/heads/main')
+            $script:runDir=Join-Path (Join-Path $dir $case) 'second-run'
+            $null=New-Item -ItemType Directory $runDir
+            Invoke-MergeConflictRepair
+            $secondHead=Invoke-Checked git @('-C',$remote,'rev-parse','refs/heads/readypilot/issue-1')
+            $secondRecord=Read-CiReviewApproval $key
+            Assert-True ($secondHead -cne $newHead -and $secondRecord.sha -ceq $secondHead -and $secondRecord.base -ceq $secondBase -and
+                $secondRecord.retainedFrom.sha -ceq $oldHead -and $secondRecord.retainedFrom.base -ceq $oldBase -and
+                $secondRecord.reviewedAt -ceq $oldRecord.reviewedAt -and $script:agentCalls -eq 0 -and $script:status -ceq $labels.approved -and
+                (Get-Content -LiteralPath $approval -Raw).Trim() -ceq "1:$secondHead" -and
+                (Get-Content -LiteralPath (Join-Path $runDir 'pipeline-next')) -ceq 'ci-gate') 'Second refresh lost original independent provenance or exact CI gate'
         }else{
             Assert-True ($script:status -ceq $labels.review -and $next -ceq 'review' -and
                 !(Test-Path -LiteralPath $approval) -and $record.sha -ceq $oldHead) "$case incorrectly transferred prior approval"

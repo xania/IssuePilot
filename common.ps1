@@ -605,6 +605,24 @@ function Test-OnlyApprovedIssue($Item,$Labels) {
     $actual=@($names|Where-Object {$_ -in $workflow})
     return ($actual.Count -eq 1 -and $actual[0] -ceq $Labels.approved)
 }
+# The original independently reviewed pair must survive any number of derived
+# receipts. Invalid provenance never becomes a new independent review origin.
+function Get-ReviewApprovalOrigin($Record) {
+    if(!$Record -or $Record.sha -isnot [string] -or $Record.base -isnot [string] -or
+        $Record.sha -cnotmatch '^[a-f0-9]{40}$' -or $Record.base -cnotmatch '^[a-f0-9]{40}$' -or
+        $Record.sha -ceq $Record.base){return}
+    if(!$Record.PSObject.Properties['retainedFrom']){
+        return [pscustomobject]@{sha=$Record.sha;base=$Record.base}
+    }
+    $origin=$Record.retainedFrom
+    if(!$origin -or $origin -isnot [pscustomobject] -or
+        @($origin.PSObject.Properties.Name).Count -ne 2 -or
+        !$origin.PSObject.Properties['sha'] -or !$origin.PSObject.Properties['base'] -or
+        $origin.sha -isnot [string] -or $origin.base -isnot [string] -or
+        $origin.sha -cnotmatch '^[a-f0-9]{40}$' -or $origin.base -cnotmatch '^[a-f0-9]{40}$' -or
+        $origin.sha -ceq $origin.base -or $origin.sha -ceq $Record.sha -or $origin.base -ceq $Record.base){return}
+    return [pscustomobject]@{sha=$origin.sha;base=$origin.base}
+}
 function Get-RetainableReviewApproval([string]$Key,$Pull,$Item,$Labels,[string]$Sha,[string]$BaseSha) {
     if($Sha -cnotmatch '^[a-f0-9]{40}$' -or $BaseSha -cnotmatch '^[a-f0-9]{40}$' -or
         !(Test-OnlyApprovedIssue $Item $Labels) -or !$Pull -or $Pull.state -cne 'OPEN' -or
@@ -612,7 +630,7 @@ function Get-RetainableReviewApproval([string]$Key,$Pull,$Item,$Labels,[string]$
     $record=Read-CiReviewApproval $Key
     if(!$record -or $record.pr -ne $Pull.number -or $record.url -cne $Pull.url -or
         $record.sha -cne $Sha -or $record.base -cne $BaseSha -or
-        !$record.PSObject.Properties['reviewedAt'] -or !$record.reviewedAt){return}
+        !$record.PSObject.Properties['reviewedAt'] -or !$record.reviewedAt -or !(Get-ReviewApprovalOrigin $record)){return}
     # ConvertFrom-Json may deserialize the original ISO timestamp as DateTime.
     # Do not round-trip it through a culture-dependent string conversion.
     $reviewTime=[datetimeoffset]::MinValue

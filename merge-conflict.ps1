@@ -140,6 +140,21 @@ function Test-UnchangedReviewIntegration([string]$Tree,[string]$OldBase,[string]
         return ([bool]$before -and [bool]$after -and $before -ceq $after)
     }catch{return $false}
 }
+function Test-ReviewRetentionOrigin([string]$Tree,$Origin,[string]$OldHead,[string]$OldBase) {
+    if(!$Origin){return $false}
+    if($Origin.sha -ceq $OldHead -and $Origin.base -ceq $OldBase){return $true}
+    # A derived receipt must still trace to the original reviewed commits.
+    # Reconfirm ancestry and the identical raw feature delta, never trust a
+    # malformed or unrelated origin merely because its hashes look plausible.
+    try {
+        $headAncestry=Invoke-GuardedCheckoutGit $Tree @('merge-base','--is-ancestor',$Origin.sha,$OldHead) -Capture
+        $baseAncestry=Invoke-GuardedCheckoutGit $Tree @('merge-base','--is-ancestor',$Origin.base,$OldBase) -Capture
+        if($headAncestry.exitCode -ne 0 -or $baseAncestry.exitCode -ne 0){return $false}
+        $original=Get-ReviewRetentionDelta $Tree $Origin.base $Origin.sha
+        $current=Get-ReviewRetentionDelta $Tree $OldBase $OldHead
+        return ([bool]$original -and [bool]$current -and $original -ceq $current)
+    }catch{return $false}
+}
 function Invoke-MergeConflictRepair {
     $listed=Get-OpenPR $repo $n
     if (!(Test-IntegrationPR $listed $listed $repo $n)) { return }
@@ -168,6 +183,7 @@ function Invoke-MergeConflictRepair {
         if ($ancestry.exitCode -ne 1) { throw 'Could not verify base ancestry.' }
         $common=Invoke-Checked git @('-C',$local,'merge-base',$head,$baseSha)
         $priorApproval=Get-RetainableReviewApproval $key $pr (Get-Issue $n) $labels $head $common
+        $reviewOrigin=Get-ReviewApprovalOrigin $priorApproval
         if ($listed.baseRefOid -cnotin $baseSha,$common -or $pr.baseRefOid -cnotin $baseSha,$common) {
             throw 'PR base metadata matches neither the verified tip nor the common ancestor.'
         }
@@ -219,8 +235,9 @@ function Invoke-MergeConflictRepair {
         $parents=(Invoke-Checked git @('-C',$worktree,'show','-s','--format=%P',$newHead)) -split ' '
         if ($parents.Count -ne 2 -or $parents[0] -cne $head -or $parents[1] -cne $baseSha) { throw 'Unexpected merge commit parents.' }
         Prepare-WorktreeSubmodules $worktree $cfg $newHead -VerifyOnly
-        $retainApproval=$priorApproval -and $merge.exitCode -eq 0 -and !$paths.Count -and
-            (Test-UnchangedReviewIntegration $worktree $common $head $baseSha $newHead $expectedTree)
+        $retainApproval=$priorApproval -and $reviewOrigin -and $merge.exitCode -eq 0 -and !$paths.Count -and
+            (Test-UnchangedReviewIntegration $worktree $common $head $baseSha $newHead $expectedTree) -and
+            (Test-ReviewRetentionOrigin $worktree $reviewOrigin $head $common)
         $strictPolicy=Get-Variable -Name strictVerificationPolicy -ValueOnly -ErrorAction SilentlyContinue
         if($retainApproval -and $strictPolicy){
             # Retention cannot skip a separately configured strict fixture.
@@ -238,7 +255,9 @@ function Invoke-MergeConflictRepair {
         if (!(Test-IntegrationIssue $currentIssue $labels $n) -or (Test-Blocked $currentIssue $repo)) { return }
         if($retainApproval){
             $currentApproval=Get-RetainableReviewApproval $key $pr $currentIssue $labels $head $common
-            $retainApproval=$currentApproval -and $currentApproval.reviewedAt -ceq $priorApproval.reviewedAt
+            $currentOrigin=Get-ReviewApprovalOrigin $currentApproval
+            $retainApproval=$currentApproval -and $currentOrigin -and $currentApproval.reviewedAt -ceq $priorApproval.reviewedAt -and
+                $currentOrigin.sha -ceq $reviewOrigin.sha -and $currentOrigin.base -ceq $reviewOrigin.base
         }
         $stage='merge conflict publication'
         Set-RunStage $stage
@@ -291,7 +310,7 @@ function Invoke-MergeConflictRepair {
             # The existing review remains a review of the identical feature
             # delta, not a new model decision. Only advance the exact receipt.
             Write-HybridRecord 'ci-review' @{pr=$pr.number;url=$pr.url;sha=$newHead;base=$baseSha;verdict='APPROVED';
-                reviewedAt=$priorApproval.reviewedAt;retainedFrom=@{sha=$head;base=$common}}
+                reviewedAt=$priorApproval.reviewedAt;retainedFrom=@{sha=$reviewOrigin.sha;base=$reviewOrigin.base}}
             "$($pr.number):$newHead"|Set-Content -LiteralPath $approval -ErrorAction Stop
             Remove-Item -LiteralPath $attemptPath -ErrorAction SilentlyContinue
             Set-Content -LiteralPath (Join-Path $runDir 'pipeline-next') 'ci-gate'

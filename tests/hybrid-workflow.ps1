@@ -27,7 +27,7 @@ foreach ($status in 'REVIEW','NEEDS_CLOUD','COMPLETE','CHANGES_REQUESTED','HUMAN
 . (Join-Path $PSScriptRoot '../phase-knowledge.ps1')
 # Load only read-only approval helpers; common.ps1 otherwise initializes live state.
 $commonAst=[Management.Automation.Language.Parser]::ParseFile((Join-Path $PSScriptRoot '../common.ps1'),[ref]$null,[ref]$null)
-foreach($name in 'Read-CiReviewApproval','Test-CiReviewApproval','Move-StateFileWithRetry','Test-OnlyApprovedIssue','Get-RetainableReviewApproval'){
+foreach($name in 'Read-CiReviewApproval','Test-CiReviewApproval','Move-StateFileWithRetry','Test-OnlyApprovedIssue','Get-ReviewApprovalOrigin','Get-RetainableReviewApproval'){
     $definition=$commonAst.Find({param($node) $node -is [Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -eq $name},$true)
     . ([scriptblock]::Create($definition.Extent.Text))
 }
@@ -545,7 +545,7 @@ try {
     }
     # Real exact record + marker with only live base moved must not remove
     # approval or permit merge; scanner will prove integration independently.
-    foreach($staleCase in 'base-only','head-changed','user-review','missing-marker'){
+    foreach($staleCase in 'base-only','head-changed','user-review','missing-marker','malformed-origin'){
         Reset-Test "retention-stale-$staleCase"
         & {
             $oldHead='a'*40;$oldBase='b'*40;$newBase='c'*40
@@ -558,7 +558,9 @@ try {
                 throw 'Unexpected ref'
             }
             function Get-Issue($Number){return @{state='open';labels=@(@{name=$(if($staleCase -ceq 'user-review'){'agent-review'}else{'agent-approved'})})}}
-            Write-HybridRecord 'ci-review' @{pr=44;url=$pr.url;sha=$oldHead;base=$oldBase;verdict='APPROVED';reviewedAt='2026-12-30T08:00:00Z'}
+            $record=@{pr=44;url=$pr.url;sha=$oldHead;base=$oldBase;verdict='APPROVED';reviewedAt='2026-12-30T08:00:00Z'}
+            if($staleCase -ceq 'malformed-origin'){$record.retainedFrom=@{sha=$oldHead;base='invalid'}}
+            Write-HybridRecord 'ci-review' $record
             if($staleCase -cne 'missing-marker'){"44:$oldHead"|Set-Content -LiteralPath (Join-Path $locks "$key.approved")}
             if($staleCase -ceq 'base-only'){
                 $record=Read-CiReviewApproval $key
@@ -615,6 +617,24 @@ try {
         $changedTree=Invoke-Checked git @('-C',$proofDir,'write-tree')
         $changedHead=Invoke-Checked git @('-C',$proofDir,'commit-tree',$changedTree,'-p',$oldHead,'-p',$newBase,'-m','changed delta')
         if(Test-UnchangedReviewIntegration $proofDir $oldBase $oldHead $newBase $changedHead $changedTree){throw 'Changed feature delta retained'}
+        # Repeated refresh must prove that the first derived pair still has
+        # the original delta and that both original commit identities survive.
+        $null=Invoke-Checked git @('-C',$proofDir,'reset','--hard',$newHead)
+        $null=Invoke-Checked git @('-C',$proofDir,'switch','-q','main')
+        'next base'|Set-Content (Join-Path $proofDir 'next-base.txt')
+        $null=Invoke-Checked git @('-C',$proofDir,'add','.')
+        $null=Invoke-Checked git @('-C',$proofDir,'commit','-qm','another base')
+        $secondBase=Invoke-Checked git @('-C',$proofDir,'rev-parse','HEAD')
+        $null=Invoke-Checked git @('-C',$proofDir,'switch','-q','topic')
+        $null=Invoke-GuardedCheckoutGit $proofDir @('merge','--no-edit','--no-ff',$secondBase)
+        $secondHead=Invoke-Checked git @('-C',$proofDir,'rev-parse','HEAD')
+        $secondTree=Invoke-Checked git @('-C',$proofDir,'rev-parse',($secondHead+'^{tree}'))
+        $firstReceipt=[pscustomobject]@{sha=$newHead;base=$newBase;retainedFrom=[pscustomobject]@{sha=$oldHead;base=$oldBase}}
+        $origin=Get-ReviewApprovalOrigin $firstReceipt
+        if(!$origin -or $origin.sha -cne $oldHead -or $origin.base -cne $oldBase -or
+            !(Test-ReviewRetentionOrigin $proofDir $origin $newHead $newBase) -or
+            !(Test-UnchangedReviewIntegration $proofDir $newBase $newHead $secondBase $secondHead $secondTree)){throw 'Second real Git refresh lost original provenance'}
+        if(Test-ReviewRetentionOrigin $proofDir ([pscustomobject]@{sha=$changedHead;base=$oldBase}) $newHead $newBase){throw 'Unrelated derived origin accepted'}
     }
     Reset-Test 'stale-approval'
     '44:previous-head' | Set-Content (Join-Path $locks "$key.approved")

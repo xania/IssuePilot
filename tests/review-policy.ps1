@@ -5,7 +5,7 @@ $ErrorActionPreference = 'Stop'
 . (Join-Path $PSScriptRoot '../hybrid-review.ps1')
 . (Join-Path $PSScriptRoot '../phase-knowledge.ps1')
 $commonAst=[Management.Automation.Language.Parser]::ParseFile((Join-Path $PSScriptRoot '../common.ps1'),[ref]$null,[ref]$null)
-foreach($name in 'Read-CiReviewApproval','Test-CiReviewApproval','Test-OnlyApprovedIssue','Get-RetainableReviewApproval'){
+foreach($name in 'Read-CiReviewApproval','Test-CiReviewApproval','Test-OnlyApprovedIssue','Get-ReviewApprovalOrigin','Get-RetainableReviewApproval'){
     $definition=$commonAst.Find({param($node) $node -is [Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -eq $name},$true)
     . ([scriptblock]::Create($definition.Extent.Text))
 }
