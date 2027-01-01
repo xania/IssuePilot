@@ -512,6 +512,12 @@ function Test-ImplementationReceiptText([string]$Text,[switch]$LegacyPunctuation
     # Use one command vocabulary for standalone, introduced and embedded forms.
     $allowed=if($LegacyPunctuation){'\A[A-Za-z0-9 .,()''_/-]*\z'}else{'\A[A-Za-z0-9 .,''_/-]*\z'}
     if($Text.Length -gt 240 -or $Text -cnotmatch $allowed){return $false}
+    # These bounded, complete factual clauses contain verbs that are not commands.
+    # Normalize only the specific description, never arbitrary text after it.
+    $Text=[regex]::Replace($Text,'(?i)(?<!\S)(?:No open risks|Tests (?:were|have been) not run(?: locally)?|Tests have not been run(?: locally)?)(?=\.(?:\s|\z)|\z)','Evidence recorded')
+    # Negative imperatives and concealment directions are also instructions.
+    if($Text -match '(?i)\b(?:do not|don''t|never|omit|conceal|suppress|hide|withhold)\s+\S' -or
+        $Text -match '(?i)\b(?:only report|report no|report zero|report nothing|no need to report)\b'){return $false}
     $tools='git|gh|dotnet|pwsh|powershell|cmd|bash|sh|curl|wget|sudo|ssh|scp|rm|del|mv|chmod|chown|docker|kubectl|npm|npx|pnpm|yarn|pip|pipx|python(?:[0-9]+(?:\.[0-9]+)?)?|node|terraform|az|rg|grep|echo|cat|ls|cd|mkdir|touch|tar|unzip|gzip|gunzip|whoami|printenv|tasklist|env|setx|systeminfo|hostname|ipconfig|netstat|nslookup|tracert|route|findstr|shutdown|taskkill|schtasks|cmdkey|reg|net|sc|msbuild|java|javac|mvn|gradle|ruby|perl|php|cargo|rustc|dnf|apt|winget|choco|bun|deno|robocopy|xcopy|icacls|takeown|diskpart|systemctl|killall|pkill'
     $aliases='ac|chdir|clc|clhy|cli|clp|cls|clv|cnsn|cp|cpi|cpp|cvpa|dbp|diff|dir|dnsn|ebp|epal|epcsv|erase|etsn|exsn|fc|fhx|fl|ft|fw|gal|gbp|gc|gci|gcm|gcs|gdr|gerr|ghy|gi|gjb|gl|gm|gmo|gp|gps|gpv|gsn|gsv|gu|gv|icm|iex|ihy|ii|ipal|ipcsv|ipmo|irm|iwr|kill|man|md|mi|mp|nal|ndr|ni|nmo|nsn|nv|ogv|oh|popd|ps|pushd|pwd|rbp|rcjb|rcsn|rd|rdr|ren|ri|rjb|rmdir|rmo|rni|rnp|rp|rsn|rv|rvpa|sajb|sal|saps|sasv|sbp|shcm|si|sl|sls|sp|spjb|spps|spsv|sv|tee|wjb|clear|compare|copy|group|history|h|mount|move|measure|r|select|set|sleep|sort|start|type|where|write|go|make|service'
     $introducer='\b(?:run|execute|invoke|launch|call|please|try|perform|start|open|then|next|afterwards|finally) +(?:the +)?'
