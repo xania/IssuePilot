@@ -182,6 +182,9 @@ function Complete-KnowledgeTrial($Trial,$Feedback,[string]$Verdict,[string]$Outp
     if($Trial.PSObject.Properties['phase']){
         $record['phase']=$Trial.phase;$record['base']=$Trial.base;$record['pr']=$Trial.pr
         $record['contextBytes']=$Trial.contextBytes
+        if($Trial.phase -ceq 'review' -and $Trial.PSObject.Properties['reviewBriefDelivered'] -and $Trial.reviewBriefDelivered -is [bool]){
+            $record['reviewBriefDelivered']=($Trial.deliveryConfirmed -eq $true -and $Trial.reviewBriefDelivered)
+        }
     }
     if($ReviewDiscovery -and $Trial.deliveryConfirmed){$record['reviewDiscovery']=$ReviewDiscovery}
     Write-KnowledgeJsonOnce (Join-Path (Join-Path $Trial.root 'trials') "$($Trial.id).json") $record
@@ -337,6 +340,16 @@ function Get-KnowledgePilotReport([string]$Root,[string]$RunsRoot,[switch]$ByIss
         })
         $discovery=@($reviewPopulation|Where-Object {$_.PSObject.Properties['reviewDiscovery'] -and $_.reviewDiscovery}|ForEach-Object {$_.reviewDiscovery})
         $reviewCount=$reviewPopulation.Count
+        # Delivery evidence is dispatcher-owned and independent of whether the
+        # model returned a usable discovery marker. Older rows may lack it.
+        $delivery=@(foreach($review in $reviewPopulation){
+            if($review.PSObject.Properties['reviewBriefDelivered'] -and $review.reviewBriefDelivered -is [bool]){
+                $review.reviewBriefDelivered
+            }elseif($review.PSObject.Properties['reviewDiscovery'] -and $review.reviewDiscovery -and
+                $review.reviewDiscovery.PSObject.Properties['briefAvailable'] -and $review.reviewDiscovery.briefAvailable -is [bool]){
+                $review.reviewDiscovery.briefAvailable
+            }
+        })
         [pscustomobject]@{
             repo=$items[0].repo;signature=$items[0].signature;environment=$items[0].environment;mode=$items[0].mode;phase=if($items[0].PSObject.Properties['phase']){$items[0].phase}else{'error-triage'}
             issue=if($ByIssue){$items[0].issue}else{$null}
@@ -364,7 +377,8 @@ function Get-KnowledgePilotReport([string]$Root,[string]$RunsRoot,[switch]$ByIss
             actualOutputTokens=(Get-KnowledgeSum @($usage|ForEach-Object {$_.actualModelUsage}) output)+$measured.output
             reviewDiscoverySamples=$discovery.Count
             reviewDiscoveryMissing=$reviewCount-$discovery.Count
-            reviewsWithBrief=@($discovery|Where-Object briefAvailable).Count
+            reviewsWithBrief=@($delivery|Where-Object {$_ -eq $true}).Count
+            reviewBriefDeliveryUnknown=$reviewCount-$delivery.Count
             reviewZeroNewFindings=@($discovery|Where-Object {$_.newTotal -eq 0 -and (!$_.PSObject.Properties['reportedOmitted'] -or !$_.reportedOmitted) -and (!$_.PSObject.Properties['uncertainNew'] -or !$_.uncertainNew)}).Count
             reviewFindingsFromBrief=Get-KnowledgeSum $discovery briefOnly
             reviewFindingsIndependentAdditional=Get-KnowledgeSum $discovery independentOnly
