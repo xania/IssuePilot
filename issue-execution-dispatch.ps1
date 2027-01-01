@@ -26,6 +26,30 @@ function Repair-IssueExecutionOwnedClaim([string]$Root,$State,[string]$Actor) {
     Write-IssueExecutionState $Root $released $state.revision $Actor
     $released
 }
+function Get-IssueExecutionClaimCandidates([string]$Root,[string[]]$Repositories,[string[]]$Owners,[int]$IssueNumber=0) {
+    $dir=Join-Path $Root 'issue-execution-v1'
+    if(!(Test-Path -LiteralPath $dir)){return}
+    if((Get-Item -LiteralPath $dir).Attributes -band [IO.FileAttributes]::ReparsePoint){throw 'Untrusted issue ledger directory.'}
+    foreach($file in (Get-ChildItem -LiteralPath $dir -File -Filter '*.json')){
+        if($file.Name -cnotmatch '\A([a-z0-9-]+)!([a-z0-9_.-]+)!([1-9][0-9]*)\.json\z'){continue}
+        $repository="$($Matches[1])/$($Matches[2])"
+        $number=0
+        if(![int]::TryParse($Matches[3],[ref]$number) -or ($IssueNumber -and $IssueNumber -ne $number)){continue}
+        if($Repositories.Count -and $repository -notin $Repositories){continue}
+        if(!$Repositories.Count -and $repository.Split('/')[0] -notin $Owners){continue}
+        try{
+            $ledger=Read-IssueExecutionState $Root $repository $number
+            if($ledger.claim){[pscustomobject]@{repository=$repository;issue=$number;claim=$ledger.claim}}
+        }catch{Write-Warning "Cannot inspect local claim $repository#$number : $_"}
+    }
+}
+function Repair-IssueExecutionAbandonedClaim([string]$Root,$State,[string]$Actor) {
+    # Caller holds the worker issue lock. Transfer increments the fence before
+    # replay, even if the issue is already closed or otherwise ineligible.
+    $new=Transfer-AbandonedIssueExecutionClaim $State $Actor
+    Write-IssueExecutionState $Root $new $State.revision $Actor -RecoverAbandoned
+    Repair-IssueExecutionOwnedClaim $Root $new $Actor
+}
 function Prepare-IssueExecutionTask([string]$Root,[string]$Repository,[int]$Issue,[string]$Phase,[string]$Priority,[string]$Actor,[string]$Head='', [string]$Base='') {
     # Discovery imports the currently eligible task into durable local state
     # before selection. An unchanged discovery replay does not add events.
@@ -106,7 +130,15 @@ function Close-IssueExecutionAttempt([string]$Root,$Attempt,[string]$Outcome,[st
     if($Milestone -cnotin 'closed','implement','inProgress','review','approved','changes','error','human','unlabelled','ambiguous','unknown'){throw 'Invalid observed milestone.'}
     $scope=$Attempt.context
     $state=Read-IssueExecutionState $Root $scope.repository $scope.issue
+    if(!$state.claim){
+        $finished=Get-IssueExecutionTask $state $scope.task
+        if($finished.status -ceq $Outcome -and $finished.phase -ceq $scope.phase -and $finished.head -ceq $scope.head -and $finished.base -ceq $scope.base){return $state}
+        throw 'Attempt claim released without the expected outcome.'
+    }
     Assert-IssueExecutionClaim $state $Attempt.actor $Attempt.fence
+    $replayed=Advance-IssueExecutionCursor $state $Attempt.actor $Attempt.fence
+    if($replayed.revision -ne $state.revision){Write-IssueExecutionState $Root $replayed $state.revision $Attempt.actor}
+    $state=$replayed
     $task=Get-IssueExecutionTask $state $scope.task
     if($task.phase -cne $scope.phase -or $task.head -cne $scope.head -or $task.base -cne $scope.base){throw 'Attempt identity changed.'}
     # Completion describes the dispatcher job, not an approved PR or merge.

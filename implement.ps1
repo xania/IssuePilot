@@ -181,6 +181,8 @@ function Get-Queue($FinishedItems) {
 }
 
 $executionRetries=@{}
+$pendingExecutionClosures=@{}
+$nextClaimReconcile=[datetime]::MinValue
 function Register-ExecutionPersistenceRetry($Item) {
     $key=$Item.Key
     $count=if($executionRetries.ContainsKey($key)){[int]$executionRetries[$key]+1}else{1}
@@ -271,7 +273,11 @@ try {
                     }catch{Write-Warning 'Remote milestone could not be observed; local attempt outcome is retained.'}
                     $null=Close-IssueExecutionAttempt $executionRoot $entry.Execution $attemptOutcome $milestone
                 }
-                catch { $failed++; Write-Warning "Local execution state could not record $id : $_"; Register-ExecutionPersistenceRetry $entry.Item }
+                catch {
+                    $failed++; Write-Warning "Local execution state could not record $id : $_"
+                    $pendingExecutionClosures[$id]=@{Attempt=$entry.Execution;Outcome=$attemptOutcome;Milestone=$milestone;RetryAt=[datetime]::MinValue}
+                    Register-ExecutionPersistenceRetry $entry.Item
+                }
             }
             Remove-Job $entry.Job
             $active.Remove($id)
@@ -280,6 +286,44 @@ try {
             if($queue.Count -and !$signals){
                 Register-IssueRefresh $followOn $queue.ToArray()
                 $deferred=$true
+            }
+        }
+        if($executionEnabled -and !$signals){
+            # Closure retries must not depend on whether GitHub still exposes
+            # an eligible task. A completed worker may already have closed it.
+            foreach($id in @($pendingExecutionClosures.Keys)){
+                $pending=$pendingExecutionClosures[$id]
+                if($active.ContainsKey($id) -or [datetime]::UtcNow -lt $pending.RetryAt){continue}
+                $issueLock=Enter-Lock $id
+                if(!$issueLock){continue}
+                try{
+                    $null=Close-IssueExecutionAttempt $executionRoot $pending.Attempt $pending.Outcome $pending.Milestone
+                    $pendingExecutionClosures.Remove($id)
+                }catch{
+                    $pending.RetryAt=[datetime]::UtcNow.AddSeconds([Math]::Max(5,[int]$cfg.pollSeconds))
+                    Write-Warning "Local completion remains pending for $id : $_"
+                }finally{$issueLock.Dispose()}
+            }
+            if([datetime]::UtcNow -ge $nextClaimReconcile){
+                $nextClaimReconcile=[datetime]::UtcNow.AddSeconds([Math]::Max(5,[int]$cfg.pollSeconds))
+                # Reconcile local claims within the invocation's exact scope,
+                # including terminal remote issues. No model or GitHub scan.
+                foreach($record in @(Get-IssueExecutionClaimCandidates $executionRoot @($allowedRepos) @($cfg.owners) $IssueNumber)){
+                    $id=Get-Key $record.repository $record.issue
+                    if($active.ContainsKey($id) -or $pendingExecutionClosures.ContainsKey($id)){continue}
+                    if($record.claim.actor -cne $executionActor -and !(Test-AbandonedIssueExecutionClaim $record.claim)){continue}
+                    $issueLock=Enter-Lock $id
+                    if(!$issueLock){continue}
+                    try{
+                        $ledger=Read-IssueExecutionState $executionRoot $record.repository $record.issue
+                        if($ledger.claim -and $ledger.claim.actor -ceq $executionActor){
+                            $null=Repair-IssueExecutionOwnedClaim $executionRoot $ledger $executionActor
+                        }elseif($ledger.claim -and (Test-AbandonedIssueExecutionClaim $ledger.claim)){
+                            $null=Repair-IssueExecutionAbandonedClaim $executionRoot $ledger $executionActor
+                        }
+                    }catch{Write-Warning "Local claim reconciliation deferred $id : $_"}
+                    finally{$issueLock.Dispose()}
+                }
             }
         }
         $pause = if (!$DryRun -and !$signals) { Get-BlockingUsagePause }

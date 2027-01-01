@@ -193,7 +193,7 @@ function Move-StateFileWithRetry($Source,$Destination){
     if($stranded.cursor -ge $stranded.events.Count){throw 'Fault did not leave unapplied outcome.'}
     $repaired=Repair-IssueExecutionOwnedClaim $root $stranded $actor
     if($repaired.claim -or $repaired.cursor -ne $repaired.events.Count -or $repaired.tasks[-1].status -cne 'completed'){throw 'Completed outcome lost during own recovery.'}
-    Assert-Throws {Close-IssueExecutionAttempt $root $attempt completed}
+    $null=Close-IssueExecutionAttempt $root $attempt completed
     $bad=Copy-IssueExecutionState $open
     $bad.openTasks=@()
     Assert-Throws {Get-IssueExecutionOpenTasks $bad}
@@ -203,6 +203,36 @@ function Move-StateFileWithRetry($Source,$Destination){
     $bad=Copy-IssueExecutionState $open
     $bad.openTasks+=@($bad.openTasks[0])
     Assert-Throws {Get-IssueExecutionOpenTasks $bad}
+    $attempt=Open-IssueExecutionAttempt $root 'fixture/terminal' 71 implementation normal $actor
+    $script:failAt=2
+    Assert-Throws {Close-IssueExecutionAttempt $root $attempt completed closed}
+    $finished=Close-IssueExecutionAttempt $root $attempt completed closed
+    if($finished.claim -or $finished.tasks[-1].status -cne 'completed' -or $finished.cursor -ne $finished.events.Count){throw 'Terminal completion retry did not replay and release.'}
+    $same=Close-IssueExecutionAttempt $root $attempt completed closed
+    if($same.revision -ne $finished.revision){throw 'Completion retry not idempotent.'}
+    $terminal=Open-IssueExecutionAttempt $root 'fixture/terminal' 72 implementation normal $actor
+    $otherScope=Open-IssueExecutionAttempt $root 'other/repo' 72 implementation normal $other
+    $claims=@(Get-IssueExecutionClaimCandidates $root @('fixture/terminal') @('fixture','other') 72)
+    if($claims.Count -ne 1 -or $claims[0].repository -cne 'fixture/terminal'){throw 'Terminal claim scan escaped scope.'}
+    $null=Repair-IssueExecutionOwnedClaim $root (Read-IssueExecutionState $root 'fixture/terminal' 72) $actor
+    $null=Close-IssueExecutionAttempt $root $otherScope completed
+    $terminalChild=Start-Job -ArgumentList $module,$dispatcherModule,$root -ScriptBlock {
+        param($ModulePath,$DispatcherPath,$Root)
+        $ErrorActionPreference='Stop'
+        . $ModulePath
+        . $DispatcherPath
+        function Move-StateFileWithRetry($Source,$Destination){[IO.File]::Move($Source,$Destination,$true)}
+        Open-IssueExecutionAttempt $Root 'fixture/terminal' 73 implementation normal (New-IssueExecutionActorId)
+    }
+    try{
+        $null=$terminalChild|Wait-Job -Timeout 30
+        if($terminalChild.State -ne 'Completed'){throw 'Terminal crash fixture did not create claim.'}
+        $prior=$terminalChild|Receive-Job -ErrorAction Stop
+    }finally{if($terminalChild.State -in 'Running','NotStarted'){Stop-Job $terminalChild};Remove-Job $terminalChild}
+    $claims=@(Get-IssueExecutionClaimCandidates $root @('fixture/terminal') @('fixture') 73)
+    if($claims.Count -ne 1 -or !(Test-AbandonedIssueExecutionClaim $claims[0].claim)){throw 'Abandoned terminal claim missing.'}
+    $terminalState=Repair-IssueExecutionAbandonedClaim $root (Read-IssueExecutionState $root 'fixture/terminal' 73) $actor
+    if($terminalState.claim -or $terminalState.tasks[-1].status -cne 'cancelled' -or $terminalState.fence -le $prior.fence){throw 'Terminal claim did not reconcile safely.'}
     'PASS: per-issue durable events, cursor, idempotent replay, exact task identity, scope isolation and atomic revisions.'
 }finally{
     $resolved=(Resolve-Path -LiteralPath $root).Path
