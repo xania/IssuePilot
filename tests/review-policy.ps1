@@ -61,9 +61,9 @@ function Get-LiveBranchCommit($Repository,$Branch) {
     if($Branch -ceq 'readypilot/issue-36'){return $script:liveHead}
     throw 'Incorrect direct review target branch'
 }
-function Get-ExactReviewChecks($Sha,$Base,[switch]$ReadOnly) {
-    if(!$ReadOnly -or $Sha -cne 'bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb' -or $Base -cne 'cccccccccccccccccccccccccccccccccccccccc'){throw 'Incorrect direct CI snapshot'}
-    @{State='pending';Required='pending';All='pending'}
+function Get-ExactReviewChecks($Sha,$Base,[switch]$ReadOnly,[switch]$IncludeRunRecords) {
+    if(!$ReadOnly -or !$IncludeRunRecords -or $Sha -cne 'bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb' -or $Base -cne 'cccccccccccccccccccccccccccccccccccccccc'){throw 'Incorrect direct CI snapshot'}
+    @{State='pending';Required='pending';All='pending';Runs=@()}
 }
 function Get-ExactReviewRunLinks($Repository,$Sha) {
     if($Repository -cne 'fixture/project' -or $Sha -cne 'bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb'){throw 'Incorrect direct review evidence lookup'}

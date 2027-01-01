@@ -83,13 +83,16 @@ function Get-HybridCheckState([string]$Url,[switch]$Required) {
         else{'unverified'}
     return [pscustomobject]@{State=$state;Names=@($items|ForEach-Object {$_.name})}
 }
-function Get-ExactCommitCiState([string]$Repository,[string]$Sha,[string[]]$ExpectedNames) {
+function Get-ExactCommitCheckRuns([string]$Repository,[string]$Sha) {
+    $raw=Invoke-Checked gh @('api',"repos/$Repository/commits/$Sha/check-runs?filter=latest&per_page=100",'--paginate','--jq','.check_runs[] | {name,head_sha,status,conclusion,id,details_url,suite:.check_suite.id,app:.app.id}')
+    foreach($line in ($raw -split '\r?\n')){if($line){$line|ConvertFrom-Json -ErrorAction Stop}}
+}
+
+function Get-ExactCommitCiState([string]$Repository,[string]$Sha,[string[]]$ExpectedNames,$Runs) {
     # PR-level check results identify which checks are required. Corroborate
     # each reported success via GitHub's commit-specific endpoints as well.
     try {
-        $runRaw=Invoke-Checked gh @('api',"repos/$Repository/commits/$Sha/check-runs?filter=latest&per_page=100",'--paginate','--jq','.check_runs[] | {name,head_sha,status,conclusion}')
         $statusRaw=Invoke-Checked gh @('api',"repos/$Repository/commits/$Sha/status?per_page=100",'--paginate','--jq','{sha,statuses:[.statuses[]|{context,state}]}')
-        $runs=@(foreach($line in ($runRaw -split '\r?\n')){if($line){$line|ConvertFrom-Json -ErrorAction Stop}})
         $pages=@(foreach($line in ($statusRaw -split '\r?\n')){if($line){$line|ConvertFrom-Json -ErrorAction Stop}})
         if(!$pages.Count -or @($pages|Where-Object {!$_.PSObject.Properties['sha'] -or $_.sha -cne $Sha -or !$_.PSObject.Properties['statuses']}).Count -or
             @($runs|Where-Object {!$_.PSObject.Properties['head_sha'] -or $_.head_sha -cne $Sha -or !$_.PSObject.Properties['name'] -or !$_.name -or !$_.PSObject.Properties['status'] -or !$_.PSObject.Properties['conclusion']}).Count){
@@ -107,16 +110,14 @@ function Get-ExactCommitCiState([string]$Repository,[string]$Sha,[string[]]$Expe
     } catch {return 'unverified'}
 }
 
-function Get-ExactReviewRunLinks([string]$Repository,[string]$Sha) {
+function Get-ExactReviewRunLinks([string]$Repository,[string]$Sha,$Runs) {
     if ($Sha -cnotmatch '\A[0-9a-f]{40}\z' -or $Repository -cnotmatch '\A[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+\z') { return }
     # Verify the run and its check-suite association through fixed GitHub API
-    # endpoints. A current check can otherwise advertise an unrelated old run.
-    $pattern='\Ahttps://github\.com/'+[regex]::Escape($Repository)+'/actions/runs/(?<run>[1-9][0-9]{0,19})(?:/job/(?<job>[1-9][0-9]{0,19}))?\z'
+    # endpoints. Job URLs identify a specific attempt, while bare run URLs
+    # can move to a new attempt after the check records were collected.
+    $pattern='\Ahttps://github\.com/'+[regex]::Escape($Repository)+'/actions/runs/(?<run>[1-9][0-9]{0,19})/job/(?<job>[1-9][0-9]{0,19})\z'
     try {
-        $raw=Invoke-Checked gh @('api',"repos/$Repository/commits/$Sha/check-runs?filter=latest&per_page=100",'--paginate','--jq','.check_runs[] | {id,head_sha,details_url,suite:.check_suite.id,app:.app.id}')
-        $candidates=@(foreach($line in ($raw -split '\r?\n')) {
-            if(!$line){continue}
-            $check=$line|ConvertFrom-Json -ErrorAction Stop
+        $candidates=@(foreach($check in $Runs) {
             if($check.head_sha -cne $Sha -or $check.app -ne 15368 -or [string]$check.id -cnotmatch '\A[1-9][0-9]{0,19}\z' -or
                 [string]$check.suite -cnotmatch '\A[1-9][0-9]{0,19}\z' -or $check.details_url -isnot [string] -or $check.details_url -cnotmatch $pattern){continue}
             $match=[regex]::Match($check.details_url,$pattern)
@@ -129,13 +130,10 @@ function Get-ExactReviewRunLinks([string]$Repository,[string]$Sha) {
                 if([string]$run.id -cne $group.Name -or $run.head_sha -cne $Sha -or $run.repository -cne $Repository -or $run.head_repository -cne $Repository){return}
                 $associated=@($group.Group|Where-Object {$_.suite -ceq [string]$run.suite})
                 if(!$associated.Count){return}
-                $jobs=@()
-                if(@($associated|Where-Object job).Count){
-                    $jobRaw=Invoke-Checked gh @('api',"repos/$Repository/actions/runs/$($group.Name)/jobs?per_page=100",'--paginate','--jq','.jobs[] | {id,run_id,head_sha,check_run_url,html_url}')
-                    $jobs=@(foreach($line in ($jobRaw -split '\r?\n')){if($line){$line|ConvertFrom-Json -ErrorAction Stop}})
-                }
+                $jobRaw=Invoke-Checked gh @('api',"repos/$Repository/actions/runs/$($group.Name)/jobs?per_page=100",'--paginate','--jq','.jobs[] | {id,run_id,head_sha,check_run_url,html_url}')
+                $jobs=@(foreach($line in ($jobRaw -split '\r?\n')){if($line){$line|ConvertFrom-Json -ErrorAction Stop}})
                 foreach($check in $associated){
-                    if(!$check.job -or @($jobs|Where-Object {[string]$_.id -ceq $check.job -and [string]$_.run_id -ceq $check.run -and $_.head_sha -ceq $Sha -and $_.html_url -ceq $check.url -and $_.check_run_url -ceq "https://api.github.com/repos/$Repository/check-runs/$($check.id)"}).Count -eq 1){$check.url}
+                    if(@($jobs|Where-Object {[string]$_.id -ceq $check.job -and [string]$_.run_id -ceq $check.run -and $_.head_sha -ceq $Sha -and $_.html_url -ceq $check.url -and $_.check_run_url -ceq "https://api.github.com/repos/$Repository/check-runs/$($check.id)"}).Count -eq 1){$check.url}
                 }
             }catch { return }
         }|Sort-Object -Unique|Select-Object -First 10
@@ -153,9 +151,9 @@ function Format-ReviewCiEvidence([string]$Sha,[string]$BaseSha,$Checks,[string[]
 }
 
 function Get-ReviewCiEvidenceSnapshot([string]$Sha,[string]$BaseSha,[switch]$ReadOnly) {
-    $checks=Get-ExactReviewChecks $Sha $BaseSha -ReadOnly:$ReadOnly
+    $checks=Get-ExactReviewChecks $Sha $BaseSha -ReadOnly:$ReadOnly -IncludeRunRecords
     if($checks.State -ceq 'stale'){return [pscustomobject]@{State='stale';Current=$checks.Current;Checks=$checks;Text=''}}
-    $links=@(Get-ExactReviewRunLinks $repo $Sha)
+    $links=@(Get-ExactReviewRunLinks $repo $Sha $checks.Runs)
     $current=Get-HybridPR
     if(!(Test-ReviewCheckSnapshot $current $Sha $BaseSha -ReadOnly:$ReadOnly)){
         return [pscustomobject]@{State='stale';Current=$current;Checks=$checks;Text=''}
@@ -183,7 +181,7 @@ function Test-ReviewCheckSnapshot($Current,[string]$Sha,[string]$BaseSha,[switch
         (Get-LiveBranchCommit $repo $Current.headRefName) -ceq $Sha -and
         (Get-LiveBranchCommit $repo $Current.baseRefName) -ceq $BaseSha)
 }
-function Get-ExactReviewChecks([string]$Sha,[string]$BaseSha,[switch]$ReadOnly) {
+function Get-ExactReviewChecks([string]$Sha,[string]$BaseSha,[switch]$ReadOnly,[switch]$IncludeRunRecords) {
     # gh pr checks queries a PR's current head, not a stored review. Sandwich
     # both required and all checks between exact live head/base assertions.
     $current=Get-HybridPR
@@ -192,12 +190,20 @@ function Get-ExactReviewChecks([string]$Sha,[string]$BaseSha,[switch]$ReadOnly) 
     }
     $required=Get-HybridCheckState $pr.url -Required
     $all=Get-HybridCheckState $pr.url
+    $runs=@()
+    $hasRunRecords=$false
+    if($IncludeRunRecords -or ($required.State -ceq 'passed' -and $all.State -ceq 'passed')){
+        try {
+            $runs=@(Get-ExactCommitCheckRuns $repo $Sha)
+            $hasRunRecords=$true
+        } catch { }
+    }
     $state=if($required.State -eq 'blocked' -or $all.State -eq 'blocked'){'failed'}
         # An aggregate required check can appear only after preceding jobs finish.
         elseif($required.State -eq 'pending' -or $all.State -eq 'pending'){'pending'}
         elseif($required.State -eq 'unverified' -or $all.State -eq 'unverified'){'unverified'}
-        elseif($required.State -eq 'passed' -and $all.State -eq 'passed'){
-            Get-ExactCommitCiState $repo $Sha (@($required.Names)+@($all.Names))
+        elseif($hasRunRecords -and $required.State -eq 'passed' -and $all.State -eq 'passed'){
+            Get-ExactCommitCiState $repo $Sha (@($required.Names)+@($all.Names)) $runs
         } else{'unverified'}
     $ciEvidence=$null
     $policy=Get-Variable -Name verificationPolicy -ValueOnly -ErrorAction SilentlyContinue
@@ -227,7 +233,7 @@ function Get-ExactReviewChecks([string]$Sha,[string]$BaseSha,[switch]$ReadOnly) 
         if (!$current.PSObject.Properties['labels']) {$state='unverified'} else {$state=Get-CiSelectionFreshness $repo $current.number $Sha @($current.labels | ForEach-Object {$_.name}) $all.Names}
     }
     if (!$ReadOnly -and $state -ceq 'passed' -and $ciEvidence -and @($ciEvidence.runs | Where-Object { $_.PSObject.Properties['annotationCount'] -and $_.annotationCount -gt 0 }).Count) { Publish-RepositoryCiWarnings $repo $ciEvidence $Sha $locks $labels.implement }
-    return [pscustomobject]@{Current=$current;State=$state;Required=$required.State;All=$all.State}
+    return [pscustomobject]@{Current=$current;State=$state;Required=$required.State;All=$all.State;Runs=$runs}
 }
 function Requeue-StaleReview($Current,[string]$Sha,[string]$BaseSha) {
     if($Current -and $Current.state -in 'CLOSED','MERGED'){Set-ClosedPRStatus $Current;return}

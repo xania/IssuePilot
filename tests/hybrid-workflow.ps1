@@ -598,10 +598,10 @@ try {
                 "repos/fixture/project/commits/$actual/check-runs?filter=latest&per_page=100" {
                     @(
                         @{head_sha=$actual;app=15368;suite=11;id=456;details_url='https://github.com/fixture/project/actions/runs/123/job/456'}
-                        @{head_sha=$actual;app=15368;suite=11;id=457;details_url='https://github.com/fixture/project/actions/runs/999'}
+                        @{head_sha=$actual;app=15368;suite=11;id=457;details_url='https://github.com/fixture/project/actions/runs/999/job/457'}
                         @{head_sha=$actual;app=15368;suite=11;id=458;details_url='https://github.com/fixture/project/actions/runs/123/job/459'}
                         @{head_sha=$actual;app=9;suite=11;id=456;details_url='https://github.com/fixture/project/actions/runs/123'}
-                        @{head_sha=('b'*40);app=15368;suite=11;id=456;details_url='https://github.com/fixture/project/actions/runs/999'}
+                        @{head_sha=('b'*40);app=15368;suite=11;id=456;details_url='https://github.com/fixture/project/actions/runs/999/job/457'}
                         @{head_sha=$actual;app=15368;suite=11;id=456;details_url='https://github.com/foreign/project/actions/runs/444'}
                         @{head_sha=$actual;app=15368;suite=11;id=456;details_url='https://example.invalid/actions/runs/555'}
                         @{head_sha=$actual;app=15368;suite=11;id=456;details_url='https://github.com/fixture/project/actions/runs/123/job/456'}
@@ -616,9 +616,10 @@ try {
                 default {throw 'Unexpected Actions association lookup'}
             }
         }
-        $links=@(Get-ExactReviewRunLinks 'fixture/project' $actual)
+        $runs=@(Get-ExactCommitCheckRuns 'fixture/project' $actual)
+        $links=@(Get-ExactReviewRunLinks 'fixture/project' $actual $runs)
         if($links.Count -ne 1 -or $links[0] -cne 'https://github.com/fixture/project/actions/runs/123/job/456'){throw 'Unverified or stale run link accepted'}
-        if(@(Get-ExactReviewRunLinks 'fixture/project' 'head').Count){throw 'Unverified head accepted'}
+        if(@(Get-ExactReviewRunLinks 'fixture/project' 'head' $runs).Count){throw 'Unverified head accepted'}
     }
     foreach($cloud in $true,$false){
         Reset-Test "ci-evidence-prompt-$cloud"
@@ -627,6 +628,55 @@ try {
             Invoke-HybridReview ("Historical issue CI failed. " + (Get-CodingStandards)) 'head' 'base' -CloudOnly:$cloud
         }
         if($calls.Count -lt 1 -or $merges -ne 1 -or $capturedPaidPrompt -notmatch [regex]::Escape('https://github.com/fixture/project/actions/runs/123/job/456') -or $capturedPaidPrompt -notmatch 'Exact head: head\. Base: base\.' -or $capturedPaidPrompt -notmatch 'CI required checks: passed\. All checks: passed\.'){throw 'Independent review did not complete with exact evidence'}
+    }
+    foreach($case in 'cloud','hybrid','rerun'){
+        Reset-Test "ci-evidence-$case"
+        $paidReview='HUMAN_REVIEW'
+        & {
+            $actual='a'*40
+            $script:head=$actual
+            $latestJob=if($case -ceq 'rerun'){457}else{456}
+            $snapshotJob='https://github.com/fixture/project/actions/runs/123/job/456'
+            $rerunJob='https://github.com/fixture/project/actions/runs/123/job/457'
+            $checkResponses=@(
+                @{name='tests';head_sha=$actual;status='completed';conclusion='success';app=15368;suite=11;id=456;details_url=$snapshotJob}
+                if($case -ceq 'rerun'){
+                    @{name='tests';head_sha=$actual;status='in_progress';conclusion=$null;app=15368;suite=11;id=$latestJob;details_url=$rerunJob}
+                }
+            ).GetEnumerator()
+            $invokeFixture=Get-Command Invoke-Checked
+            function Invoke-Checked($File,$Arguments) {
+                if($File -ceq 'gh' -and $Arguments[0] -ceq 'api'){
+                    switch -Wildcard ($Arguments[1]) {
+                        "repos/fixture/project/commits/$actual/check-runs?*" {
+                            if(!$checkResponses.MoveNext()){throw 'Unexpected extra check records query'}
+                            $checkResponses.Current|ConvertTo-Json -Compress
+                            return
+                        }
+                        'repos/fixture/project/actions/runs/123' {
+                            @{id=123;head_sha=$actual;repository='fixture/project';head_repository='fixture/project';suite=11}|ConvertTo-Json -Compress;return
+                        }
+                        'repos/fixture/project/actions/runs/123/jobs?*' {
+                            @{id=$latestJob;run_id=123;head_sha=$actual;html_url="https://github.com/fixture/project/actions/runs/123/job/$latestJob";check_run_url="https://api.github.com/repos/fixture/project/check-runs/$latestJob"}|ConvertTo-Json -Compress;return
+                        }
+                    }
+                }
+                & $invokeFixture $File $Arguments
+            }
+            Invoke-HybridReview ("Historical issue CI failed. " + (Get-CodingStandards)) $actual 'base' -CloudOnly:($case -cne 'hybrid')
+            if(!$capturedPaidPrompt.Contains("Exact head: $actual.") -or
+                !$capturedPaidPrompt.Contains('CI required checks: passed. All checks: passed. Exact commit verification: passed.') -or
+                !$capturedPaidPrompt.Contains('Historical issue CI failed.') -or $capturedPaidPrompt.Length -gt 16000){
+                throw 'Independent review request lost compact exact-head evidence'
+            }
+            if($case -ceq 'rerun'){
+                if(!$capturedPaidPrompt.Contains('result links unavailable') -or $capturedPaidPrompt.Contains($rerunJob) -or $capturedPaidPrompt.Contains($snapshotJob)){
+                    throw 'Same-head rerun replaced the job link for the recorded CI snapshot'
+                }
+            }elseif(!$capturedPaidPrompt.Contains($snapshotJob)){
+                throw 'Verified exact-head job link missing from paid review request'
+            }
+        }
     }
     Reset-Test 'ci-evidence-stale'
     & {
