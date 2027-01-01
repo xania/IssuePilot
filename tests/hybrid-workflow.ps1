@@ -16,7 +16,7 @@ foreach ($label in 'Function composition', 'Process composition', 'Module compos
 $stateRule=@((Read-CodingStandards) | Where-Object { $_.id -ceq 'no-shared-mutable-state' })
 if ($stateRule.Count -ne 1 -or $stateRule[0].level -cne 'hard') { throw 'Shared-state human escalation must remain a hard rule' }
 foreach ($rule in (Read-CodingStandards)) {
-    if ($rule.level -cne 'hard') { throw "Coding rule $($rule.id) is not mandatory" }
+    if ($rule.id -ceq 'complexity-and-coupling-heuristics') { if($rule.level -cne 'advisory'){throw 'Complexity must remain advisory'} } elseif($rule.level -cne 'hard'){throw "Existing hard rule $($rule.id) was weakened"}
 }
 foreach ($status in 'REVIEW','NEEDS_CLOUD','COMPLETE','CHANGES_REQUESTED','HUMAN_REVIEW') {
     if ($codingStandards -cnotmatch "\b$status\b") { throw "Mandatory rule envelope must specify $status routing" }
