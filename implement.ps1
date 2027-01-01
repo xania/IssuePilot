@@ -537,7 +537,7 @@ try {
             }
             $refresh = [datetime]::UtcNow.AddSeconds(1)
         }
-        if ($active.Count -or (!$signals -and ($queue.Count -or $deferred -or $Watch))) { Start-Sleep -Milliseconds 200 }
+        if ($active.Count -or (!$signals -and ($queue.Count -or $deferred -or $Watch -or ($executionEnabled -and @($pendingExecutionClosures.Values|Where-Object {$_.Retries -lt 2}).Count)))) { Start-Sleep -Milliseconds 200 }
     } while ($active.Count -or (!$signals -and ($queue.Count -or $deferred -or $Watch -or ($executionEnabled -and @($pendingExecutionClosures.Values|Where-Object {$_.Retries -lt 2}).Count))))
 } finally {
     if ($interactive) { [Console]::TreatControlCAsInput = $previous }
