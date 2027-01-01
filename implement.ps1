@@ -19,6 +19,12 @@ $ConfigPath = (Resolve-Path -LiteralPath $ConfigPath -ErrorAction Stop).Path
 . "$PSScriptRoot/common.ps1"
 . "$PSScriptRoot/verification.ps1"
 . "$PSScriptRoot/review-followups.ps1"
+. "$PSScriptRoot/issue-execution.ps1"
+. "$PSScriptRoot/issue-execution-dispatch.ps1"
+$executionEnabled=!$DryRun -and $cfg.PSObject.Properties['executionStatePilot'] -and $cfg.executionStatePilot -eq $true
+if($cfg.PSObject.Properties['executionStatePilot'] -and $cfg.executionStatePilot -isnot [bool]){throw 'executionStatePilot must be a boolean.'}
+$executionRoot=Split-Path $locks -Parent
+$executionActor=if($executionEnabled){New-IssueExecutionActorId}else{''}
 foreach ($flag in 'cloudFallback','hybridReview','autoMerge','errorTriage') {
     if ($cfg.PSObject.Properties[$flag] -and $cfg.$flag -isnot [bool]) { throw "$flag must be a boolean." }
 }
@@ -174,6 +180,25 @@ function Get-Queue($FinishedItems) {
     }
 }
 
+$executionRetries=@{}
+$pendingExecutionClosures=@{}
+$nextClaimReconcile=[datetime]::MinValue
+function Register-ExecutionPersistenceRetry($Item) {
+    $key=$Item.Key
+    $count=if($executionRetries.ContainsKey($key)){[int]$executionRetries[$key]+1}else{1}
+    $executionRetries[$key]=$count
+    if($count -le 1){
+        $settledThisRun.Remove($key)
+        Register-IssueRefresh $followOn $Item
+        $script:deferred=$true
+        $script:scanNotBefore=[datetime]::UtcNow.AddSeconds(2)
+    }else{
+        # A persistent filesystem failure must not trap the whole dispatcher.
+        # A watch-mode poll or a new invocation may retry the retained claim.
+        $settledThisRun[$key]=@{Item=$Item;RetryAfter=[datetime]::UtcNow.AddSeconds([Math]::Max(5,[int]$cfg.pollSeconds))}
+        $executionRetries.Remove($key)
+    }
+}
 $active = @{}
 $queue = [Collections.Generic.Queue[object]]::new()
 $completed = $failed = $signals = 0
@@ -207,11 +232,13 @@ try {
         foreach ($id in @($active.Keys)) {
             $entry = $active[$id]
             if ($entry.Job.State -in 'Running','NotStarted') { continue }
+            $attemptOutcome='completed'
             $reconsider=$false
             try {
                 Receive-Job $entry.Job -ErrorAction Stop | Out-Host
                 if ($entry.Job.State -ne 'Completed') { throw $entry.Job.State }
                 if (Test-Path -LiteralPath (Join-Path $entry.Dir 'paused')) {
+                    $attemptOutcome='deferred'
                     $deferred = $true
                     Register-IssueRefresh $followOn $entry.Item; $reconsider=$true
                 }
@@ -219,6 +246,7 @@ try {
                     $completed++
                     if (Test-Path -LiteralPath (Join-Path $entry.Dir 'pipeline-next')) {
                         $next = Get-Content -LiteralPath (Join-Path $entry.Dir 'pipeline-next') -TotalCount 1
+                        if ($next -eq 'rescan') { $attemptOutcome='deferred' }
                         if ($next -eq 'rescan' -or $Mode -eq 'Pipeline' -or ($Mode -in 'Implement','All' -and $next -in 'error-repair','error-triage') -or ($Mode -in 'Review','All' -and $next -in 'cloud-review','review','ci-gate')) {
                             $deferred = $true
                             Register-IssueRefresh $followOn $entry.Item; $reconsider=$true
@@ -226,6 +254,7 @@ try {
                     }
                 }
             } catch {
+                $attemptOutcome='failed'
                 $failed++; Write-Warning "$id failed: $_"
                 if ($allowErrorTriage -and (Test-Path -LiteralPath (Join-Path $entry.Dir 'pipeline-next')) -and (Get-Content -LiteralPath (Join-Path $entry.Dir 'pipeline-next') -TotalCount 1) -eq 'error-triage') {
                     $deferred = $true
@@ -235,6 +264,21 @@ try {
             if(!$reconsider){
                 $settledThisRun[$entry.Item.Key]=@{Item=$entry.Item;RetryAfter=[datetime]::UtcNow.AddSeconds([Math]::Max(5,[int]$cfg.pollSeconds))}
             }
+            if($entry.Execution){
+                try {
+                    $milestone='unknown'
+                    try{
+                        $observed=Invoke-Checked gh @('api',"repos/$($entry.Item.Repo)/issues/$($entry.Item.Number)",'--jq','{state,labels: [.labels[]|{name}]}')|ConvertFrom-Json
+                        $milestone=Get-IssueExecutionMilestone $observed $labels
+                    }catch{Write-Warning 'Remote milestone could not be observed; local attempt outcome is retained.'}
+                    $null=Close-IssueExecutionAttempt $executionRoot $entry.Execution $attemptOutcome $milestone
+                }
+                catch {
+                    $failed++; Write-Warning "Local execution state could not record $id : $_"
+                    $pendingExecutionClosures[$id]=@{Attempt=$entry.Execution;Outcome=$attemptOutcome;Milestone=$milestone;RetryAt=[datetime]::MinValue;Retries=0}
+                    Register-ExecutionPersistenceRetry $entry.Item
+                }
+            }
             Remove-Job $entry.Job
             $active.Remove($id)
             # A completed worker frees capacity. Refresh all waiting issue labels
@@ -242,6 +286,45 @@ try {
             if($queue.Count -and !$signals){
                 Register-IssueRefresh $followOn $queue.ToArray()
                 $deferred=$true
+            }
+        }
+        if($executionEnabled -and !$signals){
+            # Closure retries must not depend on whether GitHub still exposes
+            # an eligible task. A completed worker may already have closed it.
+            foreach($id in @($pendingExecutionClosures.Keys)){
+                $pending=$pendingExecutionClosures[$id]
+                if($active.ContainsKey($id) -or [datetime]::UtcNow -lt $pending.RetryAt -or (!$Watch -and $pending.Retries -ge 2)){continue}
+                $pending.Retries++
+                $issueLock=Enter-Lock $id
+                if(!$issueLock){$pending.RetryAt=[datetime]::UtcNow.AddSeconds(2);continue}
+                try{
+                    $null=Close-IssueExecutionAttempt $executionRoot $pending.Attempt $pending.Outcome $pending.Milestone
+                    $pendingExecutionClosures.Remove($id)
+                }catch{
+                    $pending.RetryAt=[datetime]::UtcNow.AddSeconds([Math]::Max(5,[int]$cfg.pollSeconds))
+                    Write-Warning "Local completion remains pending for $id : $_"
+                }finally{$issueLock.Dispose()}
+            }
+            if([datetime]::UtcNow -ge $nextClaimReconcile){
+                $nextClaimReconcile=[datetime]::UtcNow.AddSeconds([Math]::Max(5,[int]$cfg.pollSeconds))
+                # Reconcile local claims within the invocation's exact scope,
+                # including terminal remote issues. No model or GitHub scan.
+                foreach($record in @(Get-IssueExecutionClaimCandidates $executionRoot @($allowedRepos) @($cfg.owners) $IssueNumber)){
+                    $id=Get-Key $record.repository $record.issue
+                    if($active.ContainsKey($id) -or $pendingExecutionClosures.ContainsKey($id)){continue}
+                    if($record.claim.actor -cne $executionActor -and !(Test-AbandonedIssueExecutionClaim $record.claim)){continue}
+                    $issueLock=Enter-Lock $id
+                    if(!$issueLock){continue}
+                    try{
+                        $ledger=Read-IssueExecutionState $executionRoot $record.repository $record.issue
+                        if($ledger.claim -and $ledger.claim.actor -ceq $executionActor){
+                            $null=Repair-IssueExecutionOwnedClaim $executionRoot $ledger $executionActor
+                        }elseif($ledger.claim -and (Test-AbandonedIssueExecutionClaim $ledger.claim)){
+                            $null=Repair-IssueExecutionAbandonedClaim $executionRoot $ledger $executionActor
+                        }
+                    }catch{Write-Warning "Local claim reconciliation deferred $id : $_"}
+                    finally{$issueLock.Dispose()}
+                }
             }
         }
         $pause = if (!$DryRun -and !$signals) { Get-BlockingUsagePause }
@@ -290,6 +373,7 @@ try {
                 $previewDiagnosisWaiting=''
                 $previewGlobalCapacity=@{}
                 foreach ($item in $items) {
+                    if($executionEnabled -and $pendingExecutionClosures.ContainsKey($item.Key)){continue}
                     if ($pauseAllModelWork -and (Test-JobUsesPaidModel $item.Kind $selectedProvider $item.PendingCloudFallback)) { Register-IssueRefresh $pausedCandidates $item; continue }
                     if($DryRun){
                         $previewReason=Get-StartDeferral $item $previewActive $selectedProvider $cfg.maxAgents $maxTriageAgents ([bool]$previewPause) $previewHighWaiting $allowCloudFallback $previewDiagnosisWaiting
@@ -308,6 +392,33 @@ try {
                             continue
                         }
                         $previewActive+=@($item)
+                    }
+                    if($executionEnabled){
+                        $phase=Get-IssueExecutionPhase $item.Kind
+                        if($phase){
+                            $prepareLock=Enter-Lock $item.Key
+                            if(!$prepareLock){continue}
+                            try {
+                                $head=$base=''
+                                if($phase -cin 'review','merge'){
+                                    $pull=Get-OpenPR $item.Repo $item.Number
+                                    if(!$pull -or $pull.headRefOid -cnotmatch '^[a-f0-9]{40}$' -or $pull.baseRefOid -cnotmatch '^[a-f0-9]{40}$'){throw 'Exact candidate unavailable.'}
+                                    $head=$pull.headRefOid;$base=$pull.baseRefOid
+                                }
+                                $existing=Read-IssueExecutionState $executionRoot $item.Repo $item.Number
+                                if($existing.claim -and $existing.claim.actor -ceq $executionActor -and !$active.ContainsKey($item.Key)){
+                                    $existing=Repair-IssueExecutionOwnedClaim $executionRoot $existing $executionActor
+                                }
+                                if($existing.claim){
+                                    if(!(Test-AbandonedIssueExecutionClaim $existing.claim)){continue}
+                                    # Recovery is performed at safe dispatch under the worker lock.
+                                }else{
+                                    $prepared=Prepare-IssueExecutionTask $executionRoot $item.Repo $item.Number $phase $item.Priority $executionActor $head $base
+                                    $item|Add-Member NoteProperty PreparedTask $prepared.task -Force
+                                }
+                            }catch{Write-Warning "Local queue preparation deferred $($item.Key): $_";Register-ExecutionPersistenceRetry $item;continue}
+                            finally{$prepareLock.Dispose()}
+                        }
                     }
                     $queue.Enqueue($item)
                     Write-Host "$($item.Kind) $($item.Repo)#$($item.Number) priority=$($item.Priority) | $($item.Title)"
@@ -335,6 +446,7 @@ try {
         while ($selectionReady -and !$signals -and $queue.Count -and $remaining -gt 0) {
             $remaining--
             $item = $queue.Dequeue()
+            if($executionEnabled -and $pendingExecutionClosures.ContainsKey($item.Key)){continue}
             $item.PendingCloudFallback = Test-PendingPaidRecovery $item.Kind $selectedProvider $allowCloudFallback $locks $item.Key
             $activeItems = @($active.Values | ForEach-Object Item)
             $reason = Get-StartDeferral $item $activeItems $selectedProvider $cfg.maxAgents $maxTriageAgents $quotaPaused $highWaiting $allowCloudFallback $diagnosisWaitingPriority
@@ -371,8 +483,44 @@ try {
                 continue
             }
             $dir = Join-Path $run "$($item.Key)-$([guid]::NewGuid().ToString('N'))"
-            $job = Start-Job -ScriptBlock { param($scriptFile) & $scriptFile @args } -ArgumentList "$PSScriptRoot/worker.ps1",$ConfigPath,$item.Repo,$item.Number,$checkout,$dir,$cancel,$selectedProvider,$Mode,$allowCloudFallback,$allowHybridReview,$allowAutoMerge,$allowErrorTriage,$maxTriageAgents,$allowPaidReview,$item.Kind,$item.Priority
-            $active[$item.Key] = @{Job=$job; Item=$item; Dir=$dir; Start=[datetime]::UtcNow}
+            $execution=$null
+            $taskContext=''
+            $claimContext=''
+            if($executionEnabled){
+                $phase=Get-IssueExecutionPhase $item.Kind
+                if($phase){
+                    try {
+                        $head=$base=''
+                        if($phase -cin 'review','merge'){
+                            $pull=Get-OpenPR $item.Repo $item.Number
+                            if(!$pull -or $pull.headRefOid -cnotmatch '^[a-f0-9]{40}$' -or $pull.baseRefOid -cnotmatch '^[a-f0-9]{40}$'){throw 'Exact candidate unavailable for local task.'}
+                            $head=$pull.headRefOid;$base=$pull.baseRefOid
+                        }
+                        # No abandoned claim may be transferred while a worker
+                        # still holds the ordinary issue lock.
+                        $workerLock=Enter-Lock $item.Key
+                        if(!$workerLock){continue}
+                        try {
+                            $preparedId=if($item.PSObject.Properties['PreparedTask']){[string]$item.PreparedTask}else{''}
+                            $execution=Open-IssueExecutionAttempt $executionRoot $item.Repo $item.Number $phase $item.Priority $executionActor $head $base -RecoverAbandoned -PreparedTask $preparedId
+                        }
+                        finally {$workerLock.Dispose()}
+                        $claimContext=ConvertTo-Json -InputObject @{actor=$execution.actor;fence=$execution.fence} -Compress
+                        $taskContext=ConvertTo-Json -InputObject $execution.context -Compress
+                    }catch{Write-Warning "Local execution claim deferred $($item.Key): $_";Register-ExecutionPersistenceRetry $item;continue}
+                }
+            }
+            try {
+                $job = Start-Job -ScriptBlock { param($scriptFile) & $scriptFile @args } -ArgumentList "$PSScriptRoot/worker.ps1",$ConfigPath,$item.Repo,$item.Number,$checkout,$dir,$cancel,$selectedProvider,$Mode,$allowCloudFallback,$allowHybridReview,$allowAutoMerge,$allowErrorTriage,$maxTriageAgents,$allowPaidReview,$item.Kind,$item.Priority,$taskContext,$claimContext
+            }catch{
+                if($execution){
+                    try{$null=Close-IssueExecutionAttempt $executionRoot $execution 'failed'}
+                    catch{Write-Warning "Local execution persistence after launch failure: $_";Register-ExecutionPersistenceRetry $item}
+                }
+                throw
+            }
+            $executionRetries.Remove($item.Key)
+            $active[$item.Key] = @{Job=$job; Item=$item; Dir=$dir; Start=[datetime]::UtcNow;Execution=$execution}
             Write-Host "Started $($item.Repo)#$($item.Number) | $dir"
         }
         if ([datetime]::UtcNow -ge $refresh) {
@@ -389,8 +537,8 @@ try {
             }
             $refresh = [datetime]::UtcNow.AddSeconds(1)
         }
-        if ($active.Count -or (!$signals -and ($queue.Count -or $deferred -or $Watch))) { Start-Sleep -Milliseconds 200 }
-    } while ($active.Count -or (!$signals -and ($queue.Count -or $deferred -or $Watch)))
+        if ($active.Count -or (!$signals -and ($queue.Count -or $deferred -or $Watch -or ($executionEnabled -and @($pendingExecutionClosures.Values|Where-Object {$_.Retries -lt 2}).Count)))) { Start-Sleep -Milliseconds 200 }
+    } while ($active.Count -or (!$signals -and ($queue.Count -or $deferred -or $Watch -or ($executionEnabled -and @($pendingExecutionClosures.Values|Where-Object {$_.Retries -lt 2}).Count))))
 } finally {
     if ($interactive) { [Console]::TreatControlCAsInput = $previous }
     Write-Progress -Activity IssuePilot -Completed
