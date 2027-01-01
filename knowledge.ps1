@@ -379,7 +379,7 @@ function Get-KnowledgePilotReport([string]$Root,[string]$RunsRoot,[switch]$ByIss
             reviewDiscoveryMissing=$reviewCount-$discovery.Count
             reviewsWithBrief=@($delivery|Where-Object {$_ -eq $true}).Count
             reviewBriefDeliveryUnknown=$reviewCount-$delivery.Count
-            reviewZeroNewFindings=@($discovery|Where-Object {$_.newTotal -eq 0 -and (!$_.PSObject.Properties['reportedOmitted'] -or !$_.reportedOmitted) -and (!$_.PSObject.Properties['uncertainNew'] -or !$_.uncertainNew)}).Count
+            reviewZeroNewFindings=@($discovery|Where-Object {$_.newTotal -eq 0 -and ($_.PSObject.Properties['reportedOmitted'] -and $null -ne $_.reportedOmitted -and $_.reportedOmitted -eq 0) -and (!$_.PSObject.Properties['uncertainNew'] -or !$_.uncertainNew)}).Count
             reviewFindingsFromBrief=Get-KnowledgeSum $discovery briefOnly
             reviewFindingsIndependentAdditional=Get-KnowledgeSum $discovery independentOnly
             reviewFindingsBoth=Get-KnowledgeSum $discovery both
