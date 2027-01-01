@@ -4,6 +4,15 @@ Set-StrictMode -Version Latest
 . (Join-Path $PSScriptRoot '../review-policy.ps1')
 $codingStandards=Get-CodingStandards
 # This is a workflow behavior test, separate from generic schema validation.
+$compositionRule = @((Read-CodingStandards) | Where-Object { $_.id -ceq 'function-composition' })
+if ($compositionRule.Count -ne 1 -or $compositionRule[0].level -cne 'hard') {
+    throw 'Composition must retain its stable hard-rule ID'
+}
+foreach ($label in 'Function composition', 'Process composition', 'Module composition', 'Necessary dependency') {
+    if (@($compositionRule[0].examples | Where-Object { $_.label -ceq $label }).Count -ne 1) {
+        throw "Composition rule must include exactly one example labeled '$label'"
+    }
+}
 $stateRule=@((Read-CodingStandards) | Where-Object { $_.id -ceq 'no-shared-mutable-state' })
 if ($stateRule.Count -ne 1 -or $stateRule[0].level -cne 'hard') { throw 'Shared-state human escalation must remain a hard rule' }
 foreach ($rule in (Read-CodingStandards)) {
