@@ -1,13 +1,13 @@
 # The dispatcher, not a model, resolves immutable GitHub commit-range proof.
 function Get-SubmoduleGitHubData([string]$Endpoint) {
-    $response=Invoke-NativeCaptured gh @('api','--hostname','github.com',$Endpoint)
+    $response=Invoke-ObservedSubmoduleApi $Endpoint
     if ($response.exitCode -ne 0) { throw 'Trusted GitHub metadata unavailable for submodule verification.' }
     try { return ($response.output | ConvertFrom-Json -ErrorAction Stop) } catch { throw 'Invalid trusted GitHub metadata.' }
 }
 function Get-SubmoduleSignatureEvidence([string]$Repository,[string]$Sha) {
     $parts=$Repository.Split('/')
     $query='query($owner:String!,$name:String!,$oid:GitObjectID!){repository(owner:$owner,name:$name){databaseId nameWithOwner object(oid:$oid){... on Commit{oid author{user{login databaseId}} signature{isValid state wasSignedByGitHub signer{login databaseId}} associatedPullRequests(first:100){nodes{baseRepository{databaseId} author{login ... on User{databaseId}} mergedBy{login ... on User{databaseId}} mergeCommit{oid}}}}}}}'
-    $result=Invoke-NativeCaptured gh @('api','--hostname','github.com','graphql','-f',"query=$query",'-f',"owner=$($parts[0])",'-f',"name=$($parts[1])",'-f',"oid=$Sha")
+    $result=Invoke-ObservedSubmoduleApi 'graphql' @('-f',"query=$query",'-f',"owner=$($parts[0])",'-f',"name=$($parts[1])",'-f',"oid=$Sha")
     if ($result.exitCode){throw 'Trusted GitHub signature evidence unavailable.'}
     $response=$result.output|ConvertFrom-Json -ErrorAction Stop
     if ($response.PSObject.Properties['errors'] -and $response.errors){throw 'GitHub signature evidence incomplete.'}

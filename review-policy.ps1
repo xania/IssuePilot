@@ -130,6 +130,6 @@ function ConvertFrom-IndependentReviewReport([string]$Text) {
         } finally {$document.Dispose()}
         $lines=@($lines | Select-Object -First $markers[0])
     }
-    $body=($lines | Select-Object -Skip 1) -join [Environment]::NewLine
+    $body=($lines | Select-Object -Skip 1 | Where-Object {$_.TrimStart() -notmatch '^CI_GROUPS_JSON'}) -join [Environment]::NewLine
     return [pscustomobject]@{verdict=$verdict;body=$body.Trim();warnings=$warnings}
 }

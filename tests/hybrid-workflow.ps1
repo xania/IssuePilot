@@ -24,6 +24,7 @@ foreach ($status in 'REVIEW','NEEDS_CLOUD','COMPLETE','CHANGES_REQUESTED','HUMAN
 . (Join-Path $PSScriptRoot '../cloud-fallback.ps1')
 . (Join-Path $PSScriptRoot '../native.ps1')
 . (Join-Path $PSScriptRoot '../hybrid-review.ps1')
+. (Join-Path $PSScriptRoot '../phase-knowledge.ps1')
 # Load only read-only approval helpers; common.ps1 otherwise initializes live state.
 $commonAst=[Management.Automation.Language.Parser]::ParseFile((Join-Path $PSScriptRoot '../common.ps1'),[ref]$null,[ref]$null)
 foreach($name in 'Read-CiReviewApproval','Test-CiReviewApproval','Move-StateFileWithRetry'){
@@ -34,7 +35,7 @@ foreach($name in 'Read-CiReviewApproval','Test-CiReviewApproval','Move-StateFile
 . (Join-Path $PSScriptRoot '../error-triage.ps1')
 $temp=[IO.Path]::GetFullPath([IO.Path]::GetTempPath()).TrimEnd([IO.Path]::DirectorySeparatorChar)+[IO.Path]::DirectorySeparatorChar
 $root=(New-Item -ItemType Directory -Path (Join-Path $temp ('issuepilot-hybrid-test-'+[guid]::NewGuid().ToString('N')))).FullName
-$locks=$root
+$locks=(New-Item -ItemType Directory (Join-Path $root 'locks')).FullName
 $local=$root
 $repo='fixture/project'
 $n=36
@@ -97,10 +98,14 @@ function Invoke-Checked($File,$Arguments) {
         return @{sha=$sha;statuses=@()}|ConvertTo-Json -Compress
     }
     if ($File -eq 'git' -and '--name-status' -in $Arguments) { return 'M src/File.cs' }
+    if ($File -eq 'git' -and '--name-only' -in $Arguments) { return 'src/File.cs' }
     if ($File -ne 'gh') { throw 'Unexpected mock command' }
     switch ($Arguments[1]) {
         'view' { return @{number=44;url=$pr.url;headRefOid=$script:head;baseRefOid='base';baseRefName='main';headRefName=$branch;state=$script:prState;isDraft=$script:draft;isCrossRepository=$false;mergeable='MERGEABLE';mergeStateStatus='CLEAN';reviewDecision='APPROVED'}|ConvertTo-Json -Compress }
-        'comment' { $script:comment=Get-Content -LiteralPath $Arguments[-1] -Raw; return }
+        'comment' {
+            $script:comment=if('--body-file' -in $Arguments){Get-Content -LiteralPath $Arguments[-1] -Raw}else{$Arguments[-1]}
+            return
+        }
         'ready' { $script:draft=$false;return }
         'merge' {
             if ('--admin' -in $Arguments -or '--match-head-commit' -notin $Arguments -or $Arguments[-1] -ne 'head' -or $script:checks -ne 'passed') { throw 'Unsafe merge arguments/evidence' }
@@ -381,6 +386,66 @@ try {
     'NEEDS_CLOUD','Strict MXC probe access denied (1101753)' | Set-Content -LiteralPath $report
     '{"type":"item.completed","item":{"type":"command_execution","command":"git status","exit_code":0,"aggregated_output":"clean"}}' | Set-Content -LiteralPath "$report.jsonl"
     if ((Get-ImplementationFallbackReason $report '') -ne 'infrastructure-or-verification') {throw 'Unrelated successful command suppressed terminal infrastructure evidence'}
+    # Valid private historical observations are not live diagnostics. Malformed
+    # private suffixes and real command/terminal diagnostics still fail closed.
+    'COMPLETE','PHASE_SUMMARY_JSON: {"approach":"Historical NU1301","decisions":"","contractImpact":"","openQuestions":""}','KNOWLEDGE_OBSERVATIONS_JSON: [{"context":"Earlier permission denied"}]'|Set-Content $report
+    '{"type":"turn.started"}','{"type":"turn.completed"}'|Set-Content "$report.jsonl"
+    if(Test-ImplementationVerificationBlocked $report){throw 'History incorrectly blocked implementation'}
+    if(Test-SelfMaintenanceEvidence $report ''){throw 'History incorrectly triggered self-maintenance denial'}
+    'COMPLETE','PHASE_SUMMARY_JSON: {','"openQuestions":"NU1301"}'|Set-Content $report
+    if(!(Test-ImplementationVerificationBlocked $report)){throw 'Malformed private suffix accepted'}
+    $malformed=$false;try{$null=Test-SelfMaintenanceEvidence $report ''}catch{$malformed=$true}
+    if(!$malformed){throw 'Self-maintenance accepted ambiguous private suffix'}
+    'COMPLETE','PHASE_SUMMARY_JSON: {"approach":"Historical NU1301","decisions":"","contractImpact":"","openQuestions":""}'|Set-Content $report
+    'NU1301'|Set-Content "$report.stderr"
+    if(!(Test-ImplementationVerificationBlocked $report) -or !(Test-SelfMaintenanceEvidence $report '')){throw 'Real stderr diagnostic was suppressed'}
+    Remove-Item -LiteralPath "$report.stderr"
+    # A successful rg -n source citation is duplicated in CLI stderr; the
+    # actual reported denial fixture is not a runtime denial.
+    $trustedLines=@(Get-Content -LiteralPath $PSCommandPath)
+    $lineIndex=0
+    while($lineIndex -lt $trustedLines.Count -and $trustedLines[$lineIndex] -notmatch 'Read succeeded but MXC denied the worker.ps1 write.'){ $lineIndex++ }
+    if($lineIndex -ge $trustedLines.Count){throw 'Missing trusted source citation fixture'}
+    $citation="tests/hybrid-workflow.ps1:$($lineIndex+1):"+$trustedLines[$lineIndex]
+    $searchCommand="rg -n 'MXC denied' tests/hybrid-workflow.ps1"
+    $startItem=@{type='command_execution';id='rg-fixture';command=$searchCommand}
+    $completeItem=@{type='command_execution';id='rg-fixture';command=$searchCommand;exit_code=0;aggregated_output=$citation}
+    $events=@(@{type='turn.started'},@{type='item.started';item=$startItem},@{type='item.completed';item=$completeItem},@{type='turn.completed'})
+    @($events|ForEach-Object {ConvertTo-Json -InputObject $_ -Depth 5 -Compress})|Set-Content "$report.jsonl"
+    $citation,$citation|Set-Content "$report.stderr"
+    if(Test-SelfMaintenanceEvidence $report ''){throw 'Correlated successful fixture-source citation incorrectly blocked self-maintenance'}
+    # A matching but fabricated source line and an arbitrary command naming rg
+    # cannot authenticate a source citation even with successful exit status.
+    $fake='tests/nonexistent.ps1:123:    MXC denied the worker write.'
+    $completeItem.aggregated_output=$fake
+    $fake|Set-Content "$report.stderr"
+    @($events|ForEach-Object {ConvertTo-Json -InputObject $_ -Depth 5 -Compress})|Set-Content "$report.jsonl"
+    if(!(Test-SelfMaintenanceEvidence $report '')){throw 'Fabricated fixture source excused denial'}
+    $completeItem.aggregated_output=$citation
+    $startItem.command=$completeItem.command="Write-Output 'fixture citation'; # rg -n"
+    $citation|Set-Content "$report.stderr"
+    @($events|ForEach-Object {ConvertTo-Json -InputObject $_ -Depth 5 -Compress})|Set-Content "$report.jsonl"
+    if(!(Test-SelfMaintenanceEvidence $report '')){throw 'Arbitrary command spoofed numbered search'}
+    foreach($badCommand in @(
+        'rg -n ''NONMATCHING_PATTERN_123'' tests/hybrid-workflow.ps1',
+        'rg -n ''--help'' tests/hybrid-workflow.ps1',
+        '"C:\candidate\pwsh.exe" -Command "rg -n ''MXC denied'' tests/hybrid-workflow.ps1"'
+    )){
+        $startItem.command=$completeItem.command=$badCommand
+        @($events|ForEach-Object {ConvertTo-Json -InputObject $_ -Depth 5 -Compress})|Set-Content "$report.jsonl"
+        if(!(Test-SelfMaintenanceEvidence $report '')){throw 'Untrusted launcher or nonmatching search authenticated a denial'}
+    }
+    $startItem.command=$completeItem.command=$searchCommand
+    @($events|ForEach-Object {ConvertTo-Json -InputObject $_ -Depth 5 -Compress})|Set-Content "$report.jsonl"
+    ($citation+' different')|Set-Content "$report.stderr"
+    if(!(Test-SelfMaintenanceEvidence $report '')){throw 'Unmatched stderr citation was suppressed'}
+    $citation,'Access is denied.'|Set-Content "$report.stderr"
+    if(!(Test-SelfMaintenanceEvidence $report '')){throw 'Real stderr denial was suppressed by a correlated citation'}
+    $citation|Set-Content "$report.stderr"
+    $completeItem.exit_code=1
+    @($events|ForEach-Object {ConvertTo-Json -InputObject $_ -Depth 5 -Compress})|Set-Content "$report.jsonl"
+    if(!(Test-SelfMaintenanceEvidence $report '')){throw 'Failed command incorrectly excused stderr denial'}
+    Remove-Item -LiteralPath "$report.stderr"
     $cfg.codex.fallback.model=$null
     Reset-Test 'recover';'pending' | Set-Content $cloudFallbackMarker; . $implementation
     if (($calls -join ',') -ne 'Codex/workspace-write') {throw 'Recovered fallback repeated local model'}
@@ -389,6 +454,24 @@ try {
     if ((Get-LocalCorrectionPrompt (Get-LocalCorrectionHandoff)) -notmatch 'BEGIN FINDINGS') {throw 'Correction findings missing'}
     $calls=@();Invoke-HybridReview ("Review this fixture." + [Environment]::NewLine + (Get-CodingStandards)) 'head' 'base'
     if($calls.Count -or $disposition -ne 'human-review'){throw 'Unchanged correction caused another model call'}
+    & {
+        $locks=(New-Item -ItemType Directory (Join-Path $root 'phase-locks')).FullName
+        $cfg=[pscustomobject]@{codex=$cfg.codex;knowledgePilot='retrieve'}
+        $worktree=$root
+        Reset-Test 'phase-correction-limit'
+        Write-HybridRecord 'correction' @{pr=44;sha='previous-head';base='base';round=2}
+        $script:paidReview='CHANGES_REQUESTED'
+        $script:diagnostic="Fix fixture source.`nPHASE_SUMMARY_JSON: {""approach"":""private fixture detail""}"
+        Invoke-HybridReview ("Review fixture." + [Environment]::NewLine + (Get-CodingStandards)) 'head' 'base' -CloudOnly
+        if($disposition -cne 'human-review' -or $comment -notmatch 'Fix fixture source' -or $comment -match 'private fixture detail|PHASE_SUMMARY_JSON'){
+            throw 'Correction-limit escalation did not preserve only the public findings'
+        }
+        Reset-Test 'phase-multiline-private'
+        $script:paidReview='HUMAN_REVIEW'
+        $script:diagnostic="Fix fixture source.`nPHASE_SUMMARY_JSON: {`n""approach"":""private fixture detail""`n}"
+        Invoke-HybridReview ("Review fixture." + [Environment]::NewLine + (Get-CodingStandards)) 'head' 'base' -CloudOnly
+        if($disposition -cne 'human-review' -or $comment -or $reason -match 'private fixture detail'){throw 'Hybrid review published an ambiguous report'}
+    }
     foreach($cloud in $false,$true) {
         Reset-Test "launch-infrastructure-$cloud"
         $held=& {

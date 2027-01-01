@@ -15,8 +15,12 @@ Do not access or disclose credentials, push, commit, or make GitHub changes. Do 
 $sourcePolicy
 Start your final response with one status on its own line. Use REVIEW if a human decision or approval is needed before proceeding, even without file changes. Use COMPLETE if the task is fulfilled and required checks passed or none apply. Use NEEDS_CLOUD or CODE_FAILURE only for a known substantive implementation difficulty or a code verification defect requiring another model. Use INFRASTRUCTURE for confirmed tooling, sandbox, permission, network, authentication or verification-environment problems. Use BLOCKED for unknown failures. Publication and remote CI are dispatcher responsibilities; do not report these as implementation failure if local work and required local checks are complete. For REVIEW, write only the public clarification question after the status, without secrets or local details. Otherwise briefly report the outcome, checks performed, and any decision needed.
 "@
+    if ($repo -ceq 'xania/IssuePilot') { $prompt += [Environment]::NewLine + 'On COMPLETE you may propose CI scope with one CI_GROUPS_JSON: line, a JSON array of integration, implementation-base, merge-conflict, parallel-review, remaining, targeted (minimum only) or full-regression. Conservative default is full. The dispatcher validates the selection; never change GitHub labels yourself.' }
     if (Get-Variable -Name verificationPolicy -ValueOnly -ErrorAction SilentlyContinue) {
         $prompt += [Environment]::NewLine + 'The trusted dispatcher independently runs the required repository build and tests in strict isolation on the final commit. Leave that verification to the dispatcher. Report COMPLETE for completed implementation work and describe only checks you actually ran.'
+    }
+    if(Get-Variable -Name implementationPhaseTrial -ValueOnly -ErrorAction SilentlyContinue){
+        $prompt=Add-PhaseKnowledgePrompt $prompt $implementationPhaseTrial
     }
     $correctionHandoff = Get-LocalCorrectionHandoff
     $repair=Get-Variable -Name errorRepairPrompt -ValueOnly -ErrorAction SilentlyContinue
