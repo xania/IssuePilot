@@ -56,12 +56,18 @@ function Write-HybridRecord($Suffix,$Record) {
 }
 function Get-HybridPR { $script:latest }
 function Get-LiveBranchCommit($Repository,$Branch) {
-    if($Repository -cne 'fixture/project' -or $Branch -cne 'main'){throw 'Incorrect direct review target branch'}
-    $script:liveBase
+    if($Repository -cne 'fixture/project'){throw 'Incorrect direct review repository'}
+    if($Branch -ceq 'main'){return $script:liveBase}
+    if($Branch -ceq 'readypilot/issue-36'){return $script:liveHead}
+    throw 'Incorrect direct review target branch'
 }
 function Get-ExactReviewChecks($Sha,$Base,[switch]$ReadOnly) {
     if(!$ReadOnly -or $Sha -cne 'bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb' -or $Base -cne 'cccccccccccccccccccccccccccccccccccccccc'){throw 'Incorrect direct CI snapshot'}
     @{State='pending';Required='pending';All='pending'}
+}
+function Get-ExactReviewRunLinks($Repository,$Sha) {
+    if($Repository -cne 'fixture/project' -or $Sha -cne 'bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb'){throw 'Incorrect direct review evidence lookup'}
+    return 'https://github.com/fixture/project/actions/runs/123/job/456'
 }
 function Invoke-Checked($File,$Arguments) {
     if ($File -eq 'git') {
@@ -78,6 +84,7 @@ function Invoke-Checked($File,$Arguments) {
     throw 'Unexpected mocked operation'
 }
 function Invoke-Codex($Settings,$PromptText,$Sandbox,$OutputFile) {
+    $script:capturedDirectPrompt=$PromptText
     if (@([regex]::Matches($PromptText, [regex]::Escape((Get-CodingStandards)))).Count -ne 1) { throw 'Shared coding standard missing or duplicated in review prompt' }
     if ($Sandbox -ne 'read-only') { throw 'Review sandbox changed' }
     if ($selectedProvider -ne 'Codex') { throw 'Review did not select paid Codex' }
@@ -91,7 +98,9 @@ function Invoke-Codex($Settings,$PromptText,$Sandbox,$OutputFile) {
     if ($script:case -eq 'MISSING') { return }
     [IO.File]::WriteAllText($OutputFile,$script:case)
 }
-$pr = @{number=1;url='https://example.invalid/pr/1';headRefOid='bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb';baseRefName='main';baseRefOid='cccccccccccccccccccccccccccccccccccccccc';state='OPEN'}
+$pr = @{number=1;url='https://example.invalid/pr/1';headRefOid='bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb';baseRefName='main';headRefName='readypilot/issue-36';isCrossRepository=$false;baseRefOid='cccccccccccccccccccccccccccccccccccccccc';state='OPEN'}
+$branch='readypilot/issue-36'
+$script:liveHead=$pr.headRefOid
 $script:latest=$pr.Clone()
 $script:liveBase='cccccccccccccccccccccccccccccccccccccccc'
 $n = 36
@@ -123,6 +132,7 @@ try {
         Invoke-Review
         if ($script:status -ne $c.expected) { throw "Wrong review disposition for $($c.provider) / $($c.response): $script:status" }
         if ($c.provider -eq 'Ollama' -and $c.response -eq 'APPROVED' -and $script:posted -notmatch '^APPROVED') { throw 'Cloud verdict not published' }
+        if($c.response -ceq 'APPROVED' -and ($script:capturedDirectPrompt -notmatch [regex]::Escape('https://github.com/fixture/project/actions/runs/123/job/456') -or $script:capturedDirectPrompt -notmatch 'Exact head: b{40}\. Base: c{40}\.' -or $script:capturedDirectPrompt -notmatch 'CI required checks: pending\. All checks: pending\.')){throw 'Direct worker review completed without exact-head evidence'}
         if ($c.response -in 'MISSING','TIMEOUT','COMPLETE' -and $script:reason -notmatch 'Existing draft') { throw 'Existing draft not preserved in human-review reason' }
     }
     # Independent direct review: optional diagnostics never weaken a blocking verdict.
@@ -151,6 +161,7 @@ try {
     foreach($changed in 'baseRefOid','headRefOid'){
         $script:latest=$pr.Clone()
         $script:latest[$changed]='advanced'
+        if($changed -ceq 'baseRefOid'){$script:liveBase='advanced';$script:liveHead=$pr.headRefOid}else{$script:liveBase=$pr.baseRefOid;$script:liveHead='advanced'}
         $script:case='APPROVED';$script:posted=''
         Invoke-Review
         if($script:status -cne 'agent-review' -or $script:posted -or (Test-CiReviewApproval (Read-CiReviewApproval $key) $script:latest)){
@@ -158,6 +169,7 @@ try {
         }
     }
     $script:latest=$pr.Clone()
+    $script:liveHead=$pr.headRefOid
     $script:liveBase='advanced'
     $script:posted='';Invoke-Review
     if($script:status -cne 'agent-review' -or $script:posted){throw 'Direct review trusted base metadata over the live branch'}

@@ -152,6 +152,7 @@ function Invoke-Codex($Settings,$PromptText,$Sandbox,$OutputFile) {
         throw $e
     }
     if ($Sandbox -eq 'read-only') {
+        if($selectedProvider -eq 'Codex'){$script:capturedPaidPrompt=$PromptText}
         if ($selectedProvider -eq 'Codex' -and $PromptText -notmatch 'BEGIN LOCAL REVIEW|CI required checks:') {throw 'Paid reviewer did not receive review evidence'}
         if($selectedProvider -eq 'Codex' -and $key -like 'ci-evidence-prompt-*'){
             if($PromptText -notmatch [regex]::Escape('https://github.com/fixture/project/actions/runs/123/job/456') -or
@@ -192,7 +193,7 @@ function Reset-Test($Name) {
     $script:runDir=(New-Item -ItemType Directory -Path (Join-Path $root $Name)).FullName
     $script:LogFile=Join-Path $runDir 'run.log'
     $script:cloudFallbackMarker=Join-Path $locks "$key.cloud-fallback"
-    $script:calls=@();$script:saved=$false;$script:disposition='';$script:reason='';$script:comment='';$script:merges=0
+    $script:capturedPaidPrompt='';$script:calls=@();$script:saved=$false;$script:disposition='';$script:reason='';$script:comment='';$script:merges=0
     $script:head='head';$script:prState='OPEN';$script:draft=$true;$script:checks='passed';$script:localVerdict='COMPLETE';$script:paidReview='APPROVED'
     $script:testFailure=$false;$script:fallbackTestFailure=$false;$script:testInfra=$false;$script:stderrFailure=$false;$script:quotaOnce=$false;$script:primaryVerdict='';$script:diagnostic=''
     $script:selectedProvider='Ollama'; $script:AllowCloudFallback=$true
@@ -592,14 +593,28 @@ try {
     & {
         $actual='a'*40
         function Invoke-Checked($File,$Arguments) {
-            if($File -cne 'gh' -or $Arguments[1] -cne "repos/fixture/project/commits/$actual/check-runs?filter=latest&per_page=100"){throw 'Unexpected exact-head lookup'}
-            @(
-                @{head_sha=$actual;details_url='https://github.com/fixture/project/actions/runs/123/job/456'}
-                @{head_sha=('b'*40);details_url='https://github.com/fixture/project/actions/runs/999'}
-                @{head_sha=$actual;details_url='https://github.com/foreign/project/actions/runs/444'}
-                @{head_sha=$actual;details_url='https://example.invalid/actions/runs/555'}
-                @{head_sha=$actual;details_url='https://github.com/fixture/project/actions/runs/123/job/456'}
-            )|ForEach-Object {$_|ConvertTo-Json -Compress}
+            if($File -cne 'gh'){throw 'Unexpected exact-head lookup'}
+            switch -Wildcard ($Arguments[1]) {
+                "repos/fixture/project/commits/$actual/check-runs?filter=latest&per_page=100" {
+                    @(
+                        @{head_sha=$actual;app=15368;suite=11;id=456;details_url='https://github.com/fixture/project/actions/runs/123/job/456'}
+                        @{head_sha=$actual;app=15368;suite=11;id=457;details_url='https://github.com/fixture/project/actions/runs/999'}
+                        @{head_sha=$actual;app=15368;suite=11;id=458;details_url='https://github.com/fixture/project/actions/runs/123/job/459'}
+                        @{head_sha=$actual;app=9;suite=11;id=456;details_url='https://github.com/fixture/project/actions/runs/123'}
+                        @{head_sha=('b'*40);app=15368;suite=11;id=456;details_url='https://github.com/fixture/project/actions/runs/999'}
+                        @{head_sha=$actual;app=15368;suite=11;id=456;details_url='https://github.com/foreign/project/actions/runs/444'}
+                        @{head_sha=$actual;app=15368;suite=11;id=456;details_url='https://example.invalid/actions/runs/555'}
+                        @{head_sha=$actual;app=15368;suite=11;id=456;details_url='https://github.com/fixture/project/actions/runs/123/job/456'}
+                    )|ForEach-Object {$_|ConvertTo-Json -Compress};return
+                }
+                'repos/fixture/project/actions/runs/123' { @{id=123;head_sha=$actual;repository='fixture/project';head_repository='fixture/project';suite=11}|ConvertTo-Json -Compress;return }
+                'repos/fixture/project/actions/runs/999' { @{id=999;head_sha=('b'*40);repository='fixture/project';head_repository='fixture/project';suite=11}|ConvertTo-Json -Compress;return }
+                'repos/fixture/project/actions/runs/123/jobs?per_page=100' {
+                    @{id=456;run_id=123;head_sha=$actual;html_url='https://github.com/fixture/project/actions/runs/123/job/456';check_run_url='https://api.github.com/repos/fixture/project/check-runs/456'}|ConvertTo-Json -Compress
+                    @{id=459;run_id=123;head_sha=$actual;html_url='https://github.com/fixture/project/actions/runs/123/job/459';check_run_url='https://api.github.com/repos/fixture/project/check-runs/459'}|ConvertTo-Json -Compress;return
+                }
+                default {throw 'Unexpected Actions association lookup'}
+            }
         }
         $links=@(Get-ExactReviewRunLinks 'fixture/project' $actual)
         if($links.Count -ne 1 -or $links[0] -cne 'https://github.com/fixture/project/actions/runs/123/job/456'){throw 'Unverified or stale run link accepted'}
@@ -611,7 +626,7 @@ try {
             function Get-ExactReviewRunLinks { return 'https://github.com/fixture/project/actions/runs/123/job/456' }
             Invoke-HybridReview ("Historical issue CI failed. " + (Get-CodingStandards)) 'head' 'base' -CloudOnly:$cloud
         }
-        if($calls.Count -lt 1){throw 'Independent review not invoked'}
+        if($calls.Count -lt 1 -or $merges -ne 1 -or $capturedPaidPrompt -notmatch [regex]::Escape('https://github.com/fixture/project/actions/runs/123/job/456') -or $capturedPaidPrompt -notmatch 'Exact head: head\. Base: base\.' -or $capturedPaidPrompt -notmatch 'CI required checks: passed\. All checks: passed\.'){throw 'Independent review did not complete with exact evidence'}
     }
     Reset-Test 'ci-evidence-stale'
     & {

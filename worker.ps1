@@ -339,9 +339,10 @@ Follow with a concise public Markdown review including evidence, file locations 
             Invoke-HybridReview $text $sha $reviewBase -CloudOnly -DiffBase $mergeBase
             return
         }
-        $checks=Get-ExactReviewChecks $sha $reviewBase -ReadOnly
-        if($checks.State -ceq 'stale'){Requeue-StaleReview $checks.Current $sha $reviewBase;return}
-        $text += [Environment]::NewLine+"Current required checks: $($checks.Required). All checks: $($checks.All). Exact CI evidence: $($checks.State). $($pr.url)/checks"
+        $snapshot=Get-ReviewCiEvidenceSnapshot $sha $reviewBase -ReadOnly
+        if($snapshot.State -ceq 'stale'){Requeue-StaleReview $snapshot.Current $sha $reviewBase;return}
+        $checks=$snapshot.Checks
+        $text += [Environment]::NewLine+$snapshot.Text
         $reviewPhaseTrial=$null
         try{
             $phaseRoot=Join-Path (Split-Path $locks -Parent) 'knowledge-v1'
