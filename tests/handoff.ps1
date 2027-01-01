@@ -48,6 +48,30 @@ try{
     Claim-AgentHandoffs 'error-repair' $sha 44 $id3|Out-Null
     Complete-AgentHandoffs 'blocked'
     if($script:comments[$id3].body -notmatch 'state=blocked'){throw 'Blocked flag missing'}
+    # Local pilot repair transport never fetches/posts detailed GitHub comments.
+    function Assert-Repository($Name){if($Name -cne 'fixture/project'){throw 'Unexpected repository'}}
+    function Write-HybridRecord($Suffix,$Record){$Record|ConvertTo-Json -Depth 8 -Compress|Set-Content -LiteralPath (Join-Path $root "$Suffix.json")}
+    function Read-HybridRecord($Suffix){Get-Content -LiteralPath (Join-Path $root "$Suffix.json") -Raw|ConvertFrom-Json}
+    $base='c'*40;$before=$script:seq
+    $null=Publish-LocalErrorRepair $sha $base 44 'Bounded private repair data'
+    $record=Read-HybridRecord 'error-repair'
+    $current=[pscustomobject]@{number=44;headRefOid=$sha;baseRefOid=$base}
+    if((Get-AgentHandoffRecordDisposition $record 'error-repair' $repo $n $current) -cne 'current'){throw 'Local repair not eligible'}
+    $stale=$current.PSObject.Copy();$stale.baseRefOid='b'*40
+    if((Get-AgentHandoffRecordDisposition $record 'error-repair' $repo $n $stale) -cne 'stale'){throw 'Old base accepted'}
+    $forged=$record.PSObject.Copy();$forged.text='Other task'
+    if((Get-AgentHandoffRecordDisposition $forged 'error-repair' $repo $n $current) -cne 'invalid'){throw 'Unbound local handoff accepted'}
+    $text=Claim-LocalErrorRepair $record $current
+    if($text -notmatch 'Bounded private repair data' -or $script:seq -ne $before -or $script:claimedHandoffs.Count -ne 1){throw 'Local transport leaked or lost repair data'}
+    Complete-AgentHandoffs 'done'
+    if((Read-HybridRecord 'error-repair').state -cne 'done' -or $script:seq -ne $before){throw 'Local repair completion not durable'}
+    $null=Publish-LocalErrorRepair $sha $base 0 'Unpublished candidate repair'
+    $noPr=Read-HybridRecord 'error-repair'
+    if((Get-AgentHandoffRecordDisposition $noPr 'error-repair' $repo $n $null) -cne 'current' -or
+       (Get-AgentHandoffRecordDisposition $noPr 'error-repair' $repo $n $current) -cne 'stale'){throw 'No-PR repair scope broken'}
+    $metrics=@(Get-Content -LiteralPath (Join-Path $runDir 'handoff-context.jsonl') | ForEach-Object {$_|ConvertFrom-Json})
+    if(!@($metrics|Where-Object {$_.transport -eq 'legacy-comment' -and $_.remoteReads -eq 1 -and $_.retrievedBytes -gt $_.selectedBytes}).Count -or
+       !@($metrics|Where-Object {$_.transport -eq 'local-repair' -and $_.remoteReads -eq 0 -and $_.selectedBytes -gt 0}).Count){throw 'Actual handoff context measurement missing'}
     'PASS: one comment per handoff; deterministic pending filter, trusted author, informative SHA, PR scope, ordered claims, recovery, done/blocked flags'
 } finally {
     $temp=[IO.Path]::GetFullPath([IO.Path]::GetTempPath()).TrimEnd([IO.Path]::DirectorySeparatorChar)+[IO.Path]::DirectorySeparatorChar

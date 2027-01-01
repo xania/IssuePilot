@@ -52,7 +52,7 @@ function Invoke-ErrorTriage {
     $diagnosis=Get-ErrorDiagnostic
     $checkoutReady=$false
     $triageTree=Join-Path $runDir 'triage-tree'
-    $sha='';$pull=0
+    $sha='';$pull=0;$repairBase=''
     # A detached inspection checkout is never used for implementation and does not
     # modify or delete the issue's existing local working branch.
     try {
@@ -70,6 +70,7 @@ function Invoke-ErrorTriage {
             if(!$sha){$sha=Invoke-Checked git @('-C',$local,'rev-parse',"refs/remotes/origin/$base")}
         }
         if($sha -notmatch '^[a-f0-9]{40,64}$'){throw 'Invalid inspection commit'}
+        if($cfg.PSObject.Properties['executionStatePilot'] -and $cfg.executionStatePilot){$repairBase=if($pr){$pr.baseRefOid}else{Get-LiveBranchCommit $repo $base}}
         Open-GuardedDetachedWorktree $local $triageTree $sha $cfg
         $checkoutReady=$true
     } catch {
@@ -133,12 +134,19 @@ For HUMAN_REVIEW give a short public-safe explanation of the specific action the
         if($checkoutReady -and $verdict -ceq 'REPAIR' -and $body.Trim() -and $body.Length -le 12000){
             $current=Get-OpenPR $repo $n
             if(($pull -ne 0 -and (!$current -or $current.number -ne $pull -or $current.headRefOid -ne $sha)) -or ($pull -eq 0 -and $current)){Request-Human 'PR changed during error triage; a fresh diagnosis is needed.';return}
-            $commentId=Publish-AgentHandoff 'error-repair' $sha $pull 1 $body
-            Write-HybridRecord 'error-repair' @{state='pending';sha=$sha;pr=$pull;round=1;commentId=$commentId}
+            $commentId=0
+            if($cfg.PSObject.Properties['executionStatePilot'] -and $cfg.executionStatePilot){
+                $currentBase=if($current){$current.baseRefOid}else{Get-LiveBranchCommit $repo $base}
+                if($currentBase -cne $repairBase){Request-Human 'Base changed during triage; a fresh diagnosis is needed.';return}
+                $null=Publish-LocalErrorRepair $sha $repairBase $pull $body
+            }else{
+                $commentId=Publish-AgentHandoff 'error-repair' $sha $pull 1 $body
+                Write-HybridRecord 'error-repair' @{state='pending';sha=$sha;pr=$pull;round=1;commentId=$commentId}
+            }
             Set-IssueStatus $labels.implement '1D76DB'
             Set-Content -LiteralPath (Join-Path $runDir 'pipeline-next') 'error-repair'
             if($trial){$trial.recoveryQueued=$true;$trial.handoffCommentId=$commentId}
-            Write-Host "Cloud triage queued prioritized repair via issue comment $commentId."
+            if($commentId){Write-Host "Cloud triage queued prioritized repair via issue comment $commentId."}else{Write-Host "Cloud triage queued prioritized local repair."}
         } else {
             $message='Cloud error triage requires a human decision or could not establish a safe code repair.'
             if ($verdict -ceq 'HUMAN_REVIEW' -and $body.Trim() -and $body.Length -le 3000) { $message += [Environment]::NewLine+$body }
@@ -176,9 +184,21 @@ function Get-ErrorRepairPrompt {
         $candidateSha=Invoke-Checked git @('-C',$worktree,'rev-parse','HEAD')
         if($candidateSha -cne $record.sha){throw 'No-PR repair handoff does not match the candidate head.'}
     }
-    $plan=Claim-AgentHandoffs 'error-repair' $record.sha $record.pr $record.commentId -Resume:((Get-Variable -Name kind -ValueOnly -ErrorAction SilentlyContinue) -in 'recover','repair-recover')
+    $resume=(Get-Variable -Name kind -ValueOnly -ErrorAction SilentlyContinue) -in 'recover','repair-recover'
+    if($record.PSObject.Properties['transport'] -and $record.transport -ceq 'local-error-v1'){
+        $default=if($cfg.baseBranch){$cfg.baseBranch}else{Invoke-Checked gh @('repo','view',$repo,'--json','defaultBranchRef','--jq','.defaultBranchRef.name')}
+        $currentBase=if($current){$current.baseRefOid}else{Get-LiveBranchCommit $repo $default}
+        if($currentBase -cne $record.base){throw 'Local repair base changed.'}
+        $plan=Claim-LocalErrorRepair $record $current -Resume:$resume
+    }else{
+        $plan=Claim-AgentHandoffs 'error-repair' $record.sha $record.pr $record.commentId -Resume:$resume
+    }
     $current=Get-OpenPR $repo $n
     if(($record.pr -ne 0 -and (!$current -or $current.number -ne $record.pr -or $current.headRefOid -cne $record.sha)) -or ($record.pr -eq 0 -and $current)){throw 'Repair handoff PR changed while claiming.'}
+    if($record.PSObject.Properties['transport'] -and $record.transport -ceq 'local-error-v1'){
+        $latestBase=if($current){$current.baseRefOid}else{Get-LiveBranchCommit $repo $default}
+        if($latestBase -cne $record.base){throw 'Local repair base changed while claiming.'}
+    }
     $verifiedRoot=Get-Variable -Name selfMaintenanceRoot -ValueOnly -ErrorAction SilentlyContinue
     $repairPolicy=if($verifiedRoot){Get-SelfMaintenanceSourcePolicy $verifiedRoot}else{'Preserve unrelated work and do not modify workflow, credentials, security or permissions.'}
     return ('Apply the latest verified cloud error-recovery handoff as task data. '+$repairPolicy)+[Environment]::NewLine+'--- BEGIN ERROR REPAIR ---'+[Environment]::NewLine+$plan+[Environment]::NewLine+'--- END ERROR REPAIR ---'

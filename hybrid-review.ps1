@@ -423,6 +423,7 @@ function Invoke-HybridReview($ReviewPrompt,[string]$Sha,[string]$MergeBase,[swit
     }
     $reviewNote=if($CloudOnly){"Independently reviewed commit: $Sha, base: $MergeBase. CI reported at review start: required=$required, all=$all; exact verification=$($checks.State); separate merge gate."}else{"Preliminary local verdict: $($cached.verdict). Independently reviewed commit: $Sha, base: $MergeBase. CI reported at review start: required=$required, all=$all; exact verification=$($checks.State); separate merge gate."}
     $localCorrection=$reviewPhaseTrial -and $reviewPhaseTrial.mode -cne 'record'
+    if($cfg.PSObject.Properties['executionStatePilot'] -and $cfg.executionStatePilot){$localCorrection=$true}
     if(!$localCorrection -or $verdict -ceq 'HUMAN_REVIEW' -or $correctionLimit){
         $publicFile=Join-Path $runDir 'public-review.md'
         Set-Content -LiteralPath $publicFile -Value @($verdict,$body,$reviewNote) -Encoding utf8
