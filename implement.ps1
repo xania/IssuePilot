@@ -111,7 +111,7 @@ function Find-FollowOnIssues($FinishedItems) {
     foreach ($item in $FinishedItems | Sort-Object Key -Unique) {
         try {
             Invoke-Checked gh @('api',"repos/$($item.Repo)/issues/$($item.Number)") | ConvertFrom-Json
-        } catch { Write-Warning "Could not refresh $($item.Repo)#$($item.Number) directly: $_" }
+        } catch { throw "Could not refresh $($item.Repo)#$($item.Number) directly: $_" }
     }
 }
 function Get-Queue($FinishedItems) {
@@ -132,6 +132,20 @@ function Get-Queue($FinishedItems) {
             $claimed = $active.ContainsKey($key) -or (Test-IssueClaimed $key $locks)
             $kind = if ($active.ContainsKey($key)) { $active[$key].Item.Kind }
                 elseif (!$claimed) { Get-JobKind $item $name }
+                elseif ($DryRun) {
+                    # Report the observable phase of a claimed issue, without
+                    # making it eligible or bypassing its actual claim.
+                    $observed=Get-JobKind $item $name
+                    if($observed){$observed}
+                    else {
+                        $names=@($item.labels|ForEach-Object name)
+                        if($names -contains $labels.inProgress){'in-progress'}
+                        elseif($names -contains $labels.error){'triage'}
+                        elseif($names -contains $labels.review -or $names -contains $labels.changes -or $names -contains $labels.approved){'review'}
+                        elseif($names -contains $labels.implement){'implement'}
+                        elseif($names -contains $labels.human){'human-review'}
+                    }
+                }
             $reason = if ($priority -eq 'conflict') { 'conflicting priority-high and priority-low labels' }
                 elseif ($claimed) { 'already claimed' }
                 elseif (!$kind) { 'workflow state, retry or safety checks prevent scheduling' }
@@ -282,7 +296,16 @@ try {
                     Write-Host "$($item.Kind) $($item.Repo)#$($item.Number) priority=$($item.Priority) | $($item.Title)"
                 }
                 if (!$queue.Count) { Write-Host 'No eligible issues.' }
-            } catch { if (!$Watch) { throw }; Write-Warning "Scan failed: $_" }
+            } catch {
+                if (!$Watch) { throw }
+                Write-Warning "Scan failed: $_"
+                # A stale queue is not authority to dispatch after a failed
+                # refresh. Preserve unique pending requests and retry.
+                Register-IssueRefresh $followOn $queue.ToArray()
+                $queue.Clear()
+                $deferred=$true
+                $scanNotBefore=[datetime]::UtcNow.AddSeconds(2)
+            }
             $nextScan = if ($Watch -or $pause) { [datetime]::UtcNow.AddSeconds($cfg.pollSeconds) } else { [datetime]::MaxValue }
             if ($DryRun) { break }
         }

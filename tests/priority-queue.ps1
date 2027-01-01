@@ -70,7 +70,7 @@ foreach ($expected in @(
     @{Number=9; Priority='high'; Reason='already claimed'}
 )) {
     $candidate = $candidates | Where-Object Number -eq $expected.Number
-    if ($candidate.Priority -ne $expected.Priority -or $candidate.Reason -ne $expected.Reason) {
+    if ($candidate.Priority -ne $expected.Priority -or $candidate.Reason -ne $expected.Reason -or ($expected.Number -eq 9 -and $candidate.Kind -ne 'review')) {
         throw "Missing deferral for issue $($expected.Number)"
     }
 }
@@ -192,8 +192,8 @@ try {
 # Real dispatcher loop with only external issue/model boundaries replaced.
 $fixtureRoot=Join-Path ([IO.Path]::GetTempPath()) ('issuepilot-priority-dispatcher-'+[guid]::NewGuid().ToString('N'))
 $null=New-Item -ItemType Directory $fixtureRoot
-$previousFixture=$env:PRIORITY_DISPATCHER_FIXTURE
-$env:PRIORITY_DISPATCHER_FIXTURE=$fixtureRoot
+
+
 try {
     $fixtureScripts=(New-Item -ItemType Directory "$fixtureRoot/scripts").FullName
     Copy-Item "$PSScriptRoot/../*.ps1","$PSScriptRoot/../coding-standards.json" $fixtureScripts
@@ -201,20 +201,26 @@ try {
     $commonText=Get-Content -LiteralPath $commonFile -Raw
     $appData='([Environment]::GetFolderPath(''LocalApplicationData''))'
     if(!$commonText.Contains($appData)){throw 'Unable to isolate fixture locks'}
-    $commonText.Replace($appData,'(Join-Path $env:PRIORITY_DISPATCHER_FIXTURE appdata)')|Set-Content -LiteralPath $commonFile
+    $commonText.Replace($appData,'(Join-Path (Split-Path -Parent $PSScriptRoot) appdata)')|Set-Content -LiteralPath $commonFile
     @'
 function Assert-LocalSandboxReady { param([switch]$IncludeCodex) }
 function Get-BlockingUsagePause {
-    $dir=$env:PRIORITY_DISPATCHER_FIXTURE
+    $dir=(Split-Path -Parent $PSScriptRoot)
     if((Test-Path (Join-Path $dir 'quota-fixture')) -and !(Test-Path (Join-Path $dir 'quota-resumed'))){
         return @{resumeAt=[DateTimeOffset]::UtcNow.ToUnixTimeSeconds()+60;probe=$false}
     }
     return $null
 }
 function Start-Sleep([int]$Milliseconds) {
-    $dir=$env:PRIORITY_DISPATCHER_FIXTURE
+    $dir=(Split-Path -Parent $PSScriptRoot)
     if((Test-Path (Join-Path $dir 'quota-fixture')) -and !(Test-Path (Join-Path $dir 'quota-resumed'))){
         'yes'|Set-Content -LiteralPath (Join-Path $dir 'quota-resumed')
+    }
+    if(Test-Path (Join-Path $dir 'scan-failure')){
+        $started=@(Get-Content -LiteralPath (Join-Path $dir 'started-order') -ErrorAction SilentlyContinue)
+        if((Test-Path (Join-Path $dir 'scan-failed')) -and !(Test-Path (Join-Path $dir 'scan-recovered')) -and $started.Count -gt 1){throw 'Work started from stale queue before successful refresh'}
+        if((Test-Path (Join-Path $dir 'done-2')) -and (Test-Path (Join-Path $dir 'done-3')) -and $active.Count -eq 0){throw 'Fixture scan completed'}
+        if([datetime]::UtcNow -gt [datetime]::Parse((Get-Content -LiteralPath (Join-Path $dir 'scan-failure')))){throw 'Fixture scan exceeded bounded wait'}
     }
     if(Test-Path (Join-Path $dir 'watch-deferral')){
         $started=@(Get-Content -LiteralPath (Join-Path $dir 'started-order') -ErrorAction SilentlyContinue)
@@ -228,7 +234,7 @@ function Read-UsagePause { return $null }
 function Test-Blocked { return $false }
 function Get-JobKind($Item,$Name) { if($Item.state -eq 'open'){return $Item.fixtureKind} }
 function Get-PriorityFixtureIssue([int]$Number,[switch]$Direct) {
-    $dir=$env:PRIORITY_DISPATCHER_FIXTURE
+    $dir=(Split-Path -Parent $PSScriptRoot)
     $phase=if($Number -in 4,5,7){'cloud-review'}elseif($Number -eq 6){'review'}else{'implement'}
     # Search intentionally lags the directly observed owner promotion.
     $label=if($Number -in 1,4 -or ($Direct -and $Number -eq 3 -and (Test-Path (Join-Path $dir 'promoted'))) -or ($Direct -and $Number -eq 7 -and (Test-Path (Join-Path $dir 'quota-resumed')))){'priority-high'}elseif($Number -in 3,7){'priority-low'}else{'normal'}
@@ -239,7 +245,15 @@ function Invoke-Checked([string]$File,[string[]]$Arguments) {
     if($File -ne 'gh'){throw 'Unexpected fixture external command'}
     if($Arguments[1] -match '^repos/fixture/project/issues/(\d+)$'){return (Get-PriorityFixtureIssue ([int]$Matches[1]) -Direct | ConvertTo-Json -Depth 5 -Compress)}
     if($Arguments -contains 'search/issues'){
-        $numbers=if(Test-Path (Join-Path $env:PRIORITY_DISPATCHER_FIXTURE 'dryrun')){4,5}elseif(Test-Path (Join-Path $env:PRIORITY_DISPATCHER_FIXTURE 'watch-deferral')){1,6}elseif(Test-Path (Join-Path $env:PRIORITY_DISPATCHER_FIXTURE 'quota-fixture')){5,7}else{1,2,3}
+        $dir=Split-Path -Parent $PSScriptRoot
+        if((Test-Path (Join-Path $dir 'scan-failure')) -and (Test-Path (Join-Path $dir 'promoted'))){
+            if(!(Test-Path (Join-Path $dir 'scan-failed'))){
+                'yes'|Set-Content -LiteralPath (Join-Path $dir 'scan-failed')
+                throw 'Fixture transient scan failure'
+            }
+            'yes'|Set-Content -LiteralPath (Join-Path $dir 'scan-recovered')
+        }
+        $numbers=if(Test-Path (Join-Path (Split-Path -Parent $PSScriptRoot) 'dryrun')){4,5}elseif(Test-Path (Join-Path (Split-Path -Parent $PSScriptRoot) 'watch-deferral')){1,6}elseif(Test-Path (Join-Path (Split-Path -Parent $PSScriptRoot) 'quota-fixture')){5,7}else{1,2,3}
         $items=@($numbers|ForEach-Object {Get-PriorityFixtureIssue $_}|Where-Object state -eq 'open')
         return (ConvertTo-Json -InputObject @(@{items=$items;incomplete_results=$false;total_count=$items.Count}) -Depth 6 -Compress)
     }
@@ -249,7 +263,7 @@ function Invoke-Checked([string]$File,[string[]]$Arguments) {
     # The worker fixture emulates successful completion and owner promotion.
     @'
 param($ConfigPath,$Repo,$Number,$Checkout,$RunDir)
-$dir=$env:PRIORITY_DISPATCHER_FIXTURE
+$dir=(Split-Path -Parent $PSScriptRoot)
 $null=New-Item -ItemType Directory $RunDir -Force
 $slot=$null
 try {
@@ -284,6 +298,14 @@ try {
     & "$fixtureScripts/implement.ps1" -Repo fixture/project -ConfigPath "$fixtureRoot/config.json" -Mode Implement
     if(((Get-Content -LiteralPath "$fixtureRoot/started-order") -join ',') -cne '1,3,2'){throw 'Dispatcher did not refresh and prioritize newly promoted waiting issue'}
     Remove-Item -LiteralPath "$fixtureRoot/started-order","$fixtureRoot/promoted","$fixtureRoot/done-1","$fixtureRoot/done-2","$fixtureRoot/done-3"
+    [datetime]::UtcNow.AddSeconds(35).ToString('o')|Set-Content -LiteralPath "$fixtureRoot/scan-failure"
+    $config.pollSeconds=60;$config|ConvertTo-Json -Depth 8|Set-Content -LiteralPath "$fixtureRoot/config.json"
+    try {
+        & "$fixtureScripts/implement.ps1" -Repo fixture/project -ConfigPath "$fixtureRoot/config.json" -Mode Pipeline -Watch
+        throw 'Scan fixture exited without expected completion sentinel'
+    } catch {if($_.Exception.Message -ne 'Fixture scan completed'){throw}}
+    if(!(Test-Path -LiteralPath "$fixtureRoot/scan-failed") -or !(Test-Path -LiteralPath "$fixtureRoot/scan-recovered") -or ((Get-Content -LiteralPath "$fixtureRoot/started-order") -join ',') -cne '1,3,2'){throw 'Failed refresh allowed normal issue ahead of promoted high-priority issue'}
+    Remove-Item -LiteralPath "$fixtureRoot/started-order","$fixtureRoot/promoted","$fixtureRoot/done-1","$fixtureRoot/done-2","$fixtureRoot/done-3","$fixtureRoot/scan-failure","$fixtureRoot/scan-failed","$fixtureRoot/scan-recovered"
     'yes'|Set-Content -LiteralPath "$fixtureRoot/simulate-deferral"
     & "$fixtureScripts/implement.ps1" -Repo fixture/project -ConfigPath "$fixtureRoot/config.json" -Mode Implement
     if(((Get-Content -LiteralPath "$fixtureRoot/started-order") -join ',') -cne '1,3,2'){throw 'Ordinary unchanged deferral was immediately scheduled again'}
@@ -308,6 +330,6 @@ try {
     if($requests.Count -ne 2 -or $requests['one'].Number -ne 200){throw 'Refresh bookkeeping grows with repeated observations or loses latest candidate'}
     'PASS: real dispatcher partial shared slot, direct promotion, watch deferral, quota recovery and bounded refresh bookkeeping'
 }finally{
-    $env:PRIORITY_DISPATCHER_FIXTURE=$previousFixture
+
     if((Resolve-Path -LiteralPath $fixtureRoot).Path -eq $fixtureRoot -and $fixtureRoot.StartsWith((Join-Path ([IO.Path]::GetTempPath()) 'issuepilot-priority-dispatcher-'))){Remove-Item -LiteralPath $fixtureRoot -Recurse -Force}
 }
