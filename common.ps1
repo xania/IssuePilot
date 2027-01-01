@@ -248,6 +248,18 @@ function Test-JobCapacity([string]$Kind,[string[]]$ActiveKinds,[string]$Provider
     if ($Provider -eq 'Ollama') { return $nonTriage -lt 1 }
     return $nonTriage -lt $MaxAgents
 }
+function Test-IssueClaimed([string]$Key,[string]$LockDirectory) {
+    try {
+        $handle = [IO.File]::Open((Join-Path $LockDirectory "$Key.lock"),'Open','Read','ReadWrite')
+        $handle.Dispose()
+        return $false
+    } catch [IO.FileNotFoundException] {
+        return $false
+    } catch [IO.IOException] {
+        if (($_.Exception.HResult -band 0xffff) -in 11,32,33) { return $true }
+        throw
+    }
+}
 function Enter-Lock($Key) {
     try { return [IO.File]::Open((Join-Path $locks "$Key.lock"),'OpenOrCreate','ReadWrite','None') }
     catch [IO.IOException] {
@@ -472,9 +484,40 @@ function Test-CiReviewApproval($Record,$Pull) {
     return ($Record -and $Pull -and $Pull.state -ceq 'OPEN' -and $Record.pr -eq $Pull.number -and
         $Record.url -ceq $Pull.url -and $Record.sha -ceq $Pull.headRefOid -and $Record.base -ceq $Pull.baseRefOid)
 }
-function Get-JobPriority([string]$Kind,[string[]]$IssueLabels=@()) {
-    if ($Kind -eq 'implement' -and 'priority-low' -in $IssueLabels -and ('verification-warning' -in $IssueLabels -or 'review-followup' -in $IssueLabels)) { return 2 }
+function Get-IssuePriority([string[]]$IssueLabels) {
+    $normalized = @($IssueLabels | ForEach-Object { ([string]$_).Trim().ToLowerInvariant() })
+    $high = 'priority-high' -cin $normalized
+    $low = 'priority-low' -cin $normalized
+    if ($high -and $low) { return 'conflict' }
+    if ($high) { return 'high' }
+    if ($low) { return 'low' }
+    return 'normal'
+}
+function Get-PhaseRank([string]$Kind) {
     switch ($Kind) { 'triage' { return -3 }; 'repair' { return -2 }; 'repair-recover' { return -2 }; 'merge-conflict' { return -1.5 }; 'cloud-review' {return -1}; 'ci-gate' {return -0.5}; 'review' {return 0}; default { return 1 } }
+}
+function Sort-IssueQueue($Candidates) {
+    $Candidates | Sort-Object @{Expression={@('high','normal','low').IndexOf($_.Priority)}},
+        @{Expression={Get-PhaseRank $_.Kind}},Created,@{Expression={$_.Repo.ToLowerInvariant()}},Number
+}
+function Test-JobUsesPaidModel([string]$Kind,[string]$Provider) {
+    return ($Kind -notin 'ci-gate','closed' -and ($Provider -eq 'Codex' -or $Kind -in 'triage','review','cloud-review'))
+}
+function Get-StartDeferral($Candidate,$ActiveItems,[string]$Provider,[int]$MaxAgents,[int]$MaxTriageAgents,
+    [bool]$QuotaPaused,[bool]$HigherPriorityWaiting,[bool]$AllowCloudFallback=$false) {
+    $paid = Test-JobUsesPaidModel $Candidate.Kind $Provider
+    if ($QuotaPaused -and $Provider -eq 'Codex' -and $paid) { return 'Codex quota paused' }
+    $activeKinds = @($ActiveItems | ForEach-Object Kind)
+    if (!(Test-JobCapacity $Candidate.Kind $activeKinds $Provider $MaxAgents $MaxTriageAgents)) { return 'capacity occupied' }
+    # Let diagnosis produce a repair before implementation at the same priority.
+    if (!$QuotaPaused -and $Candidate.Kind -in 'implement','recover','merge-conflict' -and
+        @($ActiveItems | Where-Object { $_.Kind -eq 'triage' -and $_.Priority -eq $Candidate.Priority }).Count) {
+        return 'same-priority diagnosis active'
+    }
+    $mayFallback = $AllowCloudFallback -and $Candidate.Kind -in 'implement','recover'
+    if ($Candidate.Priority -eq 'low' -and $HigherPriorityWaiting -and ($paid -or $mayFallback)) {
+        return 'higher-priority work waiting for capacity'
+    }
 }
 function Test-JobMode([string] $Kind,[string] $Mode) {
     if ($Kind -eq 'ci-gate') { return $Mode -in 'Pipeline','Review','All' -and [bool](Get-Variable -Name AllowAutoMerge -ValueOnly -ErrorAction SilentlyContinue) }

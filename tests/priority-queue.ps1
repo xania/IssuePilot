@@ -1,0 +1,109 @@
+$ErrorActionPreference = 'Stop'
+Set-StrictMode -Version Latest
+
+# Load scheduling functions without starting a dispatcher or loading live config.
+$sources = @{
+    'common.ps1' = @('Assert-Repository','Get-Key','Get-IssuePriority','Get-PhaseRank','Sort-IssueQueue',
+        'Test-JobMode','Test-ImplementationKind','Test-CloudTriageKind','Test-JobCapacity',
+        'Test-JobUsesPaidModel','Get-StartDeferral')
+    'implement.ps1' = @('Find-FollowOnIssues','Get-Queue')
+}
+foreach ($source in $sources.Keys) {
+    $ast = [Management.Automation.Language.Parser]::ParseFile("$PSScriptRoot/../$source",[ref]$null,[ref]$null)
+    foreach ($name in $sources[$source]) {
+        $definition = $ast.Find({param($node) $node -is [Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -eq $name},$true)
+        . ([scriptblock]::Create($definition.Extent.Text))
+    }
+}
+
+function New-Issue([string]$Repository,[int]$Number,[string]$Kind,[string[]]$Labels=@(),[int]$Day=1) {
+    [pscustomobject]@{
+        repository_url="https://api.github.com/repos/$Repository"; number=$Number; title="Fixture $Number"
+        labels=@($Labels | ForEach-Object { [pscustomobject]@{name=$_} })
+        created_at=[datetime]::new(2026,1,$Day); fixtureKind=$Kind
+    }
+}
+$issues = @(
+    New-Issue 'fixture/alpha' 12 'review'
+    New-Issue 'fixture/alpha' 4 'implement'
+    New-Issue 'fixture/beta' 2 'review' @(' PRIORITY-HIGH ','priority-high')
+    New-Issue 'fixture/beta' 8 'implement' @('priority-high')
+    New-Issue 'fixture/beta' 3 'triage' @('priority-low','verification-warning')
+    New-Issue 'fixture/alpha' 5 'repair' @('review-followup','priority-low')
+    New-Issue 'fixture/alpha' 6 'triage' @('priority-high')
+    New-Issue 'fixture/beta' 7 'recover' @('priority-low','priority-high')
+    New-Issue 'fixture/alpha' 9 'review' @('priority-high')
+    New-Issue 'fixture/alpha' 10 'review'
+    New-Issue 'fixture/alpha' 11 'review' @() 2
+    New-Issue 'fixture/beta' 13 'review'
+    New-Issue 'fixture/alpha' 14 'recover'
+    New-Issue 'fixture/beta' 15 'merge-conflict'
+    New-Issue 'outside/project' 1 'implement' @('priority-high')
+)
+function Find-Issues { $issues + $issues[0] }
+function Get-JobKind($Item,$Name) { $Item.fixtureKind }
+function Test-Blocked($Item,$Name) { return $Item.number -eq 6 }
+function Test-IssueClaimed($Key,$LockDirectory) { return $Key -eq 'fixture!alpha!9' }
+function Invoke-Checked($File,$Arguments) {
+    if ($File -ne 'gh' -or ($Arguments -join ' ') -ne 'api repos/fixture/beta/issues/8') { throw 'Unexpected lookup' }
+    New-Issue 'fixture/beta' 8 'review' @('priority-high') | ConvertTo-Json -Depth 4
+}
+
+$DryRun = $true
+$Mode = 'Pipeline'
+$AllowErrorTriage = $true
+$Repo = ''
+$cfg = @{owners=@('fixture')}
+$locks = 'unused'
+$active = @{}
+$candidates = @(Get-Queue)
+$ordered = @(Sort-IssueQueue @($candidates | Where-Object { !$_.Reason }))
+if (($ordered.Number -join ',') -ne '2,8,15,10,12,13,11,4,14,3,5') { throw "Wrong cross-repository order: $($ordered.Number -join ',')" }
+$finished = $ordered | Where-Object Number -eq 8
+$fresh = Get-Queue @($finished) | Where-Object Number -eq 8
+if ($fresh.Kind -ne 'review' -or $fresh.Priority -ne 'high') { throw 'Search lag overrode the fresh follow-on phase' }
+foreach ($expected in @(
+    @{Number=6; Priority='high'; Reason='open dependencies'},
+    @{Number=7; Priority='conflict'; Reason='conflicting priority-high and priority-low labels'},
+    @{Number=9; Priority='high'; Reason='already claimed'}
+)) {
+    $candidate = $candidates | Where-Object Number -eq $expected.Number
+    if ($candidate.Priority -ne $expected.Priority -or $candidate.Reason -ne $expected.Reason) {
+        throw "Missing deferral for issue $($expected.Number)"
+    }
+}
+$Repo = 'fixture/alpha'
+$scoped = @(Sort-IssueQueue @(Get-Queue | Where-Object { !$_.Reason }))
+if (($scoped.Number -join ',') -ne '10,12,11,4,14,5') { throw 'Wrong single-repository order' }
+$Repo = ''
+$Mode = 'Review'
+$reviews = @(Sort-IssueQueue @(Get-Queue | Where-Object { !$_.Reason }))
+if (($reviews.Number -join ',') -ne '2,10,12,13,11') { throw 'Review mode admitted other phases' }
+
+$high = $ordered | Where-Object Number -eq 8
+$normal = $ordered | Where-Object Number -eq 10
+$low = $ordered | Where-Object Number -eq 3
+$working = @([pscustomobject]@{Kind='implement';Priority='normal'})
+if ((Get-StartDeferral $high $working Codex 2 1 $false $false) -ne 'capacity occupied' -or
+    (Get-StartDeferral $normal $working Codex 2 1 $false $true) -or
+    (Get-StartDeferral $low $working Codex 2 1 $false $true) -ne 'higher-priority work waiting for capacity' -or
+    (Get-StartDeferral $high @() Codex 2 1 $false $false)) {
+    throw 'Unavailable high-priority work should defer low paid work while leaving compatible normal slots usable'
+}
+$triage = @([pscustomobject]@{Kind='triage';Priority='normal'})
+if ((Get-StartDeferral $high $triage Codex 2 1 $false $false) -or
+    (Get-StartDeferral ($ordered | Where-Object Number -eq 4) $triage Codex 2 1 $false $false) -ne 'same-priority diagnosis active') {
+    throw 'Diagnosis delayed higher-priority work or lost its existing preference at equal priority'
+}
+$gate = [pscustomobject]@{Kind='ci-gate';Priority='low'}
+$localFollowup = [pscustomobject]@{Kind='implement';Priority='low'}
+if ((Get-StartDeferral $localFollowup @() Ollama 1 1 $false $true) -or
+    (Get-StartDeferral $localFollowup @() Ollama 1 1 $false $true $true) -ne 'higher-priority work waiting for capacity') {
+    throw 'Low-priority local work should wait only if it can use paid fallback'
+}
+if ((Get-StartDeferral $high @() Codex 2 1 $true $false) -ne 'Codex quota paused' -or
+    (Get-StartDeferral $gate @() Codex 2 1 $true $true) -or
+    (Get-StartDeferral $high @() Ollama 1 1 $true $false)) {
+    throw 'Quota deferral affected model-free maintenance or local work'
+}
+'PASS: issue priority across scopes and phases, scheduler gates, capacity and quota deferrals'
