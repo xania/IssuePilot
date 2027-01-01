@@ -23,7 +23,7 @@ function Read-FixturePR($Id) {
 if ($args[0] -eq 'api') {
     if($args[1] -cmatch '^repos/fixture/project/commits/([a-f0-9]{40})/(check-runs|status)\?'){
         $sha=$Matches[1];$endpoint=$Matches[2]
-        if($endpoint -eq 'check-runs'){@{name='tests';head_sha=$sha;status='completed';conclusion='success'}|ConvertTo-Json -Compress}
+        if($endpoint -eq 'check-runs'){@{name='tests';head_sha=$sha;status='completed';conclusion='success';id=456;details_url='https://github.com/fixture/project/actions/runs/123/job/456';suite=11;app=15368}|ConvertTo-Json -Compress}
         else {@{sha=$sha;statuses=@()}|ConvertTo-Json -Compress}
         exit 0
     }
