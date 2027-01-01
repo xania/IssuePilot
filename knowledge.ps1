@@ -147,20 +147,30 @@ function Get-KnowledgeUsage([string]$AgentOutputFile) {
     if((Get-Item -LiteralPath $path).Length -gt 134217728){return $null}
     $starts=0;$completions=0
     foreach($line in [IO.File]::ReadLines($path)){
-        if($line -match '"type"\s*:\s*"turn.started"'){$starts++}
-        if($line -match '"type"\s*:\s*"(turn.failed|error)"'){$totals.complete=$false}
-        if($line -notmatch '"type"\s*:\s*"turn.completed"'){continue}
-        $completions++
+        if([string]::IsNullOrWhiteSpace($line)){continue}
         try {
-            $e=$line|ConvertFrom-Json -ErrorAction Stop
-            if($e.type -cne 'turn.completed' -or !$e.usage){$totals.complete=$false;continue}
-            $u=$e.usage
-            if(@($u.input_tokens,$u.cached_input_tokens,$u.output_tokens|Where-Object {$_ -notmatch '^[0-9]+$'}).Count){$totals.complete=$false;continue}
-            $inputCount=[long]$u.input_tokens
-            $cachedCount=[long]$u.cached_input_tokens
-            $outputCount=[long]$u.output_tokens
-            if($cachedCount -gt $inputCount){$totals.complete=$false;continue}
-            $totals.input += $inputCount;$totals.cached += $cachedCount;$totals.output += $outputCount;$totals.turns++
+            $e=$line|ConvertFrom-Json -AsHashtable -NoEnumerate -ErrorAction Stop
+            if($e -isnot [System.Collections.IDictionary] -or $e.type -isnot [string]){$totals.complete=$false;continue}
+            # Item diagnostics and command output can contain their own error
+            # and turn-like fields. Only the model event envelope is evidence.
+            switch -CaseSensitive ($e.type){
+                'turn.started' {$starts++}
+                'turn.failed' {$totals.complete=$false}
+                'error' {$totals.complete=$false}
+                'turn.completed' {
+                    $completions++
+                    $u=$e.usage
+                    if($u -isnot [System.Collections.IDictionary] -or @($u.input_tokens,$u.cached_input_tokens,$u.output_tokens|Where-Object {
+                        ($_ -isnot [int] -and $_ -isnot [long]) -or $_ -lt 0
+                    }).Count){$totals.complete=$false;continue}
+                    $inputCount=[long]$u.input_tokens
+                    $cachedCount=[long]$u.cached_input_tokens
+                    $outputCount=[long]$u.output_tokens
+                    if($cachedCount -gt $inputCount -or $inputCount -gt [long]::MaxValue-$totals.input -or
+                        $cachedCount -gt [long]::MaxValue-$totals.cached -or $outputCount -gt [long]::MaxValue-$totals.output){$totals.complete=$false;continue}
+                    $totals.input += $inputCount;$totals.cached += $cachedCount;$totals.output += $outputCount;$totals.turns++
+                }
+            }
         } catch {$totals.complete=$false}
     }
     if($starts -gt $completions -or (Test-Path -LiteralPath "$path.incomplete")){$totals.complete=$false}
