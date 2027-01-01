@@ -227,7 +227,7 @@ function Invoke-HybridAutoMerge([string]$Sha,[string]$BaseSha,[switch]$Wait) {
         return
     }
     $strictPolicy=Get-Variable -Name strictVerificationPolicy -ValueOnly -ErrorAction SilentlyContinue
-    if($strictPolicy -and !(Test-StrictVerificationRecord (Read-HybridRecord "strict-verification-$Sha") $strictPolicy $Sha $BaseSha -Passed)){
+    if($strictPolicy -and !(Test-StrictVerificationRecord (Read-StrictVerificationRecord $Sha) $strictPolicy $Sha $BaseSha -Passed)){
         Request-Human 'Automatic merge withheld: exact independent strict MXC verification evidence is missing or invalid.'
         return
     }

@@ -345,7 +345,7 @@ function Invoke-Review {
             $proof=Invoke-StrictVerificationPhase $strictVerificationPolicy $reviewTree $sha $reviewBase
             if(!(Test-StrictVerificationRecord $proof $strictVerificationPolicy $sha $reviewBase -Passed)){
                 $retainCheckout=$true
-                $reason=if($proof.PSObject.Properties['reason'] -and $proof.reason -cin 'authorization','preflight','fixture','candidate-changed','test-failed','timeout'){$proof.reason}else{'invalid-evidence'}
+                $reason=if($proof.PSObject.Properties['reason'] -and $proof.reason -cin 'authorization','preflight','fixture','candidate-changed','test-failed','timeout','output-limit'){$proof.reason}else{'invalid-evidence'}
                 $exitNote=if($proof.PSObject.Properties['processExitCode'] -and $null -ne $proof.processExitCode -and $proof.processExitCode -is [int]){" Process exit: $($proof.processExitCode)."}else{''}
                 Request-Human "Independent strict MXC verification stopped at $reason for PR $($pr.number).$exitNote Candidate preserved; same failed fixture inputs will not be repeated."
                 return
