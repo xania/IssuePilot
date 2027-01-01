@@ -240,7 +240,7 @@ try {
         'acquired'|Set-Content -LiteralPath (Join-Path $RunDir 'workflow-slot-acquired')
     }
     $Number|Add-Content -LiteralPath (Join-Path $dir 'started-order')
-    if($Number -eq 1){'high'|Set-Content -LiteralPath (Join-Path $dir 'promoted')}
+    if($Number -eq 1){'high'|Set-Content -LiteralPath (Join-Path $dir 'promoted');if(Test-Path (Join-Path $dir 'simulate-deferral')){return}}
     if($slot){Start-Sleep -Milliseconds 400}
     'done'|Set-Content -LiteralPath (Join-Path $dir "done-$Number")
 }finally{if($slot){$slot.Dispose()}}
@@ -263,6 +263,10 @@ try {
     }finally{$slot1.Dispose();$slot2.Dispose();Remove-Item -LiteralPath "$fixtureRoot/dryrun"}
     & "$fixtureScripts/implement.ps1" -Repo fixture/project -ConfigPath "$fixtureRoot/config.json" -Mode Implement
     if(((Get-Content -LiteralPath "$fixtureRoot/started-order") -join ',') -cne '1,3,2'){throw 'Dispatcher did not refresh and prioritize newly promoted waiting issue'}
+    Remove-Item -LiteralPath "$fixtureRoot/started-order","$fixtureRoot/promoted","$fixtureRoot/done-1","$fixtureRoot/done-2","$fixtureRoot/done-3"
+    'yes'|Set-Content -LiteralPath "$fixtureRoot/simulate-deferral"
+    & "$fixtureScripts/implement.ps1" -Repo fixture/project -ConfigPath "$fixtureRoot/config.json" -Mode Implement
+    if(((Get-Content -LiteralPath "$fixtureRoot/started-order") -join ',') -cne '1,3,2'){throw 'Ordinary unchanged deferral was immediately scheduled again'}
     'PASS: real dispatcher partial shared slot dry run and direct refresh of promoted queued issue'
 }finally{
     $env:PRIORITY_DISPATCHER_FIXTURE=$previousFixture

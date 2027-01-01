@@ -144,6 +144,7 @@ $scanNotBefore = [datetime]::MinValue
 $refresh = [datetime]::MinValue
 $deferred = $false
 $followOn = @()
+$settledThisRun=@{}
 $lastPause = $null
 $interactive = !$DryRun -and ![Console]::IsInputRedirected -and ![Console]::IsOutputRedirected
 if ($interactive) {
@@ -167,12 +168,13 @@ try {
         foreach ($id in @($active.Keys)) {
             $entry = $active[$id]
             if ($entry.Job.State -in 'Running','NotStarted') { continue }
+            $reconsider=$false
             try {
                 Receive-Job $entry.Job -ErrorAction Stop | Out-Host
                 if ($entry.Job.State -ne 'Completed') { throw $entry.Job.State }
                 if (Test-Path -LiteralPath (Join-Path $entry.Dir 'paused')) {
                     $deferred = $true
-                    $followOn += $entry.Item
+                    $followOn += $entry.Item; $reconsider=$true
                 }
                 else {
                     $completed++
@@ -180,7 +182,7 @@ try {
                         $next = Get-Content -LiteralPath (Join-Path $entry.Dir 'pipeline-next') -TotalCount 1
                         if ($next -eq 'rescan' -or $Mode -eq 'Pipeline' -or ($Mode -in 'Implement','All' -and $next -in 'error-repair','error-triage') -or ($Mode -in 'Review','All' -and $next -in 'cloud-review','review','ci-gate')) {
                             $deferred = $true
-                            $followOn += $entry.Item
+                            $followOn += $entry.Item; $reconsider=$true
                         }
                     }
                 }
@@ -188,8 +190,11 @@ try {
                 $failed++; Write-Warning "$id failed: $_"
                 if ($allowErrorTriage -and (Test-Path -LiteralPath (Join-Path $entry.Dir 'pipeline-next')) -and (Get-Content -LiteralPath (Join-Path $entry.Dir 'pipeline-next') -TotalCount 1) -eq 'error-triage') {
                     $deferred = $true
-                    $followOn += $entry.Item
+                    $followOn += $entry.Item; $reconsider=$true
                 }
+            }
+            if(!$Watch -and !$reconsider){
+                $settledThisRun[$entry.Item.Key]=$entry.Item
             }
             Remove-Job $entry.Job
             $active.Remove($id)
@@ -217,7 +222,10 @@ try {
             try {
                 $candidates = @(Get-Queue $followOn)
                 if (!$pause) { $followOn = @() }
-                $items = @(Sort-IssueQueue @($candidates | Where-Object { !$_.Reason }))
+                $items = @(Sort-IssueQueue @($candidates | Where-Object {
+                    !$_.Reason -and ($Watch -or !$settledThisRun.ContainsKey($_.Key) -or
+                        $settledThisRun[$_.Key].Kind -cne $_.Kind -or $settledThisRun[$_.Key].Priority -cne $_.Priority)
+                }))
                 $previewPause = if ($DryRun) { Test-UsagePause (Read-UsagePause) }
                 $deferred = $pauseAllModelWork
                 $queue.Clear()
