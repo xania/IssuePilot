@@ -291,7 +291,14 @@ function New-PhaseKnowledgeTrial([string]$Root,$Config,[string]$Repository,[int]
     }
     # Mandatory same-issue finding identity is not part of the optional retrieval experiment.
     if($mode -ceq 'record'){$prior=$null}
-    $candidates=@(foreach($p in @($Paths|Sort-Object -CaseSensitive -Unique|Select-Object -First 8)){
+    # Facts embedded in exact handovers retain their own ID and feedback.
+    # Do not silently reintroduce retired facts inside an unscored summary.
+    $candidates=@(if($prior){
+        foreach($o in @($prior.observations)){
+            if($o.environment -ceq $environment -and !(Get-KnowledgeUsefulness $Root $o.id).disabled){$o}
+        }
+    }
+    foreach($p in @($Paths|Sort-Object -CaseSensitive -Unique|Select-Object -First 8)){
         try{Find-PhaseRecords $Root $Repository $environment $p $Head $ResolveBlob}catch{}
     })
     # Exact predecessor is a separate compact candidate; prior observations
@@ -302,12 +309,8 @@ function New-PhaseKnowledgeTrial([string]$Root,$Config,[string]$Repository,[int]
     $selected=@(if($reviewBriefId){$reviewBriefId})
     $hints=@()
     if($mode -ceq 'retrieve'){
-        if($prior -and (Get-KnowledgeScore $Root $prior.id) -gt -3){
+        if($prior){
             $summary=@{id=$prior.id;phase=$prior.phase;sourceHead=$prior.head;sourceBase=$prior.base;verification=$prior.verification;paths=@($prior.paths|Select-Object -First 6);observations=@();findings=@()}
-            foreach($o in @($prior.observations)){
-                $summary.observations+=@(@{context=$o.context;approach=$o.approach;outcome=$o.outcome;alternative=$o.alternative;paths=@($o.paths|ForEach-Object {$_.path})})
-                if((ConvertTo-Json -InputObject $summary -Depth 7 -Compress).Length -gt 2200){$summary.observations=@($summary.observations|Select-Object -First ($summary.observations.Count-1));break}
-            }
             if($prior.agentSummary -and !($Phase -ceq 'review' -and $reviewBrief)){
                 $summary.agentSummary=$prior.agentSummary
                 if((ConvertTo-Json -InputObject $summary -Depth 7 -Compress).Length -gt 2450){$summary.Remove('agentSummary')}
@@ -500,8 +503,8 @@ function Find-PhaseRecords([string]$Root,[string]$Repository,[string]$Environmen
                 if($Head -cmatch '^[a-f0-9]{40,64}$'){Write-KnowledgeJsonOnce (Join-Path (Join-Path (Join-Path $Root 'stale') $r.id) "$Head.json") @{id=$r.id;head=$Head;reason='dependency-changed'}}
                 continue
             }
-            $score=Get-KnowledgeScore $Root $r.id
-            if($score -gt -3){[pscustomobject]@{record=$r;score=$score}}
+            $usefulness=Get-KnowledgeUsefulness $Root $r.id
+            if(!$usefulness.disabled){[pscustomobject]@{record=$r;score=$usefulness.rankScore}}
         }catch{}
     })
     @($found|Sort-Object -Property @{Expression='score';Descending=$true},@{Expression={$_.record.createdAt};Descending=$true},@{Expression={$_.record.id}}|Select-Object -First 5|ForEach-Object {$_.record})
