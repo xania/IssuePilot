@@ -1,0 +1,28 @@
+{
+  "schemaVersion": 1,
+  "repository": "xania/issuepilot",
+  "operation": "measure",
+  "entrypoint": "adapters/issuepilot-powershell-measurement.ps1",
+  "method": "powershell-ast-static-imports-v1",
+  "registrationTemplate": {
+    "measurementAdapters": {
+      "xania/IssuePilot": {
+        "script": "<absolute path to approved owner-controlled copy outside mutable worktrees>",
+        "sha256": "<lowercase sha256 of that exact copy>"
+      }
+    }
+  },
+  "limits": {
+    "sourcePaths": 32,
+    "sourceBytesPerFile": 262144,
+    "sourceBytesPerSnapshot": 2097152,
+    "resultMetrics": 64,
+    "resultCharacters": 32768
+  },
+  "thresholds": {
+    "ps-cyclomatic-complexity": 12,
+    "ps-static-import-fanout": 8,
+    "ps-static-changed-scope-cycles": 0
+  },
+  "activation": "manual protected owner enrollment only; this source manifest is not read by dispatcher"
+}
