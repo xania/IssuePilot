@@ -26,7 +26,7 @@ function Read-CodingStandards([string] $Path = (Join-Path $PSScriptRoot 'coding-
             if (!$ids.Add($rule.id)) { throw "Duplicate rule id '$($rule.id)'." }
             $context = "Rule '$($rule.id)'"
             if ($rule.title -isnot [string] -or !$rule.title.Trim() -or $rule.title -match '[\r\n]') { throw "$context title must be a nonempty single-line string." }
-            if ($rule.level -isnot [string] -or $rule.level -cne 'hard') { throw "$context level must be 'hard'; preferences are not allowed." }
+            if ($rule.level -isnot [string] -or $rule.level -cnotin 'hard','advisory') { throw "$context level must be 'hard' or 'advisory'; preferences are not allowed." }
             if ($rule.instructions -isnot [array] -or !$rule.instructions.Count) { throw "$context instructions must be a nonempty array of strings." }
             foreach ($instruction in $rule.instructions) {
                 if ($instruction -isnot [string] -or !$instruction.Trim()) { throw "$context contains an empty or non-string instruction." }
@@ -58,9 +58,10 @@ function Format-CodingStandard($Rule) {
 
 function Get-CodingStandards([string] $Path = (Join-Path $PSScriptRoot 'coding-standards.json')) {
     $envelope = @'
-MANDATORY CODING AND REVIEW RULES: every rule below is hard.
-Apply each rule to new or changed code within its defined scope; do not waive a rule or refactor unrelated existing code. If the implementation cannot comply, stop and return REVIEW on the first line (not NEEDS_CLOUD or COMPLETE), explaining the rule, the reason, alternatives considered and the specific decision that needs explicit human approval. A cloud model, additional dependencies or additional synchronization must not be used as a workaround.
+MANDATORY CODING AND REVIEW RULES: rules marked hard are mandatory; rules marked advisory are nonblocking guidance.
+Apply each hard rule to new or changed code within its defined scope; do not waive a rule or refactor unrelated existing code. If the implementation cannot comply, stop and return REVIEW on the first line (not NEEDS_CLOUD or COMPLETE), explaining the rule, the reason, alternatives considered and the specific decision that needs explicit human approval. A cloud model, additional dependencies or additional synchronization must not be used as a workaround.
 For review, a confirmed hard-rule violation or an unavoidable unapproved exception requires HUMAN_REVIEW, identifying the rule ID, concrete evidence and required human decision. Independent paid validation may assess whether a preliminary finding is genuinely a violation, but must never grant an exception or return APPROVED for a confirmed, unapproved violation. Use CHANGES_REQUESTED for ordinary actionable defects that do not violate these hard rules. Only an explicit decision by the issue owner approving the specific exception allows work to continue within that exception's scope.
+Advisory metrics and heuristics are not hard rules. Consider measured evidence and alternatives once; if no better design is feasible, include the rationale in the local handover. Missing or elevated advisory metrics alone never justify REVIEW, HUMAN_REVIEW, CHANGES_REQUESTED, NEEDS_CLOUD, additional model calls, retries or a blocked merge. Do not invent measurements. Review independently identified concrete defects using the ordinary verdict rules.
 '@
     $blocks = foreach ($rule in (Read-CodingStandards $Path)) { Format-CodingStandard $rule }
     return ((@($envelope) + @($blocks)) -join ([Environment]::NewLine + [Environment]::NewLine))

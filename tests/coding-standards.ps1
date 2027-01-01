@@ -30,13 +30,13 @@ try {
     if ($initial -notmatch 'Example: f\(x\)') { throw 'Example data not rendered' }
     # Editing wording and appending another rule must require only schema validation.
     $a.instructions=@('Reworded instruction', 'Additional instruction')
-    $b=New-TestRule 'new-rule'; $b.level='hard'; $b.examples=@()
+    $b=New-TestRule 'new-rule'; $b.level='advisory'; $b.examples=@()
     $doc.rules=@($a,$b)
     Write-TestDocument $doc
     $rendered=Get-CodingStandards $fixture
     $rules=Read-CodingStandards $fixture
     if ($rules.Count -ne 2 -or $rendered -ceq $initial -or $rendered -notmatch 'Reworded instruction' -or @([regex]::Matches($rendered,'MANDATORY CODING AND REVIEW RULES')).Count -ne 1) { throw 'Data edit/addition or mandatory envelope not rendered exactly once' }
-    if ($rendered.IndexOf('[first-rule, hard]') -ge $rendered.IndexOf('[new-rule, hard]')) { throw 'Rule order changed' }
+    if ($rendered.IndexOf('[first-rule, hard]') -ge $rendered.IndexOf('[new-rule, advisory]')) { throw 'Rule order changed' }
     foreach ($rule in $rules) {
         if (@([regex]::Matches($rendered, [regex]::Escape((Format-CodingStandard $rule)))).Count -ne 1) { throw "Rule $($rule.id) not rendered exactly once" }
     }
