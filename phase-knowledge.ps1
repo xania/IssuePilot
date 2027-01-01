@@ -198,6 +198,7 @@ function Read-PhaseHandover([string]$Root,[string]$Repository,[int]$Issue,[strin
                 foreach($name in 'id','key','path','description','severity','state','head','blob'){
                     if($f.$name -isnot [string]){return}
                 }
+                if($f.PSObject.Properties['origin'] -and ($f.origin -isnot [string] -or $f.origin -cnotin 'brief','independent','both','unknown')){return}
                 $null=Get-PhasePathSignature $f.path
                 if($f.key -cnotmatch '^[a-z0-9][a-z0-9_-]{0,47}$' -or $f.description -match '(?i)ghp_|github_pat_|sk-[a-z0-9]{12,}|bearer[ ]+[a-z0-9_-]{16,}|[a-z0-9_-]{48,}'){return}
                 if($f.id -cne (Get-KnowledgeHash "$($Repository.ToLowerInvariant())|$($f.path)|$($f.key)") -or $f.head -cne $Head -or
@@ -320,6 +321,9 @@ function Add-PhaseKnowledgePrompt([string]$Prompt,$Trial) {
     if($Trial.phase -ceq 'review'){
         $additional += [Environment]::NewLine+'Always include PHASE_FINDINGS_JSON for review as an object with findings (array of at most five) and omitted (nonnegative integer count of additional findings not listed; zero when complete). Report every blocker in public prose even if omitted from private telemetry. An empty review uses {"findings":[],"omitted":0}. For each new finding add origin: brief (from the six-field brief), independent (additional from diff/dependency review), both, or unknown. Preserve prior IDs; attribution is self-reported and does not affect verdict or gates.'
     }
+    if($Trial.phase -ceq 'implementation'){
+        $additional += [Environment]::NewLine+'For implementation PHASE_FINDINGS_JSON must be a JSON array of at most five finding objects, never a single object or a review envelope. Use the same key and path for prior findings; use corrected-pending-verification only when the current candidate corrected the issue. If none apply, use an empty array.'
+    }
     $additional += [Environment]::NewLine+'Put each private marker on one line with valid compact JSON after all public prose and before any public machine markers. NEVER spell or quote private marker names in public prose, including inline code, blockquotes, headings or examples. Refer to the corresponding parser/function or say private evidence marker instead. Never include private JSON or raw examples in public prose.'
     $Trial.contextBytes=[Text.Encoding]::UTF8.GetByteCount($additional)
     $Trial.estimatedContextTokens=[int][Math]::Ceiling($additional.Length/4.0)
@@ -362,7 +366,7 @@ function Read-PhaseFindings([string[]]$Lines,$Trial,[string]$Verdict,[scriptbloc
             $finding=New-PhaseFinding $Trial.repository $Trial.head $p.key $p.path $p.description $p.severity $state $ResolveBlob
             if($finding.id -ceq $p.id){
                 $origin=if($origins.ContainsKey($finding.id)){$origins[$finding.id]}
-                    elseif($p.PSObject.Properties['origin'] -and $p.origin -cin 'brief','independent','both','unknown'){$p.origin}
+                    elseif($p.PSObject.Properties['origin'] -and $p.origin -is [string] -and $p.origin -cin 'brief','independent','both','unknown'){$p.origin}
                     else{'unknown'}
                 if(!$origins.ContainsKey($finding.id)){$origins.Add($finding.id,$origin)}
                 if($Trial.phase -ceq 'review' -or $p.PSObject.Properties['origin']){$finding|Add-Member NoteProperty origin $origin}
@@ -384,7 +388,7 @@ function Read-PhaseFindings([string[]]$Lines,$Trial,[string]$Verdict,[scriptbloc
             if($parsed -isnot [array] -or $parsed.Count -gt 5){throw 'Invalid finding list'}
             $accepted=@(foreach($f in $parsed){
                 if(@($f.PSObject.Properties).Count -notin 5,6 -or (@($f.PSObject.Properties).Count -eq 6 -and !$f.PSObject.Properties['origin']) -or $f.key -isnot [string] -or $f.path -isnot [string] -or $f.description -isnot [string] -or
-                    $f.severity -notin 'blocking','nonblocking' -or $f.state -cnotin 'open','corrected-pending-verification','verified-closed'){throw 'Invalid finding shape'}
+                    ($f.PSObject.Properties['origin'] -and $f.origin -isnot [string]) -or $f.severity -isnot [string] -or $f.state -isnot [string] -or $f.severity -notin 'blocking','nonblocking' -or $f.state -cnotin 'open','corrected-pending-verification','verified-closed'){throw 'Invalid finding shape'}
                 $new=New-PhaseFinding $Trial.repository $Trial.head $f.key $f.path $f.description $f.severity $f.state $ResolveBlob
                 $known=@($prior|Where-Object id -ceq $new.id)
                 if($f.state -ceq 'corrected-pending-verification' -and ($Trial.phase -cne 'implementation' -or !$known.Count -or $Verdict -cne 'COMPLETE')){throw 'Unsubstantiated corrected state'}
@@ -392,7 +396,7 @@ function Read-PhaseFindings([string[]]$Lines,$Trial,[string]$Verdict,[scriptbloc
                 if($Trial.phase -ceq 'implementation' -and $origins.ContainsKey($new.id)){
                     $new|Add-Member NoteProperty origin $origins[$new.id]
                 } elseif($Trial.phase -ceq 'review'){
-                    $origin=if($f.PSObject.Properties['origin'] -and $f.origin -cin 'brief','independent','both','unknown'){$f.origin}else{'unknown'}
+                    $origin=if($f.PSObject.Properties['origin'] -and $f.origin -is [string] -and $f.origin -cin 'brief','independent','both','unknown'){$f.origin}else{'unknown'}
                     if($origins.ContainsKey($new.id)){$origin=$origins[$new.id]}
                     elseif($origin -cin 'brief','both' -and (!$Trial.PSObject.Properties['exactReviewBriefDelivered'] -or !$Trial.exactReviewBriefDelivered)){$origin='unknown'}
                     $new|Add-Member NoteProperty origin $origin
@@ -486,17 +490,17 @@ function Test-ImplementationReceiptText([string]$Text,[switch]$LegacyPunctuation
     $Text.Length -le 240 -and $Text -cmatch $allowed -and
         # Short shell aliases and relative command paths are unsafe even when
         # embedded in prose, not just as the first token of a field.
-        $Text -notmatch '(?i)(?<![A-Za-z0-9_-])(?:ac|clc|clhy|cli|clp|cls|clv|cnsn|cp|cpi|cpp|cvpa|dbp|dnsn|ebp|epal|epcsv|etsn|exsn|fc|fhx|fl|ft|fw|gal|gbp|gc|gci|gcm|gcs|gdr|gerr|ghy|gi|gjb|gl|gm|gmo|gp|gps|gpv|gsn|gsv|gu|gv|icm|iex|ihy|ii|ipal|ipcsv|ipmo|irm|iwr|md|mi|mp|nal|ndr|ni|nmo|nsn|nv|ogv|oh|ps|pwd|rbp|rcjb|rcsn|rd|rdr|ren|ri|rjb|rmo|rni|rnp|rp|rsn|rv|rvpa|sajb|sal|saps|sasv|sbp|shcm|si|sl|sls|sp|spjb|spps|spsv|sv|wjb)(?=\s|[.,)]|\z)' -and
+        $Text -notmatch '(?i)(?<![A-Za-z0-9_.-])(?:icm|iex|ipmo|irm|iwr|saps|sajb|sal|rjb|gci|rni|rmo|rcjb|rcsn|ipcsv|epcsv)(?=\s|[.,)]|\z)' -and
         $Text -notmatch '(?i)(?<![A-Za-z0-9_])\.{1,2}/\S|(?<![A-Za-z0-9_.-])(?:\.{1,2}/|/|[A-Za-z0-9_-]+/)*[A-Za-z0-9_.-]+\.(?:ps1|psm1|exe|com|bat|cmd|sh|bash|py|js|mjs|vbs|wsf)(?=\s|[.,)]|\z)' -and
-        $Text -notmatch '(?i)\b(?:run|execute|invoke|launch|call|please) +(?:the +)?(?:git|gh|dotnet|pwsh|powershell|cmd|bash|sh|curl|wget|sudo|ssh|scp|rm|del|mv|chmod|chown|docker|kubectl|npm|pnpm|yarn|pip|python|node|terraform|az|rg|grep|echo|cat|ls|cd|mkdir|touch|clear|compare|copy|group|history|mount|move|measure|select|set|sleep|sort|start|type|where|write|dir|erase|kill|man|net|reg|sc|schtasks|taskkill|cmdkey|whoami|shutdown|tee)\b' -and
+        $Text -notmatch '(?i)\b(?:run|execute|invoke|launch|call|please) +(?:the +)?(?:git|gh|dotnet|pwsh|powershell|cmd|bash|sh|curl|wget|sudo|ssh|scp|rm|del|mv|chmod|chown|docker|kubectl|npm|pnpm|yarn|pip|python(?:[0-9]+(?:\.[0-9]+)?)?|node|terraform|az|rg|grep|echo|cat|ls|cd|mkdir|touch|clear|compare|copy|group|history|mount|move|measure|select|set|sleep|sort|start|type|where|write|dir|erase|kill|man|net|reg|sc|schtasks|taskkill|cmdkey|whoami|shutdown|tee)\b' -and
         # A brief is prose, never an executable instruction. Reject command-shaped
         # fields even with no arguments, PowerShell aliases at sentence start,
         # and executable/script paths. The consumer must still treat it as data.
-        $Text -notmatch '(?i)(?:\A|[.(]\s*)\s*(?:git|gh|dotnet|pwsh|powershell|cmd|bash|sh|curl|wget|sudo|ssh|scp|rm|del|mv|chmod|chown|docker|kubectl|npm|pnpm|yarn|pip|python|node|terraform|az|rg|grep|echo|cat|ls|cd|mkdir|touch|ac|chdir|clc|clhy|cli|clp|cls|clv|cnsn|cp|cpi|cpp|cvpa|dbp|diff|dir|dnsn|ebp|epal|epcsv|erase|etsn|exsn|fc|fhx|fl|ft|fw|gal|gbp|gc|gci|gcm|gcs|gdr|gerr|ghy|gi|gjb|gl|gm|gmo|gp|gps|gpv|gsn|gsv|gu|gv|icm|iex|ihy|ii|ipal|ipcsv|ipmo|irm|iwr|kill|man|md|mi|mp|nal|ndr|ni|nmo|nsn|nv|ogv|oh|popd|ps|pushd|pwd|rbp|rcjb|rcsn|rd|rdr|ren|ri|rjb|rmdir|rmo|rni|rnp|rp|rsn|rv|rvpa|sajb|sal|saps|sasv|sbp|shcm|si|sl|sls|sp|spjb|spps|spsv|sv|tee|wjb|clear|compare|copy|group|history|h|mount|move|measure|r|select|set|sleep|sort|start|type|where|write)(?:\.exe)?(?=\s|[.,)]|\z)' -and
-        $Text -notmatch '(?i)(?:\A|[.(]\s*)\s*(?:\.{1,2}/|/|[A-Za-z0-9_-]+/)*[A-Za-z0-9_.-]+\.(?:ps1|psm1|exe|com|bat|cmd|sh|bash|py|js|mjs|vbs|wsf)(?=\s|[.,)]|\z)' -and
+        $Text -notmatch '(?i)(?:\A|\.\s+|\(\s*)\s*(?:git|gh|dotnet|pwsh|powershell|cmd|bash|sh|curl|wget|sudo|ssh|scp|rm|del|mv|chmod|chown|docker|kubectl|npm|pnpm|yarn|pip|python(?:[0-9]+(?:\.[0-9]+)?)?|node|terraform|az|rg|grep|echo|cat|ls|cd|mkdir|touch|ac|chdir|clc|clhy|cli|clp|cls|clv|cnsn|cp|cpi|cpp|cvpa|dbp|diff|dir|dnsn|ebp|epal|epcsv|erase|etsn|exsn|fc|fhx|fl|ft|fw|gal|gbp|gc|gci|gcm|gcs|gdr|gerr|ghy|gi|gjb|gl|gm|gmo|gp|gps|gpv|gsn|gsv|gu|gv|icm|iex|ihy|ii|ipal|ipcsv|ipmo|irm|iwr|kill|man|md|mi|mp|nal|ndr|ni|nmo|nsn|nv|ogv|oh|popd|ps|pushd|pwd|rbp|rcjb|rcsn|rd|rdr|ren|ri|rjb|rmdir|rmo|rni|rnp|rp|rsn|rv|rvpa|sajb|sal|saps|sasv|sbp|shcm|si|sl|sls|sp|spjb|spps|spsv|sv|tee|wjb|clear|compare|copy|group|history|h|mount|move|measure|r|select|set|sleep|sort|start|type|where|write|whoami|shutdown|taskkill|schtasks|cmdkey|reg|net)(?:\.exe)?(?=\s|[.,)]|\z)' -and
+        $Text -notmatch '(?i)(?:\A|\.\s+|\(\s*)\s*(?:\.{1,2}/|/|[A-Za-z0-9_-]+/)*[A-Za-z0-9_.-]+\.(?:ps1|psm1|exe|com|bat|cmd|sh|bash|py|js|mjs|vbs|wsf)(?=\s|[.,)]|\z)' -and
         $Text -notmatch '(?i)\b(?:Add|Approve|Assert|Backup|Block|Build|Checkpoint|Clear|Close|Compare|Complete|Compress|Confirm|Connect|Convert|ConvertFrom|ConvertTo|Copy|Debug|Deny|Deploy|Disable|Disconnect|Dismount|Edit|Enable|Enter|Exit|Expand|Export|Find|Format|Get|Grant|Group|Hide|Import|Initialize|Install|Invoke|Join|Limit|Lock|Measure|Merge|Mount|Move|New|Open|Optimize|Out|Ping|Pop|Protect|Publish|Push|Read|Receive|Redo|Register|Remove|Rename|Repair|Request|Reset|Resize|Resolve|Restart|Restore|Resume|Revoke|Save|Search|Select|Send|Set|Show|Skip|Split|Start|Step|Stop|Submit|Suspend|Switch|Sync|Test|Trace|Unblock|Undo|Uninstall|Unlock|Unprotect|Unpublish|Unregister|Update|Use|Wait|Watch|Write)-(?!only\b|driven\b|before\b|after\b|time\b|based\b|specific\b|level\b|bound\b|case\b|sensitive\b|insensitive\b)[A-Za-z][A-Za-z0-9-]*\b(?=\s*(?:\z|[.,)]))' -and
         # Keep prose about verification, not runnable shell invocations.
-        $Text -notmatch '(?i)\b(?:git|gh|dotnet|pwsh|powershell|cmd|bash|sh|curl|wget|sudo|ssh|scp|rm|del|mv|chmod|chown|docker|kubectl|npm|pnpm|yarn|pip|python|node|terraform|az|rg|grep|echo|cat|ls|cd|mkdir|touch)(?:\.exe)?[ ]+\S|\b(?:Invoke-Expression|Invoke-Command|Invoke-WebRequest|Start-Process|Remove-Item|Set-Content|Get-Content|Add-Content|Copy-Item|Move-Item|New-Item|Stop-Process)\b|\b(?:Add|Approve|Assert|Backup|Block|Build|Clear|Close|Compare|Complete|Compress|Confirm|Connect|Convert|Copy|Debug|Deny|Disable|Disconnect|Dismount|Edit|Enable|Enter|Exit|Expand|Export|Find|Format|Get|Grant|Group|Hide|Import|Initialize|Install|Invoke|Join|Limit|Lock|Measure|Merge|Mount|Move|New|Open|Optimize|Out|Protect|Publish|Push|Read|Receive|Redo|Register|Remove|Rename|Repair|Reset|Resize|Resolve|Restart|Restore|Resume|Revoke|Save|Search|Select|Send|Set|Show|Skip|Sort|Split|Start|Stop|Submit|Suspend|Switch|Sync|Test|Trace|Unblock|Undo|Uninstall|Unlock|Unprotect|Unpublish|Unregister|Update|Use|Wait|Watch|Write)-(?!only\b|driven\b|before\b|after\b|time\b)[A-Za-z][A-Za-z0-9-]*[ ]+\S' -and
+        $Text -notmatch '(?i)\b(?:git|gh|dotnet|pwsh|powershell|cmd|bash|sh|curl|wget|sudo|ssh|scp|rm|del|mv|chmod|chown|docker|kubectl|npm|pnpm|yarn|pip|python(?:[0-9]+(?:\.[0-9]+)?)?|node|terraform|az|rg|grep|echo|cat|ls|cd|mkdir|touch)(?:\.exe)?[ ]+\S|\b(?:Invoke-Expression|Invoke-Command|Invoke-WebRequest|Start-Process|Remove-Item|Set-Content|Get-Content|Add-Content|Copy-Item|Move-Item|New-Item|Stop-Process)\b|\b(?:Add|Approve|Assert|Backup|Block|Build|Clear|Close|Compare|Complete|Compress|Confirm|Connect|Convert|Copy|Debug|Deny|Disable|Disconnect|Dismount|Edit|Enable|Enter|Exit|Expand|Export|Find|Format|Get|Grant|Group|Hide|Import|Initialize|Install|Invoke|Join|Limit|Lock|Measure|Merge|Mount|Move|New|Open|Optimize|Out|Protect|Publish|Push|Read|Receive|Redo|Register|Remove|Rename|Repair|Reset|Resize|Resolve|Restart|Restore|Resume|Revoke|Save|Search|Select|Send|Set|Show|Skip|Sort|Split|Start|Stop|Submit|Suspend|Switch|Sync|Test|Trace|Unblock|Undo|Uninstall|Unlock|Unprotect|Unpublish|Unregister|Update|Use|Wait|Watch|Write)-(?!only\b|driven\b|before\b|after\b|time\b)[A-Za-z][A-Za-z0-9-]*[ ]+\S' -and
         $Text -notmatch '(?i)ghp_|github_pat_|sk-[a-z0-9]{12,}|bearer[ ]+[a-z0-9_-]{16,}|[a-z0-9_-]{40,}|password|secret|api.key|token[ ]'
 }
 function Save-ImplementationReceipt($Trial,[string]$Goal,[string]$AttemptId,[string]$State,[string]$Report='') {
