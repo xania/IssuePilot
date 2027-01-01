@@ -492,9 +492,30 @@ function Get-TrackedPR($Name,$Number) {
 
 function Test-RecordedProcess($Path) {
     if (!(Test-Path -LiteralPath $Path)) { return $false }
-    $owner = Get-Content -LiteralPath $Path -Raw | ConvertFrom-Json
-    $process = Get-Process -Id $owner.pid -ErrorAction SilentlyContinue
-    return ($process -and $process.StartTime.ToUniversalTime().Ticks -eq $owner.started)
+    $owner = Get-Content -LiteralPath $Path -Raw | ConvertFrom-Json -ErrorAction Stop
+    if($owner.pid -le 0 -or $owner.started -le 0 -or
+       ($owner.PSObject.Properties['machine'] -and $owner.machine -ine [Environment]::MachineName)){
+        throw 'Recorded process identity unavailable.'
+    }
+    try{
+        $process=Get-Process -Id $owner.pid -ErrorAction Stop
+        $live=$process.StartTime.ToUniversalTime().Ticks -eq [long]$owner.started
+    }catch{
+        if($_.FullyQualifiedErrorId -like 'NoProcessFoundForGivenId,*'){return $false}
+        # Inspection/access failures are not proof of death.
+        throw 'Recorded process liveness could not be verified.'
+    }
+    if($live -and $owner.PSObject.Properties['lastHeartbeatAt']){
+        $heartbeat=[datetimeoffset]::MinValue
+        $parsed=if($owner.lastHeartbeatAt -is [datetime] -or $owner.lastHeartbeatAt -is [datetimeoffset]){
+            $heartbeat=[datetimeoffset]$owner.lastHeartbeatAt;$true
+        }else{[datetimeoffset]::TryParse([string]$owner.lastHeartbeatAt,[ref]$heartbeat)}
+        if(!$parsed -or
+           ([datetimeoffset]::UtcNow-$heartbeat).TotalSeconds -ge 180){
+            Write-Warning "Recorded agent heartbeat stale; exact PID/start remains live ($($owner.pid)). Recovery is not authorized."
+        }
+    }
+    return $live
 }
 function Test-PendingErrorRepair([string]$Key,[string]$Repository,[int]$IssueNumber,[switch]$Resume) {
     $path=Join-Path $locks "$Key.error-repair.json"

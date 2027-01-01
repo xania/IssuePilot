@@ -93,11 +93,17 @@ if ($id -eq '33') {
         if($task.repository -cne 'fixture/project' -or $task.issue -ne 33 -or $task.phase -cne $phase -or $task.task -cnotmatch '^[a-f0-9]{32}$' -or
             @($task.PSObject.Properties.Name|Where-Object {$_ -notin 'repository','issue','task','phase','priority','head','base'}).Count){throw 'Dispatcher context not issue-scoped'}
         $phase|Add-Content "$env:FIXTURE/execution-contexts"
+        if($phase -ceq 'review'){ $task.task|Add-Content "$env:FIXTURE/review-task-ids" }
     }
     if ($args -contains 'read-only') {
         if((Get-Content "$env:FIXTURE/checks33") -cne 'pending'){throw 'Review did not start while CI was pending'}
         if($prompt -notmatch 'CI required checks: pending' -or $prompt -notmatch 'Pending or not-yet-reported GitHub CI alone'){throw 'Review lacks independent CI semantics'}
         'review'|Add-Content "$env:FIXTURE/codex33"
+        if((Test-Path "$env:FIXTURE/expect-execution-context") -and !(Test-Path "$env:FIXTURE/review-interrupted")){
+            'invalid-result'|Set-Content "$env:FIXTURE/review-interrupted"
+            'MALFORMED'|Set-Content $file
+            exit 0
+        }
         'APPROVED','Independent code review; CI is running.'|Set-Content $file
     } else {
         'implementation'|Add-Content "$env:FIXTURE/codex33"

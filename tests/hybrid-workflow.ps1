@@ -77,6 +77,7 @@ function Get-LiveBranchCommit($Repository,$Name) {
 }
 function Get-OpenPR($Repo,$Number) { return $pr }
 function Request-Human($Message) { $script:disposition='human-review'; $script:reason=$Message }
+function Request-TechnicalReviewRetry($Message) { $script:disposition='technical-retry'; $script:reason=$Message }
 function Set-IssueStatus($Label,$Color) { $script:disposition=$Label }
 function Set-ClosedPRStatus($Pull) { throw 'Unexpected closed PR' }
 function Start-Sleep {}
@@ -510,7 +511,7 @@ try {
     }
     Reset-Test 'review-malformed-followup';$diagnostic='FOLLOW_UPS_JSON: [{"code":"CRITICAL","location":"src/File.cs","message":"Actual security defect."}]'
     Invoke-HybridReview ("Review fixture." + [Environment]::NewLine + (Get-CodingStandards)) 'head' 'base' -CloudOnly
-    if($merges -or $disposition -ne 'human-review'){throw 'Malformed critical follow-up allowed merge'}
+    if($merges -or $disposition -ne 'technical-retry'){throw 'Malformed critical follow-up did not fail technically'}
     Reset-Test 'review-pass';Invoke-HybridReview ("Review this fixture." + [Environment]::NewLine + (Get-CodingStandards)) 'head' 'base'
     if ($merges -ne 1 -or $prState -ne 'MERGED') {throw 'Verified approved review did not merge exact head'}
     foreach ($race in 'advanced-base','advanced-head') {

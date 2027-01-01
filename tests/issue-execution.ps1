@@ -143,7 +143,7 @@ function Move-StateFileWithRetry($Source,$Destination){
     # issue has no worker. Transfer rejects any still-live actor.
     $resumed=Open-IssueExecutionAttempt $root 'fixture/dead' 17 implementation high $other -RecoverAbandoned
     $recovered=Read-IssueExecutionState $root 'fixture/dead' 17
-    if($recovered.tasks.Count -ne 2 -or $recovered.tasks[0].status -cne 'cancelled' -or $recovered.tasks[1].status -cne 'claimed' -or $resumed.fence -le $prior.fence){throw 'Abandoned attempt was lost or reused.'}
+    if($recovered.tasks.Count -ne 1 -or $recovered.tasks[0].status -cne 'claimed' -or $resumed.context.task -cne $prior.context.task -or $resumed.fence -le $prior.fence -or @($recovered.events|Where-Object kind -ceq 'technical-deferred').Count -ne 1){throw 'Abandoned task identity was not preserved.'}
     Assert-Throws {Close-IssueExecutionAttempt $root $prior completed}
     $null=Close-IssueExecutionAttempt $root $resumed completed
     # Discovery persists a queue entry before job start, not just an attempt.
@@ -232,7 +232,7 @@ function Move-StateFileWithRetry($Source,$Destination){
     $claims=@(Get-IssueExecutionClaimCandidates $root @('fixture/terminal') @('fixture') 73)
     if($claims.Count -ne 1 -or !(Test-AbandonedIssueExecutionClaim $claims[0].claim)){throw 'Abandoned terminal claim missing.'}
     $terminalState=Repair-IssueExecutionAbandonedClaim $root (Read-IssueExecutionState $root 'fixture/terminal' 73) $actor
-    if($terminalState.claim -or $terminalState.tasks[-1].status -cne 'cancelled' -or $terminalState.fence -le $prior.fence){throw 'Terminal claim did not reconcile safely.'}
+    if($terminalState.claim -or $terminalState.tasks[-1].status -cne 'deferred' -or $terminalState.fence -le $prior.fence){throw 'Terminal claim did not reconcile safely.'}
     $retry=Open-IssueExecutionAttempt $root 'fixture/terminal' 74 implementation normal $actor
     foreach($failure in 1..2){
         $script:failAt=1
@@ -242,6 +242,55 @@ function Move-StateFileWithRetry($Source,$Destination){
     }
     $finished=Close-IssueExecutionAttempt $root $retry completed review
     if($finished.claim -or $finished.tasks[-1].status -cne 'completed'){throw 'Known completion lost after two persistence failures.'}
+    # Stale PID reuse is proven by a distinct start identity, never merely age.
+    $pidClaim=New-IssueExecutionClaimRecord $actor 1
+    if(Test-AbandonedIssueExecutionClaim $pidClaim){throw 'Live process was considered abandoned'}
+    $pidClaim.processStartTicks--
+    if(!(Test-AbandonedIssueExecutionClaim $pidClaim)){throw 'Reused PID not detected'}
+    $first=Open-IssueExecutionAttempt $root 'fixture/interrupt' 75 review normal $actor ('a'*40) ('b'*40)
+    $saved=Close-IssueExecutionAttempt $root $first interrupted review
+    if($saved.claim -or $saved.tasks[0].status -cne 'deferred' -or $saved.events[-1].kind -cne 'technical-deferred'){throw 'Technical review interruption classified incorrectly'}
+    $pending=Prepare-IssueExecutionTask $root 'fixture/interrupt' 75 review normal $other ('a'*40) ('b'*40)
+    $second=Open-IssueExecutionAttempt $root 'fixture/interrupt' 75 review normal $other ('a'*40) ('b'*40) -PreparedTask $pending.task
+    if($second.context.task -cne $first.context.task -or $second.fence -le $first.fence){throw 'Review retry did not preserve task and fence'}
+    $blocked=Close-IssueExecutionAttempt $root $second interrupted review
+    if($blocked.claim -or $blocked.tasks.Count -ne 1 -or $blocked.tasks[0].status -cne 'technical-blocked'){throw 'Retry exhaustion did not block technically'}
+    Assert-Throws {Prepare-IssueExecutionTask $root 'fixture/interrupt' 75 review high $other ('a'*40) ('b'*40)}
+    Assert-Throws {Open-IssueExecutionAttempt $root 'fixture/interrupt' 75 review normal $other ('a'*40) ('b'*40)}
+    $newScope=Prepare-IssueExecutionTask $root 'fixture/interrupt' 75 review normal $other ('c'*40) ('b'*40)
+    if($newScope.task -ceq $first.context.task){throw 'Changed head reused stale task'}
+    $afterQuota=Open-IssueExecutionAttempt $root 'fixture/quota' 76 implementation normal $actor
+    $null=Close-IssueExecutionAttempt $root $afterQuota deferred implement
+    $nextQuota=Open-IssueExecutionAttempt $root 'fixture/quota' 76 implementation normal $other
+    if($nextQuota.context.task -cne $afterQuota.context.task){throw 'Quota deferral lost task identity'}
+    $quotaState=Close-IssueExecutionAttempt $root $nextQuota interrupted inProgress
+    if($quotaState.events[-1].kind -cne 'technical-deferred'){throw 'Quota deferral consumed technical retry budget'}
+    # Exercise the actual marker writer and process inspector without loading
+    # dispatcher config or contacting GitHub. Age is advisory, never takeover.
+    foreach($pair in @(@('worker.ps1','Write-IssueAgentHeartbeat'),@('common.ps1','Test-RecordedProcess'))){
+        $tokens=$errors=$null
+        $ast=[System.Management.Automation.Language.Parser]::ParseFile((Join-Path $PSScriptRoot "../$($pair[0])"),[ref]$tokens,[ref]$errors)
+        if($errors.Count){throw 'Actual process helper could not be parsed'}
+        $function=$ast.Find({param($node) $node -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -ceq $pair[1]},$true)
+        if(!$function){throw 'Actual process helper unavailable'}
+        . ([scriptblock]::Create($function.Extent.Text))
+    }
+    $marker=Join-Path $root 'test.agent'
+    $record=[ordered]@{pid=$PID;started=(Get-Process -Id $PID).StartTime.ToUniversalTime().Ticks;machine=[Environment]::MachineName;task=$first.context.task;agentId=$actor;actor=$actor;fence=$first.fence;phase='review';lastHeartbeatAt=''}
+    Write-IssueAgentHeartbeat $marker $record
+    $savedMarker=Get-Content -LiteralPath $marker -Raw|ConvertFrom-Json
+    $freshResult=@(Test-RecordedProcess $marker 3>&1)
+    if($freshResult.Count -ne 1 -or $freshResult[0] -ne $true){throw 'Fresh heartbeat incorrectly reported stale'}
+    if($savedMarker.task -cne $first.context.task -or $savedMarker.agentId -cne $actor -or $savedMarker.fence -ne $first.fence){throw 'Heartbeat lost agent/task identity'}
+    $record.lastHeartbeatAt=[datetime]::UtcNow.AddMinutes(-4).ToString('o')
+    $record|ConvertTo-Json -Compress|Set-Content -LiteralPath $marker
+    if(!(Test-RecordedProcess $marker)){throw 'Stale heartbeat incorrectly authorized live process takeover'}
+    $record.started--
+    $record|ConvertTo-Json -Compress|Set-Content -LiteralPath $marker
+    if(Test-RecordedProcess $marker){throw 'Stale PID identity considered alive'}
+    $record.machine='another-machine'
+    $record|ConvertTo-Json -Compress|Set-Content -LiteralPath $marker
+    Assert-Throws {Test-RecordedProcess $marker}
     'PASS: per-issue durable events, cursor, idempotent replay, exact task identity, scope isolation and atomic revisions.'
 }finally{
     $resolved=(Resolve-Path -LiteralPath $root).Path
