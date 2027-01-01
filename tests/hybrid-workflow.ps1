@@ -560,6 +560,12 @@ try {
             function Get-Issue($Number){return @{state='open';labels=@(@{name=$(if($staleCase -ceq 'user-review'){'agent-review'}else{'agent-approved'})})}}
             Write-HybridRecord 'ci-review' @{pr=44;url=$pr.url;sha=$oldHead;base=$oldBase;verdict='APPROVED';reviewedAt='2026-12-30T08:00:00Z'}
             if($staleCase -cne 'missing-marker'){"44:$oldHead"|Set-Content -LiteralPath (Join-Path $locks "$key.approved")}
+            if($staleCase -ceq 'base-only'){
+                $record=Read-CiReviewApproval $key
+                $eligible=Test-OnlyApprovedIssue (Get-Issue $n) $labels
+                $proof=Get-RetainableReviewApproval $key $current (Get-Issue $n) $labels $oldHead $oldBase
+                if(!$proof){throw "Exact base-only fixture proof missing: record=$($record|ConvertTo-Json -Compress); approved=$eligible; marker=$((Get-Content -LiteralPath (Join-Path $locks "$key.approved") -Raw).Trim()); pull=$($current|ConvertTo-Json -Compress)"}
+            }
             Requeue-StaleReview $current $oldHead $oldBase
             $next=Get-Content -LiteralPath (Join-Path $runDir 'pipeline-next')
             if($staleCase -ceq 'base-only'){

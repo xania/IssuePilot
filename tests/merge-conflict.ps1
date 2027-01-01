@@ -99,7 +99,10 @@ function Invoke-Checked([string]$File,[string[]]$Arguments) {
         $null=Invoke-Checked git (@('-C',$script:remote,'update-ref') + $raceArgs)
     }
     $r=Invoke-NativeCaptured $File $Arguments
-    if ($r.exitCode -ne 0) { throw "$File failed: $($Arguments -join ' ')" }
+    if ($r.exitCode -ne 0) {
+        Write-Host ((Get-Content -LiteralPath $script:LogFile -Tail 8) -join [Environment]::NewLine)
+        throw "$File failed: $($Arguments -join ' ')"
+    }
     return $r.output
 }
 function Invoke-Codex($Settings,$PromptText,$Sandbox,$OutputFile) {
