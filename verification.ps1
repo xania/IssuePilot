@@ -467,7 +467,7 @@ function Invoke-StrictVerificationPhase($Policy,[string]$Tree,[string]$Head,[str
         $arguments+=@(Get-WindowsSandboxArguments $selectedProvider)
         if($selectedProvider -eq 'Codex' -and $cfg.codex.profile){$arguments+=@('-p',$cfg.codex.profile)}
         $arguments+=@('-C',$Tree,'--',(Get-LocalAgentShell),'-NoProfile','-NonInteractive','-File',$adapter,$Tree,$Head)
-        $capture=Invoke-SandboxProbeProcess $selectedProvider $arguments -TimeoutSeconds 1200 -CheckCancellation {Test-Cancellation} -MaxOutputChars 16384 -MaxDiagnosticChars 4096 -BeforeStart {
+        $capture=Invoke-SandboxProbeProcess $selectedProvider $arguments -TimeoutSeconds 1200 -CheckCancellation {Test-Cancellation} -MaxOutputCharacters 16384 -MaxDiagnosticCharacters 4096 -BeforeStart {
             Test-Cancellation
             Assert-AgentWorktreeSubmodules $Tree $cfg $authorization
             $null=Assert-TrustedVerificationScript $Policy @($Tree,$state,$root)

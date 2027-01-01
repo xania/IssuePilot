@@ -116,12 +116,12 @@ function Set-LocalAgentEnvironment($Info) {
 
 # Drain both streams concurrently with fixed-size buffers and bounded retained
 # output. Check limits during capture, not after an untrusted child exits.
-function Read-BoundedSandboxProcessOutput(
+function Read-BoundedSandboxOutput(
     [Diagnostics.Process]$Process,
-    [ValidateRange(1,65536)][int]$MaxOutputChars,
-    [ValidateRange(1,65536)][int]$MaxDiagnosticChars,
+    [ValidateRange(1,32768)][int]$Limit,
     [ValidateRange(1,1200)][int]$TimeoutSeconds,
-    [scriptblock]$CheckCancellation
+    [scriptblock]$CheckCancellation,
+    [ValidateRange(1,32768)][int]$DiagnosticLimit=$Limit
 ){
     $stdoutBuffer=[char[]]::new(1024)
     $stderrBuffer=[char[]]::new(1024)
@@ -143,7 +143,7 @@ function Read-BoundedSandboxProcessOutput(
                 $count=$outTask.GetAwaiter().GetResult()
                 if(!$count){$outTask=$null}
                 else{
-                    if($stdout.Length+$count -gt $MaxOutputChars){throw 'MXC command output limit exceeded.'}
+                    if($stdout.Length+$count -gt $Limit){throw 'MXC command output limit exceeded.'}
                     $null=$stdout.Append($stdoutBuffer,0,$count)
                     $outTask=$Process.StandardOutput.ReadAsync($stdoutBuffer,0,$stdoutBuffer.Length)
                 }
@@ -152,7 +152,7 @@ function Read-BoundedSandboxProcessOutput(
                 $count=$errTask.GetAwaiter().GetResult()
                 if(!$count){$errTask=$null}
                 else{
-                    if($stderr.Length+$count -gt $MaxDiagnosticChars){throw 'MXC command output limit exceeded.'}
+                    if($stderr.Length+$count -gt $DiagnosticLimit){throw 'MXC command output limit exceeded.'}
                     $null=$stderr.Append($stderrBuffer,0,$count)
                     $errTask=$Process.StandardError.ReadAsync($stderrBuffer,0,$stderrBuffer.Length)
                 }
@@ -170,7 +170,7 @@ function Read-BoundedSandboxProcessOutput(
         throw
     }
 }
-function Invoke-SandboxProbeProcess([string] $ProviderName,[string[]] $Arguments,[int]$TimeoutSeconds=60,[scriptblock]$CheckCancellation,[scriptblock]$BeforeStart,[ValidateRange(0,65536)][int]$MaxOutputChars=0,[ValidateRange(0,65536)][int]$MaxDiagnosticChars=0) {
+function Invoke-SandboxProbeProcess([string] $ProviderName,[string[]] $Arguments,[int]$TimeoutSeconds=60,[scriptblock]$CheckCancellation,[scriptblock]$BeforeStart,[ValidateRange(0,32768)][int]$MaxOutputCharacters=0,[ValidateRange(0,32768)][int]$MaxDiagnosticCharacters=0) {
     # Reuse the same narrow child wrapper as real agents, but only run Codex's
     # no-model sandbox command. Never alter the parent process environment.
     $request = Join-Path ([IO.Path]::GetTempPath()) ("issuepilot-sandbox-probe-"+[guid]::NewGuid().ToString('N')+'.json')
@@ -187,9 +187,10 @@ function Invoke-SandboxProbeProcess([string] $ProviderName,[string[]] $Arguments
         foreach ($arg in @('-NoProfile','-File',"$PSScriptRoot/agent.ps1",$request)) { $info.ArgumentList.Add($arg) }
         if ($BeforeStart){& $BeforeStart}
         $proc=[Diagnostics.Process]::Start($info)
-        if($MaxOutputChars -or $MaxDiagnosticChars){
-            if(!$MaxOutputChars -or !$MaxDiagnosticChars){throw 'Both strict stream limits are required.'}
-            return (Read-BoundedSandboxProcessOutput $proc $MaxOutputChars $MaxDiagnosticChars $TimeoutSeconds $CheckCancellation)
+        if($MaxOutputCharacters -or $MaxDiagnosticCharacters){
+            if(!$MaxOutputCharacters){throw 'Standard output limit is required.'}
+            $diagnosticLimit=if($MaxDiagnosticCharacters){$MaxDiagnosticCharacters}else{$MaxOutputCharacters}
+            return (Read-BoundedSandboxOutput $proc $MaxOutputCharacters $TimeoutSeconds $CheckCancellation $diagnosticLimit)
         }
         $stdout=$proc.StandardOutput.ReadToEndAsync()
         $stderr=$proc.StandardError.ReadToEndAsync()

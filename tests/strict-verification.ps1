@@ -26,7 +26,7 @@ Assert-Rejected {ConvertFrom-StrictVerificationEvidence $capture $policy $head}
 # Inspect the actual production stream reader without loading common.ps1
 # top-level runtime/configuration. No model, network or permission override.
 $ast=[Management.Automation.Language.Parser]::ParseFile("$PSScriptRoot/../common.ps1",[ref]$null,[ref]$null)
-$definition=$ast.Find({param($node)$node -is [Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -ceq 'Read-BoundedSandboxProcessOutput'},$true)
+$definition=$ast.Find({param($node)$node -is [Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -ceq 'Read-BoundedSandboxOutput'},$true)
 . ([scriptblock]::Create($definition.Extent.Text))
 foreach($scenario in 'small','stdout-overflow','stderr-overflow'){
     $start=[Diagnostics.ProcessStartInfo]::new((Get-Process -Id $PID).Path)
@@ -41,11 +41,11 @@ foreach($scenario in 'small','stdout-overflow','stderr-overflow'){
     $proc=[Diagnostics.Process]::Start($start)
     try{
         if($scenario -ceq 'small'){
-            $capture=Read-BoundedSandboxProcessOutput $proc 16384 4096 10
+            $capture=Read-BoundedSandboxOutput $proc 16384 10 {} 4096
             Assert-True ($capture.ExitCode -eq 0 -and $capture.Output -ceq 'abc' -and $capture.Diagnostic -ceq 'xyz') 'Small real pipe output incorrect.'
         }else{
             $failure=$null;$timer=[Diagnostics.Stopwatch]::StartNew()
-            try{$null=Read-BoundedSandboxProcessOutput $proc 16384 4096 10}catch{$failure=$_.Exception.Message}
+            try{$null=Read-BoundedSandboxOutput $proc 16384 10 {} 4096}catch{$failure=$_.Exception.Message}
             Assert-True ($failure -ceq 'MXC command output limit exceeded.' -and $proc.HasExited -and $timer.Elapsed.TotalSeconds -lt 10) "$scenario was not stopped at the streaming limit."
         }
     }finally{if(!$proc.HasExited){$proc.Kill($true);$null=$proc.WaitForExit(5000)};$proc.Dispose()}
@@ -89,9 +89,9 @@ if($IsWindows){
     function Invoke-WindowsSandboxProbe($Provider,$Profile){$script:probes++;Assert-True ($Profile -cin ':read-only',':workspace') 'Unexpected permission profile.'}
     function Get-WindowsSandboxArguments($Provider){@('-c','windows.sandbox="mxc"')}
     function Get-LocalAgentShell {'pwsh'}
-    function Invoke-SandboxProbeProcess($Provider,$Arguments,$TimeoutSeconds,$CheckCancellation,$BeforeStart,$MaxOutputChars,$MaxDiagnosticChars){
+    function Invoke-SandboxProbeProcess($Provider,$Arguments,$TimeoutSeconds,$CheckCancellation,$BeforeStart,$MaxOutputCharacters,$MaxDiagnosticCharacters){
         $script:invocations++
-        Assert-True ($TimeoutSeconds -eq 1200 -and $MaxOutputChars -eq 16384 -and $MaxDiagnosticChars -eq 4096 -and ':workspace' -cin $Arguments -and '--include-managed-config' -cin $Arguments -and
+        Assert-True ($TimeoutSeconds -eq 1200 -and $MaxOutputCharacters -eq 16384 -and $MaxDiagnosticCharacters -eq 4096 -and ':workspace' -cin $Arguments -and '--include-managed-config' -cin $Arguments -and
             $Policy.script -cin $Arguments -and $head -cin $Arguments -and 'windows.sandbox="mxc"' -cin $Arguments -and
             'sandbox' -ceq $Arguments[0]) 'Fixture did not use strict managed no-model launcher.'
         & $BeforeStart

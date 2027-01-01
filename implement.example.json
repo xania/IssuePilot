@@ -6,6 +6,8 @@
   "selfMaintenanceRepositories": [],
   "verificationAdapters": {},
   "strictVerificationFixtures": {},
+  "validationAdapters": {},
+  "measurementAdapters": {},
   "submoduleOwner": null,
   "cloudFallback": false,
   "errorTriage": false,
