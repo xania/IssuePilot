@@ -26,6 +26,7 @@ $local = $worktree = $pr = $published = $null
 $stage = 'claim'
 $claimed = $false
 $implementationFinalized = $false
+$outcome = $null
 $script:claimedHandoffs=@()
 $workflowSlot=$null
 $selfMaintenanceRoot=$null

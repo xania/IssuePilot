@@ -513,7 +513,7 @@ function Test-ImplementationReceiptText([string]$Text,[switch]$LegacyPunctuation
     $command="(?:$tools|$aliases)(?:\.exe)?"
     # Reject explicit command-introducing imperative clauses independently of
     # the executable vocabulary. A descriptive brief is not a list of steps.
-    if($Text -match '(?i)(?:\A|[.,]\s+|\(\s*)\s*(?:(?:then|next|afterwards|finally|please)\s+)*(?:run|execute|invoke|launch|call|try|perform|start|open)\s+\S' -or
+    if($Text -match '(?i)(?:\A|[.,]\s+|\(\s*)\s*(?:(?:then|next|afterwards|finally|please)\s+)*(?:run|execute|invoke|launch|call|start|open)\s+\S' -or
         $Text -match '(?i)(?<!\S)-{1,2}[A-Za-z0-9][A-Za-z0-9-]*(?=\s|[.,)]|\z)'){return $false}
     if($Text -match "(?i)$boundary$command(?=\s|[.,)]|\z)" -or
         $Text -match "(?i)(?<![A-Za-z0-9_.-])(?:$tools)(?:\.exe)?[ ]+\S" -or
