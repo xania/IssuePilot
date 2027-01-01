@@ -4,6 +4,7 @@ param(
     [string] $ConfigPath = (Join-Path $PSScriptRoot 'implement.local.json'),
     [switch] $Local,
     [string] $Repo,
+    [string] $Repos,
     [ValidateRange(0,2147483647)] [int] $IssueNumber,
     [switch] $Watch,
     [switch] $DryRun,
@@ -35,6 +36,17 @@ if($maxTriageAgents -notin 1..5){throw 'maxTriageAgents must be 1 through 5.'}
 if((!$allowErrorTriage -or $Mode -eq 'Review') -and (!$allowHybridReview -or $Mode -eq 'Implement')){$maxTriageAgents=0}
 $maxSlots=[int]$cfg.maxAgents+$maxTriageAgents
 if($maxTriageAgents){Write-Host "Concurrency: one implementation agent, up to $maxTriageAgents independent cloud triage agents."}
+# Explicit comma-separated scope is compatible with native pwsh -File.
+$allowedRepos=@()
+if($PSBoundParameters.ContainsKey('Repos')){
+    if($Local -or $Repo -or $IssueNumber -or !$Repos.Trim()){throw 'Choose -Repos with a nonempty comma-separated repository list, without -Local, -Repo or -IssueNumber.'}
+    $allowedRepos=@($Repos.Split(',')|ForEach-Object {$_.Trim()})
+    foreach($name in $allowedRepos){
+        Assert-Repository $name
+        if($name.Split('/')[0] -notin $cfg.owners){throw 'Explicit repository is outside configured owners.'}
+    }
+    if(@($allowedRepos|Sort-Object -Unique).Count -ne $allowedRepos.Count){throw 'Duplicate explicit repository.'}
+}
 if (!$DryRun) {
     if ($Mode -eq 'Review') {
         if ($allowPaidReview) {
@@ -60,7 +72,7 @@ if ($Local -or ($IssueNumber -and !$Repo)) {
     $Repo = Get-GitHubRepository (git -C $checkout remote get-url origin)
     if (!$Repo) { throw 'No GitHub origin found.' }
 }
-if ($Repo) { Assert-Repository $Repo }
+if ($Repo) { Assert-Repository $Repo; $allowedRepos=@($Repo) }
 $run = Join-Path $state "runs/$([guid]::NewGuid().ToString('N'))"
 $null = New-Item -ItemType Directory -Path $run -Force
 $script:LogFile = Join-Path $run 'dispatcher.log'
@@ -73,7 +85,7 @@ function Find-Issues {
         Invoke-Checked gh @('api',"repos/$Repo/issues/$IssueNumber") | ConvertFrom-Json
         return
     }
-    $scopes = if ($Repo) { "repo:$Repo" } else {
+    $scopes = if ($allowedRepos.Count) { @($allowedRepos|ForEach-Object {"repo:$_"}) } else {
         foreach ($owner in $cfg.owners) {
             if ($owner -notmatch '^[a-z0-9-]+$') { throw "Invalid owner: $owner" }
             if (!$ownerTypes.ContainsKey($owner)) {
@@ -109,21 +121,26 @@ function Register-IssueRefresh([hashtable]$Requests,$Items) {
 }
 function Find-FollowOnIssues($FinishedItems) {
     foreach ($item in $FinishedItems | Sort-Object Key -Unique) {
+        if($allowedRepos.Count -and $item.Repo -notin $allowedRepos){continue}
+        if(!$allowedRepos.Count -and $item.Repo.Split('/')[0] -notin $cfg.owners){continue}
         try {
             Invoke-Checked gh @('api',"repos/$($item.Repo)/issues/$($item.Number)") | ConvertFrom-Json
         } catch { throw "Could not refresh $($item.Repo)#$($item.Number) directly: $_" }
     }
 }
 function Get-Queue($FinishedItems) {
-    if (!$DryRun) {Publish-PendingReviewFollowups $Repo $locks $labels.implement @($cfg.owners)}
+    if (!$DryRun) {
+        if($allowedRepos.Count){foreach($repository in $allowedRepos){Publish-PendingReviewFollowups $repository $locks $labels.implement @($cfg.owners)}}
+        else{Publish-PendingReviewFollowups '' $locks $labels.implement @($cfg.owners)}
+    }
     $seen = @{}
     # Per-issue reads see phase transitions before the search index catches up.
     foreach ($item in (@(Find-FollowOnIssues $FinishedItems) + @(Find-Issues))) {
         if ($item.PSObject.Properties['pull_request']) { continue }
         $name = $item.repository_url -replace '^https://api.github.com/repos/',''
         Assert-Repository $name
-        if ($Repo -and $Repo -ne $name) { continue }
-        if (!$Repo -and $name.Split('/')[0] -notin $cfg.owners) { continue }
+        if ($allowedRepos.Count -and $name -notin $allowedRepos) { continue }
+        if (!$allowedRepos.Count -and $name.Split('/')[0] -notin $cfg.owners) { continue }
         $key = Get-Key $name $item.number
         if ($seen[$key]) { continue }
         $seen[$key] = $true

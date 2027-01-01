@@ -55,6 +55,7 @@ $allowCloudFallback = $false
 $Mode = 'Pipeline'
 $AllowErrorTriage = $true
 $Repo = ''
+$allowedRepos=@()
 $cfg = @{owners=@('fixture')}
 $locks = 'unused'
 $active = @{}
@@ -75,9 +76,11 @@ foreach ($expected in @(
     }
 }
 $Repo = 'fixture/alpha'
+$allowedRepos=@('fixture/alpha')
 $scoped = @(Sort-IssueQueue @(Get-Queue | Where-Object { !$_.Reason }))
 if (($scoped.Number -join ',') -ne '10,12,11,4,14,5') { throw 'Wrong single-repository order' }
 $Repo = ''
+$allowedRepos=@()
 $Mode = 'Review'
 $reviews = @(Sort-IssueQueue @(Get-Queue | Where-Object { !$_.Reason }))
 if (($reviews.Number -join ',') -ne '2,10,12,13,11') { throw 'Review mode admitted other phases' }
@@ -243,7 +246,12 @@ function Get-PriorityFixtureIssue([int]$Number,[switch]$Direct) {
 }
 function Invoke-Checked([string]$File,[string[]]$Arguments) {
     if($File -ne 'gh'){throw 'Unexpected fixture external command'}
-    if($Arguments[1] -match '^repos/fixture/project/issues/(\d+)$'){return (Get-PriorityFixtureIssue ([int]$Matches[1]) -Direct | ConvertTo-Json -Depth 5 -Compress)}
+    if($Arguments[1] -match '^repos/fixture/(project|alpha|beta)/issues/(\d+)$'){
+        $repoName=$Matches[1];$number=[int]$Matches[2]
+        $item=Get-PriorityFixtureIssue $number -Direct
+        $item.repository_url="https://api.github.com/repos/fixture/$repoName"
+        return ($item|ConvertTo-Json -Depth 5 -Compress)
+    }
     if($Arguments -contains 'search/issues'){
         $dir=Split-Path -Parent $PSScriptRoot
         if((Test-Path (Join-Path $dir 'scan-failure')) -and (Test-Path (Join-Path $dir 'promoted'))){
@@ -252,6 +260,18 @@ function Invoke-Checked([string]$File,[string[]]$Arguments) {
                 throw 'Fixture transient scan failure'
             }
             'yes'|Set-Content -LiteralPath (Join-Path $dir 'scan-recovered')
+        }
+        if(Test-Path (Join-Path $dir 'multi-repo')){
+            $query=@($Arguments|Where-Object {$_ -like 'q=*'})[0]
+            $name=if($query -match 'repo:fixture/(alpha|beta)\b'){$Matches[1]}else{throw 'Unscoped multi-repo search'}
+            $number=if($name -eq 'alpha'){2}else{1}
+            $item=Get-PriorityFixtureIssue $number
+            $item.repository_url="https://api.github.com/repos/fixture/$name"
+            $outside=Get-PriorityFixtureIssue 3
+            $outside.repository_url='https://api.github.com/repos/fixture/excluded'
+            $outside.labels=@([pscustomobject]@{name='priority-high'})
+            $items=@($item,$outside|Where-Object state -eq 'open')
+            return (ConvertTo-Json -InputObject @(@{items=$items;incomplete_results=$false;total_count=$items.Count}) -Depth 6 -Compress)
         }
         $numbers=if(Test-Path (Join-Path (Split-Path -Parent $PSScriptRoot) 'dryrun')){4,5}elseif(Test-Path (Join-Path (Split-Path -Parent $PSScriptRoot) 'watch-deferral')){1,6}elseif(Test-Path (Join-Path (Split-Path -Parent $PSScriptRoot) 'quota-fixture')){5,7}else{1,2,3}
         $items=@($numbers|ForEach-Object {Get-PriorityFixtureIssue $_}|Where-Object state -eq 'open')
@@ -322,6 +342,20 @@ try {
     $config.provider='Ollama';$config|ConvertTo-Json -Depth 8|Set-Content -LiteralPath "$fixtureRoot/config.json"
     & "$fixtureScripts/implement.ps1" -Repo fixture/project -ConfigPath "$fixtureRoot/config.json" -Mode Pipeline
     if(((Get-Content -LiteralPath "$fixtureRoot/started-order") -join ',') -cne '7,5'){throw 'Mixed quota resume did not refresh promoted candidate before starting work'}
+    # Actual scoped dispatcher queries both repositories and sorts globally,
+    # rejecting an accidental result from another repository of the same owner.
+    Remove-Item -LiteralPath "$fixtureRoot/started-order","$fixtureRoot/quota-fixture"
+    $config.provider='Codex';$config|ConvertTo-Json -Depth 8|Set-Content -LiteralPath "$fixtureRoot/config.json"
+    'yes'|Set-Content -LiteralPath "$fixtureRoot/multi-repo"
+    $preview=(& "$fixtureScripts/implement.ps1" -Repos 'fixture/alpha,fixture/beta' -ConfigPath "$fixtureRoot/config.json" -Mode Implement -DryRun 6>&1|Out-String)
+    if($preview -notmatch '(?s)implement fixture/beta#1.*Deferred fixture/alpha#2.*capacity occupied' -or $preview -match 'fixture/excluded'){throw "Multi-repository selection or priority failed: $preview"}
+    & "$fixtureScripts/implement.ps1" -Repos 'fixture/alpha,fixture/beta' -ConfigPath "$fixtureRoot/config.json" -Mode Implement
+    if(((Get-Content -LiteralPath "$fixtureRoot/started-order") -join ',') -cne '1,2'){throw 'Dispatcher did not schedule across approved scopes'}
+    foreach($invalid in 'fixture/alpha,fixture/alpha','fixture/alpha,outside/project','fixture/alpha,'){
+        $rejected=$false
+        try{& "$fixtureScripts/implement.ps1" -Repos $invalid -ConfigPath "$fixtureRoot/config.json" -Mode Implement -DryRun}catch{$rejected=$true}
+        if(!$rejected){throw 'Invalid multi-repository scope accepted'}
+    }
     $ast=[Management.Automation.Language.Parser]::ParseFile("$PSScriptRoot/../implement.ps1",[ref]$null,[ref]$null)
     $definition=$ast.Find({param($node)$node -is [Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -eq 'Register-IssueRefresh'},$true)
     . ([scriptblock]::Create($definition.Extent.Text))

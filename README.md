@@ -18,6 +18,7 @@ Run `pwsh -File C:\dev\IssuePilot\implement.ps1 -DryRun` or use the installed `i
 | `implement -Watch` | Rescan every 60 seconds and fill free slots from the queue |
 | `implement -Local` | Use the current Git checkout's GitHub origin |
 | `implement -Repo xania/view` | Only this repository |
+| `implement -Repos 'xania/ServiceHub,xania/IssuePilot,xania/ObjectMapper,xania/Xania.IoC'` | One global queue across exactly these repositories |
 | `implement -Repo xania/view -IssueNumber 35` | Only this issue, subject to the same labels and dependencies |
 
 Apply `priority-high` or `priority-low` to an issue to change its scheduling priority. Issues with neither label have normal priority. IssuePilot trims whitespace and matches these labels case-insensitively. An issue carrying both labels is deferred until the conflict is resolved. Verification warnings and nonblocking review follow-ups use `priority-low`.
