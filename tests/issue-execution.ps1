@@ -233,6 +233,15 @@ function Move-StateFileWithRetry($Source,$Destination){
     if($claims.Count -ne 1 -or !(Test-AbandonedIssueExecutionClaim $claims[0].claim)){throw 'Abandoned terminal claim missing.'}
     $terminalState=Repair-IssueExecutionAbandonedClaim $root (Read-IssueExecutionState $root 'fixture/terminal' 73) $actor
     if($terminalState.claim -or $terminalState.tasks[-1].status -cne 'cancelled' -or $terminalState.fence -le $prior.fence){throw 'Terminal claim did not reconcile safely.'}
+    $retry=Open-IssueExecutionAttempt $root 'fixture/terminal' 74 implementation normal $actor
+    foreach($failure in 1..2){
+        $script:failAt=1
+        Assert-Throws {Close-IssueExecutionAttempt $root $retry completed review}
+        $pending=Read-IssueExecutionState $root 'fixture/terminal' 74
+        if(!$pending.claim -or $pending.tasks[-1].status -cne 'claimed'){throw 'Unpersisted known completion was cancelled.'}
+    }
+    $finished=Close-IssueExecutionAttempt $root $retry completed review
+    if($finished.claim -or $finished.tasks[-1].status -cne 'completed'){throw 'Known completion lost after two persistence failures.'}
     'PASS: per-issue durable events, cursor, idempotent replay, exact task identity, scope isolation and atomic revisions.'
 }finally{
     $resolved=(Resolve-Path -LiteralPath $root).Path

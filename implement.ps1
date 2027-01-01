@@ -275,7 +275,7 @@ try {
                 }
                 catch {
                     $failed++; Write-Warning "Local execution state could not record $id : $_"
-                    $pendingExecutionClosures[$id]=@{Attempt=$entry.Execution;Outcome=$attemptOutcome;Milestone=$milestone;RetryAt=[datetime]::MinValue}
+                    $pendingExecutionClosures[$id]=@{Attempt=$entry.Execution;Outcome=$attemptOutcome;Milestone=$milestone;RetryAt=[datetime]::MinValue;Retries=0}
                     Register-ExecutionPersistenceRetry $entry.Item
                 }
             }
@@ -293,9 +293,10 @@ try {
             # an eligible task. A completed worker may already have closed it.
             foreach($id in @($pendingExecutionClosures.Keys)){
                 $pending=$pendingExecutionClosures[$id]
-                if($active.ContainsKey($id) -or [datetime]::UtcNow -lt $pending.RetryAt){continue}
+                if($active.ContainsKey($id) -or [datetime]::UtcNow -lt $pending.RetryAt -or (!$Watch -and $pending.Retries -ge 2)){continue}
+                $pending.Retries++
                 $issueLock=Enter-Lock $id
-                if(!$issueLock){continue}
+                if(!$issueLock){$pending.RetryAt=[datetime]::UtcNow.AddSeconds(2);continue}
                 try{
                     $null=Close-IssueExecutionAttempt $executionRoot $pending.Attempt $pending.Outcome $pending.Milestone
                     $pendingExecutionClosures.Remove($id)
@@ -372,6 +373,7 @@ try {
                 $previewDiagnosisWaiting=''
                 $previewGlobalCapacity=@{}
                 foreach ($item in $items) {
+                    if($executionEnabled -and $pendingExecutionClosures.ContainsKey($item.Key)){continue}
                     if ($pauseAllModelWork -and (Test-JobUsesPaidModel $item.Kind $selectedProvider $item.PendingCloudFallback)) { Register-IssueRefresh $pausedCandidates $item; continue }
                     if($DryRun){
                         $previewReason=Get-StartDeferral $item $previewActive $selectedProvider $cfg.maxAgents $maxTriageAgents ([bool]$previewPause) $previewHighWaiting $allowCloudFallback $previewDiagnosisWaiting
@@ -444,6 +446,7 @@ try {
         while ($selectionReady -and !$signals -and $queue.Count -and $remaining -gt 0) {
             $remaining--
             $item = $queue.Dequeue()
+            if($executionEnabled -and $pendingExecutionClosures.ContainsKey($item.Key)){continue}
             $item.PendingCloudFallback = Test-PendingPaidRecovery $item.Kind $selectedProvider $allowCloudFallback $locks $item.Key
             $activeItems = @($active.Values | ForEach-Object Item)
             $reason = Get-StartDeferral $item $activeItems $selectedProvider $cfg.maxAgents $maxTriageAgents $quotaPaused $highWaiting $allowCloudFallback $diagnosisWaitingPriority
@@ -535,7 +538,7 @@ try {
             $refresh = [datetime]::UtcNow.AddSeconds(1)
         }
         if ($active.Count -or (!$signals -and ($queue.Count -or $deferred -or $Watch))) { Start-Sleep -Milliseconds 200 }
-    } while ($active.Count -or (!$signals -and ($queue.Count -or $deferred -or $Watch)))
+    } while ($active.Count -or (!$signals -and ($queue.Count -or $deferred -or $Watch -or ($executionEnabled -and @($pendingExecutionClosures.Values|Where-Object {$_.Retries -lt 2}).Count))))
 } finally {
     if ($interactive) { [Console]::TreatControlCAsInput = $previous }
     Write-Progress -Activity IssuePilot -Completed
