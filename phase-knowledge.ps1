@@ -221,19 +221,25 @@ function Read-PhaseHandover([string]$Root,[string]$Repository,[int]$Issue,[strin
         }else{$r}
     } catch {return}
 }
-function Read-PhaseCorrectionHistory([string]$Root,[string]$Repository,[int]$Issue,[string]$PublishedHead,[string]$CurrentBase,[string]$GoalHash,[int]$Pull,$Correction) {
+function Read-PhaseCorrectionHistory([string]$Root,[string]$Repository,[int]$Issue,[string]$PublishedHead,[string]$CurrentBase,[string]$GoalHash,[int]$Pull,$Correction,$VerifiedPR) {
     # Caller has already reconciled the signed-in actor's pending correction
     # and rechecked the live PR head. Only identities/origins are portable;
     # old findings, brief, blobs, CI or approval never authorize a new head.
     if(!$Correction -or $Pull -le 0 -or $Correction -is [array]){return}
-    foreach($name in 'sha','base','pr','commentId','round'){if(!$Correction.PSObject.Properties[$name]){return}}
-    if($Correction.PSObject.Properties['transport'] -and $Correction.transport -ceq 'local-v1'){return}
+    foreach($name in 'sha','base','pr','round'){if(!$Correction.PSObject.Properties[$name]){return}}
+    $localCorrection=$Correction.PSObject.Properties['transport'] -and $Correction.transport -ceq 'local-v1'
+    if($localCorrection){
+        # Revalidate the original live PR and content identity, rather than the
+        # recovered unpublished worktree head.
+        if(!$VerifiedPR -or $VerifiedPR.number -ne $Pull -or $VerifiedPR.headRefOid -cne $PublishedHead -or
+            (Get-LocalReviewCorrectionDisposition $Correction $Repository $Issue $VerifiedPR -Resume) -cne 'current'){return}
+    }elseif(!$Correction.PSObject.Properties['commentId'] -or
+        ($Correction.commentId -isnot [int] -and $Correction.commentId -isnot [long]) -or $Correction.commentId -le 0){return}
     if($Correction.PSObject.Properties['state'] -and $Correction.state -cnotin 'pending','claimed'){return}
     if($Correction.sha -isnot [string] -or $Correction.sha -cne $PublishedHead -or
         $Correction.base -isnot [string] -or $Correction.base -cnotmatch '\A(?:[a-f0-9]{40}|[a-f0-9]{64})\z' -or
         $CurrentBase -cnotmatch '\A(?:[a-f0-9]{40}|[a-f0-9]{64})\z' -or
         ($Correction.pr -isnot [int] -and $Correction.pr -isnot [long]) -or $Correction.pr -ne $Pull -or
-        ($Correction.commentId -isnot [int] -and $Correction.commentId -isnot [long]) -or $Correction.commentId -le 0 -or
         ($Correction.round -isnot [int] -and $Correction.round -isnot [long]) -or $Correction.round -notin 1,2){return}
     $receipt=Read-PhaseHandover $Root $Repository $Issue $PublishedHead $Correction.base 'review' $GoalHash $Pull
     if($receipt -and $receipt.outcome -ceq 'CHANGES_REQUESTED' -and $receipt.PSObject.Properties['reviewHistory'] -and
@@ -506,14 +512,16 @@ function Test-ImplementationReceiptText([string]$Text,[switch]$LegacyPunctuation
     # Use one command vocabulary for standalone, introduced and embedded forms.
     $allowed=if($LegacyPunctuation){'\A[A-Za-z0-9 .,()''_/-]*\z'}else{'\A[A-Za-z0-9 .,''_/-]*\z'}
     if($Text.Length -gt 240 -or $Text -cnotmatch $allowed){return $false}
-    $tools='git|gh|dotnet|pwsh|powershell|cmd|bash|sh|curl|wget|sudo|ssh|scp|rm|del|mv|chmod|chown|docker|kubectl|npm|npx|pnpm|yarn|pip|pipx|python(?:[0-9]+(?:\.[0-9]+)?)?|node|terraform|az|rg|grep|echo|cat|ls|cd|mkdir|touch|tar|unzip|gzip|gunzip|whoami|shutdown|taskkill|schtasks|cmdkey|reg|net|sc|msbuild|java|javac|mvn|gradle|ruby|perl|php|cargo|rustc|dnf|apt|winget|choco|bun|deno|robocopy|xcopy|icacls|takeown|diskpart|systemctl|killall|pkill'
+    $tools='git|gh|dotnet|pwsh|powershell|cmd|bash|sh|curl|wget|sudo|ssh|scp|rm|del|mv|chmod|chown|docker|kubectl|npm|npx|pnpm|yarn|pip|pipx|python(?:[0-9]+(?:\.[0-9]+)?)?|node|terraform|az|rg|grep|echo|cat|ls|cd|mkdir|touch|tar|unzip|gzip|gunzip|whoami|printenv|tasklist|env|setx|systeminfo|hostname|ipconfig|netstat|nslookup|tracert|route|findstr|shutdown|taskkill|schtasks|cmdkey|reg|net|sc|msbuild|java|javac|mvn|gradle|ruby|perl|php|cargo|rustc|dnf|apt|winget|choco|bun|deno|robocopy|xcopy|icacls|takeown|diskpart|systemctl|killall|pkill'
     $aliases='ac|chdir|clc|clhy|cli|clp|cls|clv|cnsn|cp|cpi|cpp|cvpa|dbp|diff|dir|dnsn|ebp|epal|epcsv|erase|etsn|exsn|fc|fhx|fl|ft|fw|gal|gbp|gc|gci|gcm|gcs|gdr|gerr|ghy|gi|gjb|gl|gm|gmo|gp|gps|gpv|gsn|gsv|gu|gv|icm|iex|ihy|ii|ipal|ipcsv|ipmo|irm|iwr|kill|man|md|mi|mp|nal|ndr|ni|nmo|nsn|nv|ogv|oh|popd|ps|pushd|pwd|rbp|rcjb|rcsn|rd|rdr|ren|ri|rjb|rmdir|rmo|rni|rnp|rp|rsn|rv|rvpa|sajb|sal|saps|sasv|sbp|shcm|si|sl|sls|sp|spjb|spps|spsv|sv|tee|wjb|clear|compare|copy|group|history|h|mount|move|measure|r|select|set|sleep|sort|start|type|where|write|go|make|service'
     $introducer='\b(?:run|execute|invoke|launch|call|please|try|perform|start|open|then|next|afterwards|finally) +(?:the +)?'
     $boundary="(?:\A|[.,]\s+|\(\s*|$introducer)\s*"
     $command="(?:$tools|$aliases)(?:\.exe)?"
     # Reject explicit command-introducing imperative clauses independently of
     # the executable vocabulary. A descriptive brief is not a list of steps.
-    if($Text -match '(?i)(?:\A|[.,]\s+|\(\s*)\s*(?:(?:then|next|afterwards|finally|please)\s+)*(?:run|execute|invoke|launch|call|start|open)\s+\S' -or
+    # Explicit execution requests are denied anywhere in the prose, including
+    # subordinate clauses before review and arbitrary unknown executables.
+    if($Text -match '(?i)\b(?:run|execute|invoke|launch|call|start|open)\s+(?:the\s+)?\S' -or
         $Text -match '(?i)(?<!\S)-{1,2}[A-Za-z0-9][A-Za-z0-9-]*(?=\s|[.,)]|\z)'){return $false}
     if($Text -match "(?i)$boundary$command(?=\s|[.,)]|\z)" -or
         $Text -match "(?i)(?<![A-Za-z0-9_.-])(?:$tools)(?:\.exe)?[ ]+\S" -or

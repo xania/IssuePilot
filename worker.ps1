@@ -586,7 +586,7 @@ try {
             $planningHistory=if($priorReview -and $priorReview.PSObject.Properties['reviewHistory']){$priorReview.reviewHistory}
             if(!$planningHistory -and $phasePull -gt 0 -and (Get-Variable -Name handoffsVerified -ValueOnly -ErrorAction SilentlyContinue)){
                 $verifiedCorrection=Get-LocalCorrectionHandoff
-                $planningHistory=Read-PhaseCorrectionHistory $phaseRoot $repo $n $initialRefs.Head $baseSha $phaseGoal $phasePull $verifiedCorrection
+                $planningHistory=Read-PhaseCorrectionHistory $phaseRoot $repo $n $initialRefs.Head $baseSha $phaseGoal $phasePull $verifiedCorrection $initialRefs.Pull
             }
             Save-PhaseHandover $phaseRoot $repo $n $implementationStartHead $baseSha 'planning' $phaseGoal $phasePaths @() $phasePull 'planned' $priorFindings -ReviewHistory $planningHistory
             $implementationPhaseTrial=New-PhaseKnowledgeTrial $phaseRoot $cfg $repo $n $implementationStartHead $baseSha 'implementation' $phaseGoal $phasePaths $runDir $phaseResolve $phasePull -RecordOnlyWhenOff
