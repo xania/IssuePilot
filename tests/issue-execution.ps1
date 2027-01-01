@@ -1,6 +1,7 @@
 $ErrorActionPreference='Stop'
 Set-StrictMode -Version Latest
 . "$PSScriptRoot/../issue-execution.ps1"
+. "$PSScriptRoot/../issue-execution-dispatch.ps1"
 function Move-StateFileWithRetry($Source,$Destination){[IO.File]::Move($Source,$Destination,$true)}
 function Assert-Throws([scriptblock]$Action){$caught=$false;try{& $Action|Out-Null}catch{$caught=$true};if(!$caught){throw 'Expected rejection.'}}
 $root=Join-Path ([IO.Path]::GetTempPath()) ('issue-execution-test-'+[guid]::NewGuid().ToString('N'))
@@ -94,6 +95,15 @@ try{
     }finally{
         foreach($job in $jobs){if($job.State -in 'Running','NotStarted'){Stop-Job $job};Remove-Job $job}
     }
+    $dispatch=Open-IssueExecutionAttempt $root 'fixture/dispatch' 12 implementation high $actor
+    Assert-Throws {Open-IssueExecutionAttempt $root 'fixture/dispatch' 12 implementation high $other}
+    $finished=Close-IssueExecutionAttempt $root $dispatch completed
+    if($finished.claim -or $finished.cursor -ne 3 -or $finished.tasks[0].status -cne 'completed'){throw 'Dispatch completion did not persist/release the claim.'}
+    $review=Open-IssueExecutionAttempt $root 'fixture/dispatch' 12 review high $other ('a'*40) ('b'*40)
+    if($review.context.task -eq $dispatch.context.task -or $review.fence -le $dispatch.fence){throw 'Next same-issue task reused the prior identity.'}
+    Assert-Throws {Close-IssueExecutionAttempt $root $dispatch completed}
+    $done=Close-IssueExecutionAttempt $root $review deferred
+    if($done.claim -or $done.cursor -ne 6 -or $done.tasks.Count -ne 2 -or $done.tasks[1].status -cne 'deferred'){throw 'Deferred review attempt not preserved.'}
     'PASS: per-issue durable events, cursor, idempotent replay, exact task identity, scope isolation and atomic revisions.'
 }finally{
     $resolved=(Resolve-Path -LiteralPath $root).Path

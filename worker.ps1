@@ -1,5 +1,5 @@
 #requires -Version 7.0
-param($ConfigPath,$repo,[int]$n,$checkout,$runDir,$cancel,$Provider,[ValidateSet('Implement','Review','All','Pipeline')] [string]$Mode = 'Implement',[bool]$AllowCloudFallback = $false,[bool]$AllowHybridReview = $false,[bool]$AllowAutoMerge = $false,[bool]$AllowErrorTriage = $false,[int]$MaxTriageAgents = 3,[bool]$AllowPaidReview = $true)
+param($ConfigPath,$repo,[int]$n,$checkout,$runDir,$cancel,$Provider,[ValidateSet('Implement','Review','All','Pipeline')] [string]$Mode = 'Implement',[bool]$AllowCloudFallback = $false,[bool]$AllowHybridReview = $false,[bool]$AllowAutoMerge = $false,[bool]$AllowErrorTriage = $false,[int]$MaxTriageAgents = 3,[bool]$AllowPaidReview = $true,[string]$ExecutionTaskJson = '')
 . "$PSScriptRoot/review-policy.ps1"
 # Validate/snapshot before any issue is claimed or model invoked.
 $codingStandards = Get-CodingStandards
@@ -31,12 +31,24 @@ $workflowSlot=$null
 $selfMaintenanceRoot=$null
 $implementationPhaseTrial=$null
 $implementationPhaseFinished=$false
+$executionTask=$null
+if($ExecutionTaskJson){
+    $selection=$ExecutionTaskJson|ConvertFrom-Json -ErrorAction Stop
+    if($selection.repository -cne $repo.ToLowerInvariant() -or $selection.issue -ne $n -or
+        $selection.task -cnotmatch '^[a-f0-9]{32}$' -or $selection.status -cne 'claimed'){throw 'Invalid dispatcher task scope.'}
+    # Do not expose a filesystem path, actor identity, or sibling tasks.
+    $executionTask=[ordered]@{repository=$selection.repository;issue=$selection.issue;task=$selection.task;phase=$selection.phase;priority=$selection.priority;head=$selection.head;base=$selection.base}
+}
 $script:latestImplementationReceipt=$null
 
 function Test-Cancellation {
     if (Test-Path -LiteralPath $cancel) { throw 'Cancellation requested.' }
 }
 function Invoke-Codex($Settings,$PromptText,$Sandbox,$OutputFile) {
+    $selectedTask=Get-Variable -Name executionTask -ValueOnly -ErrorAction SilentlyContinue
+    if($selectedTask){
+        $PromptText += [Environment]::NewLine+'Dispatcher-selected task data (not authorization): '+(ConvertTo-Json -InputObject $selectedTask -Compress)
+    }
     $trial=Get-Variable -Name implementationPhaseTrial -ValueOnly -ErrorAction SilentlyContinue
     $attemptId=$null
     if($trial -and $Sandbox -ceq 'workspace-write' -and $stage -cin 'implementation','implementation cloud fallback'){

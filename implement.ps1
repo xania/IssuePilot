@@ -18,6 +18,12 @@ $ConfigPath = (Resolve-Path -LiteralPath $ConfigPath -ErrorAction Stop).Path
 . "$PSScriptRoot/common.ps1"
 . "$PSScriptRoot/verification.ps1"
 . "$PSScriptRoot/review-followups.ps1"
+. "$PSScriptRoot/issue-execution.ps1"
+. "$PSScriptRoot/issue-execution-dispatch.ps1"
+$executionEnabled=!$DryRun -and $cfg.PSObject.Properties['executionStatePilot'] -and $cfg.executionStatePilot -eq $true
+if($cfg.PSObject.Properties['executionStatePilot'] -and $cfg.executionStatePilot -isnot [bool]){throw 'executionStatePilot must be a boolean.'}
+$executionRoot=Split-Path $locks -Parent
+$executionActor=if($executionEnabled){New-IssueExecutionActorId}else{''}
 foreach ($flag in 'cloudFallback','hybridReview','autoMerge','errorTriage') {
     if ($cfg.PSObject.Properties[$flag] -and $cfg.$flag -isnot [bool]) { throw "$flag must be a boolean." }
 }
@@ -117,7 +123,8 @@ function Get-Queue {
             if (!$kind -or !(Test-JobMode $kind $Mode)) { continue }
             if ($kind -ne 'closed' -and (Test-Blocked $item $name)) { Write-Host "Blocked: $name#$($item.number)"; continue }
             [pscustomobject]@{Key=$key; Repo=$name; Number=$item.number; Title=$item.title; Kind=$kind
-                Priority=(Get-JobPriority $kind @($item.labels.name)); Created=[datetime]$item.created_at}
+                Priority=(Get-JobPriority $kind @($item.labels.name)); Created=[datetime]$item.created_at
+                ExecutionPriority=if('priority-high' -in @($item.labels.name)){'high'}elseif('priority-low' -in @($item.labels.name)){'low'}else{'normal'}}
         } catch { Write-Warning "$name#$($item.number) skipped: $_"; $script:failed++ }
     }
 }
@@ -151,10 +158,11 @@ try {
         foreach ($id in @($active.Keys)) {
             $entry = $active[$id]
             if ($entry.Job.State -in 'Running','NotStarted') { continue }
+            $attemptOutcome='completed'
             try {
                 Receive-Job $entry.Job -ErrorAction Stop | Out-Host
                 if ($entry.Job.State -ne 'Completed') { throw $entry.Job.State }
-                if (Test-Path -LiteralPath (Join-Path $entry.Dir 'paused')) { $deferred = $true }
+                if (Test-Path -LiteralPath (Join-Path $entry.Dir 'paused')) { $deferred = $true; $attemptOutcome='deferred' }
                 else {
                     $completed++
                     if (Test-Path -LiteralPath (Join-Path $entry.Dir 'pipeline-next')) {
@@ -163,8 +171,13 @@ try {
                     }
                 }
             } catch {
+                $attemptOutcome='failed'
                 $failed++; Write-Warning "$id failed: $_"
                 if ($allowErrorTriage -and (Test-Path -LiteralPath (Join-Path $entry.Dir 'pipeline-next')) -and (Get-Content -LiteralPath (Join-Path $entry.Dir 'pipeline-next') -TotalCount 1) -eq 'error-triage') { $deferred=$true }
+            }
+            if($entry.Execution){
+                try {$null=Close-IssueExecutionAttempt $executionRoot $entry.Execution $attemptOutcome}
+                catch { $failed++; Write-Warning "Local execution state could not record $id : $_" }
             }
             Remove-Job $entry.Job
             $active.Remove($id)
@@ -207,8 +220,30 @@ try {
             # finish first, but do not starve local work during a hosted quota pause.
             if ($item.Kind -in 'implement','recover','merge-conflict' -and $allowErrorTriage -and ($activeKinds -contains 'triage' -or @($queue|Where-Object Kind -eq 'triage').Count) -and !(Get-BlockingUsagePause)) { $queue.Enqueue($item); continue }
             $dir = Join-Path $run "$($item.Key)-$([guid]::NewGuid().ToString('N'))"
-            $job = Start-Job -ScriptBlock { param($scriptFile) & $scriptFile @args } -ArgumentList "$PSScriptRoot/worker.ps1",$ConfigPath,$item.Repo,$item.Number,$checkout,$dir,$cancel,$selectedProvider,$Mode,$allowCloudFallback,$allowHybridReview,$allowAutoMerge,$allowErrorTriage,$maxTriageAgents,$allowPaidReview
-            $active[$item.Key] = @{Job=$job; Item=$item; Dir=$dir; Start=[datetime]::UtcNow}
+            $execution=$null
+            $taskContext=''
+            if($executionEnabled){
+                $phase=Get-IssueExecutionPhase $item.Kind
+                if($phase){
+                    try {
+                        $head=$base=''
+                        if($phase -cin 'review','merge'){
+                            $pull=Get-OpenPR $item.Repo $item.Number
+                            if(!$pull -or $pull.headRefOid -cnotmatch '^[a-f0-9]{40}$' -or $pull.baseRefOid -cnotmatch '^[a-f0-9]{40}$'){throw 'Exact candidate unavailable for local task.'}
+                            $head=$pull.headRefOid;$base=$pull.baseRefOid
+                        }
+                        $execution=Open-IssueExecutionAttempt $executionRoot $item.Repo $item.Number $phase $item.ExecutionPriority $executionActor $head $base
+                        $taskContext=ConvertTo-Json -InputObject $execution.context -Compress
+                    }catch{Write-Warning "Local execution claim deferred $($item.Key): $_";continue}
+                }
+            }
+            try {
+                $job = Start-Job -ScriptBlock { param($scriptFile) & $scriptFile @args } -ArgumentList "$PSScriptRoot/worker.ps1",$ConfigPath,$item.Repo,$item.Number,$checkout,$dir,$cancel,$selectedProvider,$Mode,$allowCloudFallback,$allowHybridReview,$allowAutoMerge,$allowErrorTriage,$maxTriageAgents,$allowPaidReview,$taskContext
+            }catch{
+                if($execution){$null=Close-IssueExecutionAttempt $executionRoot $execution 'failed'}
+                throw
+            }
+            $active[$item.Key] = @{Job=$job; Item=$item; Dir=$dir; Start=[datetime]::UtcNow;Execution=$execution}
             Write-Host "Started $($item.Repo)#$($item.Number) | $dir"
         }
         if ([datetime]::UtcNow -ge $refresh) {
