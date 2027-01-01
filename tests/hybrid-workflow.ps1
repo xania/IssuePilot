@@ -576,6 +576,27 @@ try {
     $checks='passed'
     Invoke-HybridAutoMerge 'head' 'base' -Wait
     if($merges -or $disposition -ne 'human-review' -or $reason -cne 'Repository fixture/project; branch readypilot/issue-36. Fixture foreign pin' -or !(Test-Path (Join-Path $locks "$key.integration-hold")) -or ($calls -join ',') -ne 'Codex/read-only'){throw 'Resumed CI gate bypassed submodule trust hold'}
+    Reset-Test 'submodule-unmerged';$checks='passed'
+    & {
+        $dependencyMerged=$false
+        function Confirm-MergeSubmoduleSnapshot($Sha,$BaseSha) {
+            if($Sha -cne 'head' -or $BaseSha -cne 'base'){throw 'Wrong merge snapshot'}
+            if(!$dependencyMerged){throw (New-SubmoduleMergePending 'fixture/module' ('a'*40))}
+        }
+        Invoke-HybridReview ("Review fixture." + [Environment]::NewLine + (Get-CodingStandards)) 'head' 'base' -CloudOnly
+        if($merges -or $disposition -ne 'agent-approved' -or
+            !(Test-CiReviewApproval (Read-CiReviewApproval $key) (Get-HybridPR)) -or
+            (Test-Path (Join-Path $locks "$key.integration-hold")) -or
+            (Get-Content (Join-Path $runDir 'pipeline-next')) -ne 'ci-gate' -or
+            ($calls -join ',') -ne 'Codex/read-only'){
+            throw 'Unmerged submodule discarded review approval, started a model or allowed merge.'
+        }
+        $dependencyMerged=$true
+        Invoke-HybridAutoMerge 'head' 'base' -Wait
+        if($merges -ne 1 -or ($calls -join ',') -ne 'Codex/read-only'){
+            throw 'Merged submodule dependency did not resume the saved approval without paid review.'
+        }
+    }
     Reset-Test 'stale-ci-evidence';$checks='passed'
     Invoke-HybridReview ("Review fixture." + [Environment]::NewLine + (Get-CodingStandards)) 'head' 'base' -CloudOnly
     if($merges -or $disposition -ne 'agent-approved'){throw 'Stale CI evidence permitted merge or discarded code review'}
