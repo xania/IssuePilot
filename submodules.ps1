@@ -141,6 +141,7 @@ function ConvertFrom-SubmoduleDeclarations([string]$Raw) {
 }
 
 function New-SubmoduleProofFailure([string]$Pin,$Failure) {
+    if (Test-SubmoduleMergePending $Failure) {return $Failure.Exception}
     if ($Failure.Exception.Data.Contains('issuepilot-submodule-public')) {return $Failure.Exception}
     $reason='Submodule source or commit-range provenance could not be verified.'
     if ($Failure.Exception.Message -cmatch '^Unverified or foreign submodule commit [a-f0-9]{40}\.$') {
@@ -211,7 +212,7 @@ function Get-CommitSubmoduleSources([string]$Tree,[string]$Head,[string[]]$Appro
 }
 # Inspect verified remote trees through immutable GitHub object metadata;
 # no candidate-controlled files, hooks, filters or checkout are used.
-function Assert-RemoteSubmoduleChildren($Snapshot,$Owner,[int]$Depth=0,[scriptblock]$ReadMetadata={param($endpoint) Get-SubmoduleGitHubData $endpoint},[scriptblock]$ReadSnapshot={param($url,$pin,$owner) Get-VerifiedSubmoduleSnapshot $url $pin $owner}) {
+function Assert-RemoteSubmoduleChildren($Snapshot,$Owner,[int]$Depth=0,[scriptblock]$ReadMetadata={param($endpoint) Get-SubmoduleGitHubData $endpoint},[scriptblock]$ReadSnapshot={param($url,$pin,$owner) Get-VerifiedSubmoduleSnapshot $url $pin $owner},[switch]$EmitSnapshots) {
     if ($Depth -ge 32 -or $Snapshot.Tree -cnotmatch '^[a-f0-9]{40}$'){throw 'Incomplete or excessively nested submodule tree evidence.'}
     $tree=& $ReadMetadata "repos/$($Snapshot.Repository)/git/trees/$($Snapshot.Tree)?recursive=1"
     if ($tree.sha -cne $Snapshot.Tree -or $tree.truncated -isnot [bool] -or $tree.truncated -or $tree.tree -isnot [array]){throw 'Incomplete immutable submodule tree.'}
@@ -240,7 +241,8 @@ function Assert-RemoteSubmoduleChildren($Snapshot,$Owner,[int]$Depth=0,[scriptbl
         try {
             $source=Get-SubmoduleSource $pin $declarations @()
             $child=& $ReadSnapshot $source.Url $source.Commit $Owner
-            Assert-RemoteSubmoduleChildren $child $Owner ($Depth+1) $ReadMetadata $ReadSnapshot
+            if($EmitSnapshots){$child}
+            Assert-RemoteSubmoduleChildren $child $Owner ($Depth+1) $ReadMetadata $ReadSnapshot -EmitSnapshots:$EmitSnapshots
         } catch {throw (New-SubmoduleProofFailure $pin.Commit $_)}
     }
 }
@@ -254,6 +256,70 @@ function Assert-SubmoduleCommitSources([string]$Tree,[string]$Head,$Config) {
             } catch {throw (New-SubmoduleProofFailure $source.Commit $_)}
         }
     } catch {throw (New-SubmoduleProofFailure $Head $_)}
+}
+# This extra, non-executing ancestry check runs only at final parent merge.
+# Reuse the exact committed gitlink/source parser and nested immutable
+# GitHub tree reader. An ordinary repository returns no snapshots or network
+# lookups. Independent review continues to allow owner-provenance side pins.
+function Get-MergeSubmoduleReachability([string]$Checkout,[string]$Head,$Config,[scriptblock]$ReadMetadata={param($endpoint) Get-SubmoduleGitHubData $endpoint}) {
+    try{
+        $sources=@(Get-CommitSubmoduleSources $Checkout $Head)
+        if(!$sources.Count){return}
+        $owner=if($Config -and $Config.PSObject.Properties['submoduleOwner']){$Config.submoduleOwner}
+        $requireReachable={
+            param($url,$pin,$identity)
+            Get-VerifiedSubmoduleSnapshot $url $pin $identity $ReadMetadata -RequireDefaultBranchReachable
+        }
+        foreach($source in $sources){
+            try{
+                $snapshot=& $requireReachable $source.Url $source.Commit $owner
+                $snapshot
+                Assert-RemoteSubmoduleChildren $snapshot $owner 0 $ReadMetadata $requireReachable -EmitSnapshots
+            }catch{throw (New-SubmoduleProofFailure $source.Commit $_)}
+        }
+    }catch{throw (New-SubmoduleProofFailure $Head $_)}
+}
+# Recheck every recursively verified default tip after the normal guarded
+# checkout and before the final exact parent PR check. If a tip moved, the
+# status-only worker re-evaluates it next scan rather than trusting stale proof.
+function Assert-MergeSubmoduleDefaultsCurrent([object[]]$Snapshots,$Config,[scriptblock]$ReadMetadata={param($endpoint) Get-SubmoduleGitHubData $endpoint}) {
+    if(!$Snapshots.Count){return}
+    $owner=if($Config -and $Config.PSObject.Properties['submoduleOwner']){$Config.submoduleOwner}
+    foreach($snapshot in $Snapshots){
+        try{
+            if(!$owner -or $snapshot.Repository -cnotmatch '^[A-Za-z0-9-]{1,39}/[A-Za-z0-9_.-]{1,100}$' -or
+                $snapshot.Pin -cnotmatch '^[a-f0-9]{40}$' -or $snapshot.Base -cnotmatch '^[a-f0-9]{40}$' -or
+                ($snapshot.RepositoryId -isnot [int] -and $snapshot.RepositoryId -isnot [long]) -or $snapshot.RepositoryId -le 0 -or
+                $snapshot.Default -isnot [string] -or [string]::IsNullOrWhiteSpace($snapshot.Default)){
+                throw 'Invalid verified submodule merge snapshot.'
+            }
+            $info=& $ReadMetadata "repos/$($snapshot.Repository)"
+            if($info.full_name -cne $snapshot.Repository -or $info.id -ne $snapshot.RepositoryId -or
+                $info.owner.id -ne $owner.id -or $info.owner.login -ine $owner.login){
+                throw 'Submodule repository owner or default branch could not be verified.'
+            }
+            if($info.default_branch -cne $snapshot.Default){
+                throw (New-SubmoduleMergePending $snapshot.Repository $snapshot.Pin -RefChanged)
+            }
+            $encoded=[uri]::EscapeDataString($snapshot.Default)
+            $ref=& $ReadMetadata "repos/$($snapshot.Repository)/git/ref/heads/$encoded"
+            if($ref.ref -cne "refs/heads/$($snapshot.Default)" -or $ref.object.type -cne 'commit' -or $ref.object.sha -cnotmatch '^[a-f0-9]{40}$'){
+                throw 'Invalid submodule default-branch tip.'
+            }
+            $latestInfo=& $ReadMetadata "repos/$($snapshot.Repository)"
+            if($latestInfo.full_name -cne $snapshot.Repository -or $latestInfo.id -ne $snapshot.RepositoryId -or
+                $latestInfo.owner.id -ne $owner.id -or $latestInfo.owner.login -ine $owner.login -or
+                $latestInfo.default_branch -isnot [string] -or [string]::IsNullOrWhiteSpace($latestInfo.default_branch)){
+                throw 'Submodule repository owner or default branch could not be verified.'
+            }
+            if($latestInfo.default_branch -cne $snapshot.Default){
+                throw (New-SubmoduleMergePending $snapshot.Repository $snapshot.Pin -RefChanged)
+            }
+            if($ref.object.sha -cne $snapshot.Base){
+                throw (New-SubmoduleMergePending $snapshot.Repository $snapshot.Pin -RefChanged)
+            }
+        }catch{throw (New-SubmoduleProofFailure $snapshot.Pin $_)}
+    }
 }
 function Assert-SubmoduleGitConfig([string[]]$Git) {
     # The worker supplies hooksPath, disables recursion and leaves LFS filters
