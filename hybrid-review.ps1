@@ -416,6 +416,7 @@ function Invoke-HybridReview($ReviewPrompt,[string]$Sha,[string]$MergeBase,[swit
         $localVerdict='HUMAN_REVIEW'; $report='Local review did not provide a valid conclusion. No runtime tests verified.'
         # A preliminary invocation has no optional knowledge context, but is still a measured part of the review cost.
         $reviewPhaseTrial=$null
+        $reviewPromptEvidence=$null
         try{
             $phaseRoot=Join-Path (Split-Path $locks -Parent) 'knowledge-v1'
             $phaseGoal=Get-KnowledgeHash "$($issue.title)|$($issue.body)"
@@ -460,13 +461,16 @@ function Invoke-HybridReview($ReviewPrompt,[string]$Sha,[string]$MergeBase,[swit
         $task=$ReviewPrompt+[Environment]::NewLine+'Independently assess the exact PR diff and verified evidence. Do not edit code or invoke builds/restores in this read-only review. Return CHANGES_REQUESTED for ordinary actionable defects; HUMAN_REVIEW for confirmed hard-rule violations, unapproved exceptions, missing runtime verification or human decisions; APPROVED for code quality when every hard rule and implementation requirement is satisfied based on available evidence. Pending or not-yet-reported GitHub CI alone is not a code finding or a human decision; the dispatcher independently gates merge on required and all exact-head CI. Do not falsely claim tests passed.'+[Environment]::NewLine+$evidence
     }
     $reviewPhaseTrial=$null
+        $reviewPromptEvidence=$null
     try {
         $phaseRoot=Join-Path (Split-Path $locks -Parent) 'knowledge-v1'
         $phaseGoal=Get-KnowledgeHash "$($issue.title)|$($issue.body)"
         $phasePaths=@((Invoke-GuardedCheckoutGit $local @('diff','--name-only',"$DiffBase..$Sha")) -split '\r?\n'|Where-Object {$_})
         $phaseResolve={param($path) Get-PhaseBlob $worktree $Sha $path}
         $reviewPhaseTrial=New-PhaseKnowledgeTrial $phaseRoot $cfg $repo $n $Sha $MergeBase 'review' $phaseGoal $phasePaths $runDir $phaseResolve $pr.number -RecordOnlyWhenOff
-        $task=Add-PhaseKnowledgePrompt $task $reviewPhaseTrial
+        $reviewPrompt=New-PhaseKnowledgePrompt $task $reviewPhaseTrial
+        $task=$reviewPrompt.prompt
+        $reviewPromptEvidence=$reviewPrompt.evidence
     } catch {Write-Warning 'Optional phase knowledge unavailable; independent review continues.'}
     $task+=[Environment]::NewLine+(Get-ReviewFollowupInstructions)
     if ($repo -ceq 'xania/IssuePilot') { $task += [Environment]::NewLine + 'If you approve code quality but require wider CI, include one separate CI_GROUPS_JSON: line containing a JSON array of requested group names from integration, implementation-base, merge-conflict, parallel-review, remaining or full-regression, before any final FOLLOW_UPS_JSON. The trusted dispatcher can add labels and rerun; do not edit GitHub yourself.' }
@@ -486,11 +490,11 @@ function Invoke-HybridReview($ReviewPrompt,[string]$Sha,[string]$MergeBase,[swit
     $verdict=$reviewResult.verdict
     if($reviewPhaseTrial){
         try {
-            $phaseOutput=Read-PhaseKnowledgeOutput $phaseLines $reviewPhaseTrial $phaseResolve
-            $reviewPhaseTrial.deliveryConfirmed=$true
-            Complete-KnowledgeTrial $reviewPhaseTrial $phaseOutput.feedback $verdict $file
+            $phaseOutput=Read-PhaseKnowledgeOutput $phaseLines $reviewPhaseTrial $phaseResolve $reviewPromptEvidence
+            $completedReviewTrial=New-CompletedReviewTrial $reviewPhaseTrial $reviewPromptEvidence
+            Complete-KnowledgeTrial $completedReviewTrial $phaseOutput.feedback $verdict $file -ReviewDiscovery $phaseOutput.discovery
             Save-PhaseObservations $phaseRoot $phaseOutput.records
-            Save-PhaseHandover $phaseRoot $repo $n $Sha $MergeBase 'review' $phaseGoal $phasePaths $phaseOutput.records $pr.number $verdict $phaseOutput.findings -Verification $checks.State
+            Save-PhaseHandover $phaseRoot $repo $n $Sha $MergeBase 'review' $phaseGoal $phasePaths $phaseOutput.records $pr.number $verdict $phaseOutput.findings -Verification $checks.State -ReviewHistory $phaseOutput.reviewHistory
         } catch {Write-Warning 'Optional review telemetry could not be persisted.'}
     }
     $body=$reviewResult.body
