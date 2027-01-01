@@ -155,6 +155,9 @@ function Get-KnowledgeUsage([string]$AgentOutputFile) {
             $event=$document.RootElement
             # Item diagnostics and command output can contain their own error
             # and turn-like fields. Only the model event envelope is evidence.
+            # JsonDocument selects the last matching property. An ambiguous
+            # measurement envelope must never conceal failure or add usage.
+            if(@($event.EnumerateObject()|Where-Object {$_.Name -ceq 'type'}).Count -ne 1){$totals.complete=$false;continue}
             $type=$event.GetProperty('type').GetString()
             if($null -eq $type){$totals.complete=$false;continue}
             switch -CaseSensitive ($type){
@@ -165,7 +168,10 @@ function Get-KnowledgeUsage([string]$AgentOutputFile) {
                     # Completion-only captures can supply usage but cannot
                     # satisfy a start that appears later in the capture.
                     if($outstandingTurns -gt 0){$outstandingTurns--}
+                    if(@($event.EnumerateObject()|Where-Object {$_.Name -ceq 'usage'}).Count -ne 1){$totals.complete=$false;continue}
                     $usage=$event.GetProperty('usage')
+                    $names=@($usage.EnumerateObject()|ForEach-Object Name)
+                    if(@('input_tokens','cached_input_tokens','output_tokens'|Where-Object {$name=$_;@($names|Where-Object {$_ -ceq $name}).Count -ne 1}).Count){$totals.complete=$false;continue}
                     $inputCount=$usage.GetProperty('input_tokens').GetInt64()
                     $cachedCount=$usage.GetProperty('cached_input_tokens').GetInt64()
                     $outputCount=$usage.GetProperty('output_tokens').GetInt64()

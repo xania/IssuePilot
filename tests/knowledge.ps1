@@ -54,6 +54,20 @@ try {
     if($usage.complete -or $usage.turns -ne 1 -or $usage.input -ne 100){throw 'Malformed JSON contributed token counts'}
 
     $nested|Set-Content -LiteralPath "$usageFixture.jsonl"
+    foreach($ambiguous in @(
+        '{"type":"error","type":"item.completed"}',
+        '{"type":"turn.completed","usage":{"input_tokens":-1,"input_tokens":100,"cached_input_tokens":20,"output_tokens":50}}',
+        '{"type":"turn.completed","usage":{"input_tokens":100,"cached_input_tokens":-1,"cached_input_tokens":20,"output_tokens":50}}',
+        '{"type":"turn.completed","usage":{"input_tokens":100,"cached_input_tokens":20,"output_tokens":-1,"output_tokens":50}}',
+        '{"type":"turn.completed","usage":{"input_tokens":-1,"cached_input_tokens":0,"output_tokens":0},"usage":{"input_tokens":100,"cached_input_tokens":20,"output_tokens":50}}'
+    )){
+        @($nested)+@($ambiguous)|Set-Content -LiteralPath "$usageFixture.jsonl"
+        $usage=Get-KnowledgeUsage $usageFixture
+        if($usage.complete -or $usage.turns -ne 1 -or $usage.input -ne 100 -or $usage.output -ne 50){throw 'Ambiguous measurement property concealed failure or contributed usage'}
+    }
+    @($nested)+@('{"type":"item.completed","item":{"type":"error","type":"turn.completed"}}')|Set-Content -LiteralPath "$usageFixture.jsonl"
+    if(!(Get-KnowledgeUsage $usageFixture).complete){throw 'Irrelevant nested duplicate was treated as a measurement failure'}
+    $nested|Set-Content -LiteralPath "$usageFixture.jsonl"
     'incomplete'|Set-Content -LiteralPath "$usageFixture.jsonl.incomplete"
     if((Get-KnowledgeUsage $usageFixture).complete){throw 'Capture marked incomplete was certified'}
 
