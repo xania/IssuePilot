@@ -327,7 +327,7 @@ function Get-KnowledgePilotReport([string]$Root,[string]$RunsRoot,[switch]$ByIss
         $usage=@($legacy|Where-Object {$_.actualModelUsage})
         $actualInput=(Get-KnowledgeSum @($usage|ForEach-Object {$_.actualModelUsage}) input)+$measured.input
         $actualCached=(Get-KnowledgeSum @($usage|ForEach-Object {$_.actualModelUsage}) cached)+$measured.cached
-        $reviewInvocations=@($groupInvocations|Where-Object {$_.role -ceq 'independent-review' -and $_.launched -ne $false})
+        $reviewInvocations=@($groupInvocations|Where-Object {$_.role -ceq 'independent-review' -and $_.launched -eq $true})
         $recoveries=@($items|ForEach-Object {Get-KnowledgeRecoveryEvidence $_ $RunsRoot}|Where-Object {$_})
         $repairAttempts=@($recoveries|ForEach-Object {@($_.attempts)}|Where-Object {$_})
         $repairUsage=@($repairAttempts|Where-Object {$null -ne $_.input_tokens -and $null -ne $_.cached_input_tokens -and $null -ne $_.output_tokens})
