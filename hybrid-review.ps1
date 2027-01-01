@@ -161,8 +161,8 @@ function Get-ExactReviewChecks([string]$Sha,[string]$BaseSha,[switch]$ReadOnly) 
         $expansion=Read-HybridRecord 'ci-expansion'
         if($expansion){
             $progress=Advance-CiExpansion $expansion $current $Sha $BaseSha
-            if($progress -ceq 'pending'){$state='pending'}
-            elseif($progress -ceq 'unverified'){$state='unverified'}
+            if($progress -ceq 'pending' -and $state -cne 'failed'){$state='pending'}
+            elseif($progress -ceq 'unverified' -and $state -cnotin 'pending','failed'){$state='unverified'}
         }
     }
     if ($state -ceq 'passed' -and $repo -ceq 'xania/IssuePilot' -and 'Plan CI' -cin $all.Names) {

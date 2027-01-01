@@ -551,6 +551,26 @@ try {
     Reset-Test 'failed-among-pending';$checks='required-failed-all-pending'
     Invoke-HybridReview ("Review fixture." + [Environment]::NewLine + (Get-CodingStandards)) 'head' 'base' -CloudOnly
     if($merges -or $disposition -ne 'error' -or $calls.Count -ne 1){throw 'Pending CI hid an actual required failure'}
+    # A transient failure to inspect CI expansion cannot override observed live
+    # pending checks, nor hide a real failure while expansion itself is pending.
+    Reset-Test 'ci-expansion-pending-precedence'
+    & {
+        $repo='xania/IssuePilot'
+        function Get-HybridCheckState($Url,[switch]$Required) {
+            return [pscustomobject]@{State=if($Required){$requiredState}else{$allState};Names=@('Plan CI')}
+        }
+        function Read-HybridRecord($Suffix) { if($Suffix -ceq 'ci-expansion'){return @{fixture=$true}} }
+        function Advance-CiExpansion($Expansion,$Current,$Sha,$BaseSha) {return $expansionState}
+        foreach($case in @(
+            @{required='unverified';all='pending';expansion='unverified';expected='pending'},
+            @{required='blocked';all='pending';expansion='pending';expected='failed'},
+            @{required='blocked';all='pending';expansion='unverified';expected='failed'},
+            @{required='unverified';all='unverified';expansion='unverified';expected='unverified'}
+        )){
+            $requiredState=$case.required;$allState=$case.all;$expansionState=$case.expansion
+            if((Get-ExactReviewChecks 'head' 'base').State -cne $case.expected){throw 'CI expansion incorrectly displaced observed check evidence'}
+        }
+    }
     Reset-Test 'submodule-trust-blocked';$checks='pending'
     Invoke-HybridReview ("Review fixture." + [Environment]::NewLine + (Get-CodingStandards)) 'head' 'base' -CloudOnly
     $checks='passed'
