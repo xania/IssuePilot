@@ -50,7 +50,21 @@ function Assert-OwnerCommitProvenance($Commit,$Owner,[string]$Repository,$Reposi
     }
     throw "Unverified or foreign submodule commit $($Commit.sha)."
 }
-function Get-VerifiedSubmoduleSnapshot([string]$Url,[string]$Pin,$Owner,[scriptblock]$ReadMetadata={param($endpoint) Get-SubmoduleGitHubData $endpoint},[scriptblock]$ReadSignature={param($repository,$sha) Get-SubmoduleSignatureEvidence $repository $sha},$ReceiptPolicy,[scriptblock]$ReadReceipt) {
+# Not-yet-merged is a normal dependency, not a trust failure or a reason
+# for another paid review. Preserve this typed result through nested checks.
+function New-SubmoduleMergePending([string]$Repository,[string]$Pin,[switch]$RefChanged) {
+    if($Repository -cnotmatch '^[A-Za-z0-9-]{1,39}/[A-Za-z0-9_.-]{1,100}$' -or $Pin -cnotmatch '^[a-f0-9]{40}$'){
+        throw 'Invalid submodule merge dependency identity.'
+    }
+    $message=if($RefChanged){"Submodule $Repository default branch changed during merge verification for pin $Pin."}else{"Submodule $Repository pin $Pin is not yet reachable from its current default branch."}
+    $exception=[InvalidOperationException]::new($message)
+    $exception.Data['issuepilot-submodule-merge-pending']=$true
+    return $exception
+}
+function Test-SubmoduleMergePending($Failure) {
+    return $Failure.Exception.Data.Contains('issuepilot-submodule-merge-pending')
+}
+function Get-VerifiedSubmoduleSnapshot([string]$Url,[string]$Pin,$Owner,[scriptblock]$ReadMetadata={param($endpoint) Get-SubmoduleGitHubData $endpoint},[scriptblock]$ReadSignature={param($repository,$sha) Get-SubmoduleSignatureEvidence $repository $sha},$ReceiptPolicy,[scriptblock]$ReadReceipt,[switch]$RequireDefaultBranchReachable) {
     if (!$Owner -or $Owner.login -isnot [string] -or $Owner.login -cnotmatch '^[A-Za-z0-9](?:[A-Za-z0-9-]{0,38})$' -or
         ($Owner.id -isnot [int] -and $Owner.id -isnot [long]) -or $Owner.id -le 0) { throw 'Submodule owner policy is absent or invalid.' }
     if ($Pin -cnotmatch '^[a-f0-9]{40}$' -or $Url -cnotmatch '^https://github\.com/([A-Za-z0-9-]+)/([A-Za-z0-9_.-]+?)(?:\.git)?$') {
@@ -67,10 +81,22 @@ function Get-VerifiedSubmoduleSnapshot([string]$Url,[string]$Pin,$Owner,[scriptb
     $default=[uri]::EscapeDataString($info.default_branch)
     $tip=& $ReadMetadata "repos/$repository/git/ref/heads/$default"
     if ($tip.ref -cne "refs/heads/$($info.default_branch)" -or $tip.object.type -cne 'commit' -or $tip.object.sha -cnotmatch '^[a-f0-9]{40}$') { throw 'Invalid submodule default-branch tip.' }
-    $range=Get-VerifiedCommitRange $repository $info.id $tip.object.sha $Pin $Owner $ReadMetadata $ReadSignature $ReceiptPolicy $ReadReceipt
+    $range=Get-VerifiedCommitRange $repository $info.id $tip.object.sha $Pin $Owner $ReadMetadata $ReadSignature $ReceiptPolicy $ReadReceipt -RequireDefaultBranchReachable:$RequireDefaultBranchReachable
     $latest=& $ReadMetadata "repos/$repository/git/ref/heads/$default"
-    if ($latest.object.sha -cne $tip.object.sha) { throw 'Submodule default branch changed during authorization.' }
+    if ($latest.object.sha -cne $tip.object.sha) {
+        if($RequireDefaultBranchReachable -and $latest.ref -ceq "refs/heads/$($info.default_branch)" -and
+            $latest.object.type -ceq 'commit' -and $latest.object.sha -cmatch '^[a-f0-9]{40}$'){
+            throw (New-SubmoduleMergePending $info.full_name $Pin -RefChanged)
+        }
+        throw 'Submodule default branch changed during authorization.'
+    }
     $latestInfo=& $ReadMetadata "repos/$repository"
+    if($RequireDefaultBranchReachable -and $latestInfo.full_name -ceq $info.full_name -and
+        $latestInfo.id -eq $info.id -and $latestInfo.owner.id -eq $Owner.id -and
+        $latestInfo.owner.login -ieq $Owner.login -and $latestInfo.default_branch -is [string] -and
+        ![string]::IsNullOrWhiteSpace($latestInfo.default_branch) -and $latestInfo.default_branch -cne $info.default_branch){
+        throw (New-SubmoduleMergePending $info.full_name $Pin -RefChanged)
+    }
     if ($latestInfo.full_name -cne $info.full_name -or $latestInfo.id -ne $info.id -or
         $latestInfo.owner.id -ne $Owner.id -or $latestInfo.default_branch -cne $info.default_branch -or
         $latest.ref -cne "refs/heads/$($info.default_branch)" -or $latest.object.type -cne 'commit' -or $latest.object.sha -cne $tip.object.sha) {
@@ -94,7 +120,7 @@ function Assert-CommitProvenance($Commit,$Owner,[string]$Repository,$RepositoryI
         return [pscustomobject]@{Commit=$proof.commit;Tree=$proof.tree;Parents=@($proof.parents)}
     }catch{throw "Unverified or foreign submodule commit $($Commit.sha)."}
 }
-function Get-VerifiedCommitRange([string]$Repository,$RepositoryId,[string]$Base,[string]$Head,$Owner,[scriptblock]$ReadMetadata,[scriptblock]$ReadSignature,$ReceiptPolicy,[scriptblock]$ReadReceipt) {
+function Get-VerifiedCommitRange([string]$Repository,$RepositoryId,[string]$Base,[string]$Head,$Owner,[scriptblock]$ReadMetadata,[scriptblock]$ReadSignature,$ReceiptPolicy,[scriptblock]$ReadReceipt,[switch]$RequireDefaultBranchReachable) {
     if($Repository -cnotmatch '^[A-Za-z0-9-]{1,39}/[A-Za-z0-9_.-]{1,100}$' -or
        $Base -cnotmatch '^[a-f0-9]{40}$' -or $Head -cnotmatch '^[a-f0-9]{40}$' -or
        ($RepositoryId -isnot [int] -and $RepositoryId -isnot [long]) -or $RepositoryId -le 0){
@@ -114,6 +140,21 @@ function Get-VerifiedCommitRange([string]$Repository,$RepositoryId,[string]$Base
             $comparison.total_commits -lt 0 -or $comparison.total_commits -gt 10000 -or
             $comparison.ahead_by -ne $comparison.total_commits -or $comparison.commits -isnot [array]) {
             throw 'Incomplete submodule commit range metadata.'
+        }
+        # Only final merge requires the exact pin in default history. A zero
+        # ahead count and a merge base equal to the pin prove reachability,
+        # including older ancestors; mere commit existence is insufficient.
+        if($RequireDefaultBranchReachable){
+            if((($comparison.total_commits -eq 0) -ne ($comparison.status -cin 'behind','identical')) -or
+                (($comparison.status -ceq 'identical') -ne ($Base -ceq $Head)) -or
+                ($comparison.total_commits -gt 0 -and ($comparison.commits.Count -eq 0 -or
+                    $comparison.commits.Count -gt 100 -or $comparison.commits.Count -gt $comparison.total_commits -or
+                    $comparison.merge_base_commit.sha -ceq $Head))){
+                throw 'Incomplete submodule commit range metadata.'
+            }
+            if($comparison.total_commits -gt 0){
+                throw (New-SubmoduleMergePending $Repository $Head)
+            }
         }
         if ($null -eq $total) {
             $total=$comparison.total_commits
