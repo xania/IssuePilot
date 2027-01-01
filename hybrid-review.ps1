@@ -135,8 +135,9 @@ function Get-ExactReviewChecks([string]$Sha,[string]$BaseSha,[switch]$ReadOnly) 
     $required=Get-HybridCheckState $pr.url -Required
     $all=Get-HybridCheckState $pr.url
     $state=if($required.State -eq 'blocked' -or $all.State -eq 'blocked'){'failed'}
-        elseif($required.State -eq 'unverified' -or $all.State -eq 'unverified'){'unverified'}
+        # An aggregate required check can appear only after preceding jobs finish.
         elseif($required.State -eq 'pending' -or $all.State -eq 'pending'){'pending'}
+        elseif($required.State -eq 'unverified' -or $all.State -eq 'unverified'){'unverified'}
         elseif($required.State -eq 'passed' -and $all.State -eq 'passed'){
             Get-ExactCommitCiState $repo $Sha (@($required.Names)+@($all.Names))
         } else{'unverified'}
@@ -234,6 +235,7 @@ function Invoke-HybridAutoMerge([string]$Sha,[string]$BaseSha,[switch]$Wait) {
         $checks=Get-ExactReviewChecks $Sha $BaseSha
         if($checks.State -eq 'stale'){Requeue-StaleReview $checks.Current $Sha $BaseSha;return}
         if($checks.State -eq 'failed'){Set-ReviewCiFailure;return}
+        if($checks.State -ceq 'pending'){Set-RunStage 'waiting for CI checks';break}
         if($checks.State -eq 'unverified' -and !$policy -and $Wait -and $poll -eq $polls-1){
             Request-Human "Automatic merge stopped: required CI checks remain absent or unverified for $($pr.url).";return
         }
@@ -252,6 +254,7 @@ function Invoke-HybridAutoMerge([string]$Sha,[string]$BaseSha,[switch]$Wait) {
                     # Marking ready can trigger another CI run. Keep approval.
                     if($final.State -eq 'unverified' -and !$policy -and $Wait -and $poll -eq $polls-1){Request-Human 'CI evidence remains unverified after marking ready.';return}
                     Set-RunStage 'waiting for CI checks'
+                    if($final.State -ceq 'pending'){break}
                 } elseif($final.State -ne 'passed' -or $current.isDraft -or $current.mergeable -ne 'MERGEABLE' -or
                     $current.mergeStateStatus -ne 'CLEAN' -or $current.reviewDecision -eq 'CHANGES_REQUESTED' -or
                     !(Test-CiReviewApproval (Read-CiReviewApproval $key) $current) -or
