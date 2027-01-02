@@ -290,3 +290,11 @@ Evidence is local-only in the existing trusted locks directory, keyed by exact c
     Get-RepositoryMeasurementReport "<trusted IssuePilot locks directory>" | ConvertTo-Json -Depth 5
 
 The independent reviewer receives bounded diagnostic evidence only for the exact reviewed scope. Advisory metrics do not create hard violations, escalation, automatic retries or blocked merges. Missing or broken providers report not-measured, never zero. Required CI, independent review and mandatory verification still apply.
+
+### Acceptance-first independent review
+
+For an issue with an explicit Markdown **Acceptance criteria** (or **Acceptatiecriteria**) heading and up to six single-line list items, the existing private implementation handover can include a compact `acceptance` array. The dispatcher assigns AC1, AC2, etc. from the issue, accepts one bounded factual claim per criterion, binds each changed source/test path to its exact candidate blob, and stores the map in the existing implementation phase handover. A missing, malformed, unsafe, incomplete, stale or foreign map falls back to normal independent review. Oversized or unstructured criteria lists also use normal review rather than silently omitting requirements.
+
+The independent reviewer starts with these claims and the dispatcher-observed exact head/base CI snapshot. Its state is aggregate evidence, not proof that a particular criterion is tested. Unknown, unverified or pending evidence is not success. Independently inspect source and test evidence, relevant dependencies, risk, composition and other mandatory code-quality requirements. The full independent diff review and all existing verification, CI, provenance, and merge gates remain unchanged. No new model invocation or storage layer is introduced.
+
+The existing phase context byte/token estimate and measured model usage include the added map. Actual savings require comparing observed review invocations; the map itself adds context and no reduction is assumed.
