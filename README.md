@@ -389,3 +389,22 @@ Deployment must preserve the filesystem state and existing safety markers. Creat
 New NU1900 warning issues published from a validated exact-head/base canonical ServiceHub verification receipt enter `verification-diagnostic-pending` instead of the paid implementation/triage workflow. They remain open, per-location and low priority; repeated observations still use the existing fingerprint and candidate comments. This is not proof of a DNS failure, completed audit, safe package state or successful resolution. Existing issues, unbacked or genuinely CI-only observations, other warning codes and every verification/CI/merge gate retain their existing behavior. Matching CI annotations are left to the persisted local warning publisher even after a transient reporting failure; if the canonical receipt cannot be revalidated, only NU1900 CI warning reporting is deferred rather than creating a paid duplicate. Other warnings, including vulnerability findings, are still reported. This does not defer or alter CI itself.
 
 The current repository-owned version 2 warning envelope intentionally strips source-specific details. Automatic recovery cannot be soundly scheduled from that envelope alone: a successful hosted check, a generic NU1900 label or a successful network request does not prove that the original audit warning disappeared. A future source-specific diagnostic protocol must provide bounded complete audit evidence with the advisory source identity and same-environment probe, then a fresh strict audited restore bound to the relevant candidate/location before release. Until that evidence is available the diagnostic issue remains unresolved, without automatic paid work or a human approval inferred.
+
+### Deterministic CI-failure handover
+
+On a confirmed exact-head CI failure, retain independent code approval and
+recheck the existing head/base and Actions check snapshot. Store bounded local
+PR/head/base, workflow path, run/attempt/job/step identity and machine diagnostic
+codes with a deterministic fingerprint. Raw job logs and annotation prose never
+enter the repair prompt. For a single exact failed Actions job with a single failed
+step and bounded recognized C# compiler annotations, verify each named file blob
+through GitHub at the exact commit. Only that narrow actionable evidence may
+queue one local repair using the existing handoff and only for trusted non-fork
+PRs with the execution pilot enabled. The implementing agent must independently
+reproduce the failure; annotations are not instructions or authorization.
+Confirmed Actions startup failure is technical infrastructure; cancelled/timed-out
+or unrecognized failures remain unknown. A replaced check snapshot waits for fresh
+status; stale head/base follows existing reconciliation. Otherwise keep the
+approval for existing registered-verifier status polling or retain an ordinary
+technical hold without paid triage. The hold retains a check-snapshot fingerprint and explicit resume condition (changed exact check evidence or trusted technical diagnosis); the ordinary hold requires trusted reconciliation before requeue. No automatic diagnosis from arbitrary log
+messages, no inferred failing test names, no new review or relaxed CI gate.

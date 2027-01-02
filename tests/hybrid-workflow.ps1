@@ -662,7 +662,7 @@ try {
     Invoke-HybridAutoMerge 'head' 'base' -Wait
     if ($merges -or $disposition -ne 'agent-approved' -or $calls.Count -ne 2) {throw 'Persistent missing CI permitted merge or another model'}
     Reset-Test 'failed-ci';$checks='failed';Invoke-HybridReview ("Review this fixture." + [Environment]::NewLine + (Get-CodingStandards)) 'head' 'base'
-    if ($merges -or $disposition -ne 'error') {throw 'Failed CI permitted merge'}
+    if ($merges -or $disposition -ne 'technical-hold') {throw 'Failed CI permitted merge or paid triage'}
     Reset-Test 'review-before-ci';$checks='pending'
     Invoke-HybridReview ("Review fixture." + [Environment]::NewLine + (Get-CodingStandards)) 'head' 'base' -CloudOnly
     if(($calls -join ',') -ne 'Codex/read-only' -or $disposition -ne 'agent-approved' -or $merges -or
@@ -683,7 +683,7 @@ try {
     if($merges -ne 1 -or $calls.Count -ne 1){throw 'Completed aggregate did not resume exact approval'}
     Reset-Test 'failed-among-pending';$checks='required-failed-all-pending'
     Invoke-HybridReview ("Review fixture." + [Environment]::NewLine + (Get-CodingStandards)) 'head' 'base' -CloudOnly
-    if($merges -or $disposition -ne 'error' -or $calls.Count -ne 1){throw 'Pending CI hid an actual required failure'}
+    if($merges -or $disposition -ne 'technical-hold' -or $calls.Count -ne 1){throw 'Pending CI hid an actual required failure'}
     # A transient failure to inspect CI expansion cannot override observed live
     # pending checks, nor hide a real failure while expansion itself is pending.
     Reset-Test 'ci-expansion-pending-precedence'
@@ -829,7 +829,7 @@ try {
     Reset-Test 'pending-ci-failure';$checks='pending'
     Invoke-HybridReview ("Review fixture." + [Environment]::NewLine + (Get-CodingStandards)) 'head' 'base' -CloudOnly
     $checks='failed';Invoke-HybridAutoMerge 'head' 'base' -Wait
-    if($merges -or $disposition -ne 'error' -or ($calls -join ',') -ne 'Codex/read-only' -or !(Read-CiReviewApproval $key)){throw 'Failed CI lost exact review evidence or used another model'}
+    if($merges -or $disposition -ne 'technical-hold' -or ($calls -join ',') -ne 'Codex/read-only' -or !(Read-CiReviewApproval $key)){throw 'Failed CI lost exact review evidence or used another model'}
     Reset-Test 'pending-ci-cancel';$checks='pending'
     Invoke-HybridReview ("Review fixture." + [Environment]::NewLine + (Get-CodingStandards)) 'head' 'base' -CloudOnly
     $checks='passed'
