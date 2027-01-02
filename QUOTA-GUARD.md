@@ -16,6 +16,14 @@ observations, transport failures and unresolved reset times fail closed.
 A fresh response is required after a known reset. A short-lived (15-second)
 observation is shared under the existing lock, scoped to executable/profile/
 Codex home; the cache omits account identifier, balance and credentials.
+The scope binds the resolved shim/native executable paths and tool hashes, absolute
+effective Codex home (confirmed by initialize), profile, local principal and
+auth/config file metadata only. The exact native executable and absolute home
+are also used for paid exec, with unchanged sandbox/model/profile arguments.
+The cached backend account context is a digest, never the raw account ID.
+Alternate API-key environments, unavailable auth-file context or unrecognized
+CLI launchers fail closed. A login switch with unchanged metadata within the
+15-second TTL cannot be independently observed; a new read is required after it.
 Positive cached decisions are not reused past reset/expiry. Terminal provider
 exhaustion invalidates that cache and retains the existing single recovery probe.
 

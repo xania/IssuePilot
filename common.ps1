@@ -430,12 +430,12 @@ function New-UsagePauseError {
 function Test-UsagePauseError($ErrorRecord) {
     return [bool]$ErrorRecord.Exception.Data['IssuePilotUsagePause']
 }
-function Reserve-UsageProbe {
+function Reserve-UsageProbe($Context=$null) {
     # Caller holds usage lock through process launch. After expiry exactly one
     # worker probes recovery; other workers defer until it finishes.
     $record = Read-UsagePause
     if (Test-UsagePause $record) { throw (New-UsagePauseError) }
-    if(Get-ObservedQuotaHold $cfg -NotBefore $(if($record){[long]$record.resumeAt}else{0})){throw (New-UsagePauseError)}
+    if(Get-ObservedQuotaHold $cfg -NotBefore $(if($record){[long]$record.resumeAt}else{0}) -Context $Context){throw (New-UsagePauseError)}
     if ($record) {
         $record.probe = [guid]::NewGuid().ToString('N')
         $record.probePid = $PID

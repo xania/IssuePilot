@@ -28,6 +28,43 @@ $cfg.codex|Add-Member -NotePropertyName minimumRemainingPercent -NotePropertyVal
 $rejected=$false;try{$null=Get-QuotaThreshold $cfg}catch{$rejected=$true}
 Assert $rejected 'Unsafe lower override allowed.'
 $cfg.codex.minimumRemainingPercent=5
+# Actual resolver context regression: same literal command, distinct PATHs/
+# tool bytes/homes/profiles. Files are inert fixtures, never executed or read
+# as credentials. Restrict this filesystem fixture to Windows CI.
+if($IsWindows){
+    $contextRoot=Join-Path ([IO.Path]::GetTempPath()) ('quota-context-'+[guid]::NewGuid().ToString('N'))
+    $null=New-Item -Type Directory $contextRoot
+    $savedPath=$env:PATH;$savedCodexHome=$env:CODEX_HOME
+    try{
+        foreach($name in 'bin1','bin2','home1','home2'){$null=New-Item -Type Directory (Join-Path $contextRoot $name)}
+        foreach($name in 'bin1','bin2'){Set-Content -LiteralPath (Join-Path $contextRoot "$name/qp-fixture.exe") -Value "inert-$name"}
+        foreach($name in 'home1','home2'){
+            Set-Content -LiteralPath (Join-Path $contextRoot "$name/auth.json") -Value 'disposable metadata fixture'
+            Set-Content -LiteralPath (Join-Path $contextRoot "$name/config.toml") -Value '# disposable fixture'
+        }
+        $resolverConfig=[pscustomobject]@{codex=[pscustomobject]@{executable='qp-fixture.exe';profile=$null}}
+        $env:PATH=(Join-Path $contextRoot 'bin1')+[IO.Path]::PathSeparator+$savedPath
+        $env:CODEX_HOME=Join-Path $contextRoot 'home1'
+        $firstContext=Get-QuotaContext $resolverConfig
+        $env:PATH=(Join-Path $contextRoot 'bin2')+[IO.Path]::PathSeparator+$savedPath
+        $secondContext=Get-QuotaContext $resolverConfig
+        Assert ($firstContext.scope -cne $secondContext.scope -and $firstContext.executable -cne $secondContext.executable) 'Different PATH tool identity reused.'
+        $env:CODEX_HOME=Join-Path $contextRoot 'home2'
+        $thirdContext=Get-QuotaContext $resolverConfig
+        Assert ($thirdContext.scope -cne $secondContext.scope -and $thirdContext.home -cne $secondContext.home) 'Different home reused.'
+        $resolverConfig.codex.profile='fixture-profile'
+        Assert ((Get-QuotaContext $resolverConfig).scope -cne $thirdContext.scope) 'Different profile reused.'
+        $beforeAuth=Get-QuotaContext $resolverConfig
+        Add-Content -LiteralPath (Join-Path $env:CODEX_HOME 'auth.json') -Value 'metadata revision'
+        Assert ((Get-QuotaContext $resolverConfig).scope -cne $beforeAuth.scope) 'Changed auth context metadata reused.'
+        'PASS: actual absolute tool identity, PATH, home, profile and auth metadata bind cache scope.'
+    }finally{
+        $env:PATH=$savedPath;$env:CODEX_HOME=$savedCodexHome
+        foreach($name in 'bin1','bin2'){Remove-Item -LiteralPath (Join-Path $contextRoot "$name/qp-fixture.exe");Remove-Item -LiteralPath (Join-Path $contextRoot $name)}
+        foreach($name in 'home1','home2'){Remove-Item -LiteralPath (Join-Path $contextRoot "$name/auth.json"),(Join-Path $contextRoot "$name/config.toml");Remove-Item -LiteralPath (Join-Path $contextRoot $name)}
+        Remove-Item -LiteralPath $contextRoot
+    }
+}
 # Load actual central functions, no live config/files or locks.
 $ast=[Management.Automation.Language.Parser]::ParseFile("$PSScriptRoot/../common.ps1",[ref]$null,[ref]$null)
 foreach($name in 'Get-BlockingUsagePause','New-UsagePauseError','Test-UsagePauseError','Reserve-UsageProbe','Test-JobUsesPaidModel','Get-StartDeferral'){
@@ -44,7 +81,9 @@ function Get-WorkflowPool {return ''}
 function Test-CloudTriageKind {return $false}
 function Test-ImplementationKind {return $false}
 $script:reads=0;$script:short=95;$script:weekly=30
-function Read-CodexQuota($Config){$script:reads++;return New-Observation $script:short $script:weekly}
+function Get-QuotaContext($Config){return [pscustomobject]@{executable='test-cli';home='test-home';scope=$script:scope;profile=''}}
+$script:scope='test-context-a'
+function Read-CodexQuota($Config,$Context=$null){$script:reads++;return New-Observation $script:short $script:weekly}
 $hold=Get-BlockingUsagePause
 Assert ($hold.reason -eq 'headroom') 'Scheduler missed hold.'
 Assert (!(Get-BlockingUsagePause -TerminalOnly)) 'Proactive hold interrupts active task.'
@@ -71,5 +110,8 @@ $cache|ConvertTo-Json -Depth 10|Set-Content -LiteralPath $cachePath
 $rejected=$false;try{$null=Reserve-UsageProbe}catch{$rejected=Test-UsagePauseError $_}
 Assert $rejected 'Expired positive observation authorized launch.'
 Assert ($script:reads -eq 3) 'Expired observation not refreshed.'
+$script:scope='test-context-b';$script:short=20
+$null=Reserve-UsageProbe
+Assert ($script:reads -eq 4) 'Different executable/home account context reused old cache.'
 'PASS: central quota threshold, every paid phase, stale/unknown, terminal distinction, deterministic CI/status, verified recovery and shared cache refresh.'
 }finally{Remove-Item -LiteralPath (Join-Path $locks 'codex-quota-observation.json') -ErrorAction SilentlyContinue;Remove-Item -LiteralPath $locks -ErrorAction SilentlyContinue}

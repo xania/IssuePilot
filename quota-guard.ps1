@@ -18,6 +18,41 @@ function Resolve-QuotaCli([string]$Command) {
     }
     throw 'No supported native Codex quota CLI.'
 }
+$script:quotaToolHashes=@{}
+function Get-QuotaFileIdentity([string]$Path,[switch]$HashContent) {
+    $item=Get-Item -LiteralPath $Path -ErrorAction Stop
+    if($item.PSIsContainer -or $item.Attributes.HasFlag([IO.FileAttributes]::ReparsePoint)){throw 'Uncertain quota context file.'}
+    $stamp=@($item.FullName,$item.Length,$item.CreationTimeUtc.Ticks,$item.LastWriteTimeUtc.Ticks)-join '|'
+    if(!$HashContent){return $stamp}
+    if(!$script:quotaToolHashes.ContainsKey($stamp)){
+        # Hash executable/shim bytes ONLY. Never hash/read auth or config bytes.
+        $script:quotaToolHashes[$stamp]=(Get-FileHash -LiteralPath $item.FullName -Algorithm SHA256).Hash
+    }
+    return "$stamp|$($script:quotaToolHashes[$stamp])"
+}
+function Get-QuotaContext($Config) {
+    # A quota source must match the exact tool and home used for exec. A
+    # bare executable name is insufficient when dispatchers have different PATHs.
+    $command=Get-Command $Config.codex.executable -ErrorAction Stop | Select-Object -First 1
+    $source=(Resolve-Path -LiteralPath $command.Source -ErrorAction Stop).ProviderPath
+    $native=(Resolve-Path -LiteralPath (Resolve-QuotaCli $Config.codex.executable) -ErrorAction Stop).ProviderPath
+    $codexHomePath=if($env:CODEX_HOME){$env:CODEX_HOME}else{Join-Path ([Environment]::GetFolderPath('UserProfile')) '.codex'}
+    if(![IO.Path]::IsPathFullyQualified($codexHomePath)){throw 'Codex home cannot be bound to an absolute path.'}
+    $codexHomePath=(Resolve-Path -LiteralPath $codexHomePath -ErrorAction Stop).ProviderPath
+    # If an alternate API-key environment is present, account usage cannot
+    # be assumed to correspond to exec. Check only name existence, no value.
+    foreach($variable in 'OPENAI_API_KEY','CODEX_API_KEY','AZURE_OPENAI_API_KEY','OPENAI_BASE_URL'){
+        if(Test-Path -LiteralPath "Env:$variable"){throw 'Codex account context is not verifiable.'}
+    }
+    $auth=Get-QuotaFileIdentity (Join-Path $codexHomePath 'auth.json') # metadata only
+    $configFile=Join-Path $codexHomePath 'config.toml'
+    $settings=if(Test-Path -LiteralPath $configFile){Get-QuotaFileIdentity $configFile}else{'default-config'}
+    $profile=if($Config.codex.PSObject.Properties['profile']){[string]$Config.codex.profile}else{''}
+    $principal=if($IsWindows){[Security.Principal.WindowsIdentity]::GetCurrent().User.Value}else{[Environment]::UserName}
+    $identity=@((Get-QuotaFileIdentity $source -HashContent),(Get-QuotaFileIdentity $native -HashContent),$codexHomePath,$profile,$principal,$auth,$settings)|ConvertTo-Json -Compress
+    $scope=[Convert]::ToHexString([Security.Cryptography.SHA256]::HashData([Text.Encoding]::UTF8.GetBytes($identity)))
+    return [pscustomobject]@{executable=$native;home=$codexHomePath;scope=$scope;profile=$profile}
+}
 function Read-QuotaRpc($Process,[int]$Id,$Clock) {
     # Absolute timeout for the whole exchange. Ignore notifications, don't
     # persist their payloads or respond to server-originated requests.
@@ -34,13 +69,15 @@ function Read-QuotaRpc($Process,[int]$Id,$Clock) {
     }
     throw 'Quota RPC response not received.'
 }
-function Read-CodexQuota($Config) {
-    $exe=Resolve-QuotaCli $Config.codex.executable
+function Read-CodexQuota($Config,$Context=$null) {
+    if(!$Context){$Context=Get-QuotaContext $Config}
+    $exe=$Context.executable
     $info=[Diagnostics.ProcessStartInfo]::new($exe)
     $info.UseShellExecute=$false;$info.CreateNoWindow=$true
     $info.RedirectStandardInput=$true;$info.RedirectStandardOutput=$true;$info.RedirectStandardError=$true
     $info.WorkingDirectory=$PSScriptRoot
-    if($Config.codex.PSObject.Properties['profile'] -and $Config.codex.profile){$info.ArgumentList.Add('--profile');$info.ArgumentList.Add([string]$Config.codex.profile)}
+    $info.Environment['CODEX_HOME']=$Context.home
+    if($Context.profile){$info.ArgumentList.Add('--profile');$info.ArgumentList.Add([string]$Context.profile)}
     # Default provider is the same configured Codex profile as actual exec.
     foreach($arg in 'app-server','--listen','stdio://'){$info.ArgumentList.Add($arg)}
     $proc=[Diagnostics.Process]::Start($info)
@@ -50,7 +87,8 @@ function Read-CodexQuota($Config) {
     try{
         $proc.StandardInput.WriteLine('{"id":1,"method":"initialize","params":{"clientInfo":{"name":"issuepilot-quota","version":"1"}}}')
         $proc.StandardInput.Flush()
-        $null=Read-QuotaRpc $proc 1 $clock
+        $initialized=Read-QuotaRpc $proc 1 $clock
+        if(!$initialized.PSObject.Properties['codexHome'] -or !(Test-Path -LiteralPath $initialized.codexHome -PathType Container) -or (Resolve-Path -LiteralPath $initialized.codexHome).ProviderPath -ne $Context.home){throw 'Codex initialized using a different home.'}
         $proc.StandardInput.WriteLine('{"method":"initialized"}')
         $proc.StandardInput.WriteLine('{"id":2,"method":"account/rateLimits/read","params":{"excludeResetCreditDetails":true,"supportsLunaReserve":false}}')
         $proc.StandardInput.Flush()
@@ -106,12 +144,6 @@ function Get-QuotaDecision($Observation,[long]$Now,[int]$Threshold) {
         return $null
     }catch{return @{resumeAt=$Now+15;probe=$null;reason='unknown'}}
 }
-function Get-QuotaCacheScope($Config) {
-    # No credentials or account identifier in the cache. Separate configured
-    # executable/profile/home combinations even though the lock is global.
-    $scope=@([string]$Config.codex.executable,$(if($Config.codex.PSObject.Properties['profile']){[string]$Config.codex.profile}else{''}),[string]$env:CODEX_HOME)|ConvertTo-Json -Compress
-    return [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData([Text.Encoding]::UTF8.GetBytes($scope)))
-}
 function ConvertTo-MinimalQuotaSnapshot($Observation) {
     $r=$Observation.response
     function Copy-QuotaBucket($Bucket){
@@ -131,7 +163,7 @@ function ConvertTo-MinimalQuotaSnapshot($Observation) {
         return [pscustomobject]$copy
     }
     $result=[ordered]@{rateLimits=Copy-QuotaBucket $r.rateLimits}
-    if($r.PSObject.Properties['accountId'] -and $r.accountId -is [string] -and $r.accountId){$result.accountId='verified-account'}
+    if($r.PSObject.Properties['accountId'] -and $r.accountId -is [string] -and $r.accountId){$result.accountId='verified-account';$result.accountContext=[Convert]::ToHexString([Security.Cryptography.SHA256]::HashData([Text.Encoding]::UTF8.GetBytes($r.accountId)))}
     if($r.PSObject.Properties['ordinaryUsageAllowed']){$result.ordinaryUsageAllowed=$r.ordinaryUsageAllowed}
     if($r.PSObject.Properties['rateLimitsByLimitId'] -and $r.rateLimitsByLimitId){
         $map=[ordered]@{}
@@ -140,14 +172,14 @@ function ConvertTo-MinimalQuotaSnapshot($Observation) {
     }
     return @{response=[pscustomobject]$result;observedAt=$Observation.observedAt}
 }
-function Get-ObservedQuotaHold($Config,[long]$NotBefore=0) {
+function Get-ObservedQuotaHold($Config,[long]$NotBefore=0,$Context=$null) {
     # Both scheduler and launch hold the same existing machine-wide usage
     # lock, and consume one bounded trusted observation. A cached response
     # may never become a positive result merely because time/reset elapsed.
     $now=[DateTimeOffset]::UtcNow.ToUnixTimeSeconds()
     $threshold=Get-QuotaThreshold $Config
     $cachePath=Join-Path $locks 'codex-quota-observation.json'
-    $scope=Get-QuotaCacheScope $Config
+    try{if(!$Context){$Context=Get-QuotaContext $Config};$scope=$Context.scope}catch{return @{resumeAt=$now+15;probe=$null;reason='unknown'}}
     $cache=$null
     try{
         if(Test-Path -LiteralPath $cachePath){$cache=Get-Content -LiteralPath $cachePath -Raw | ConvertFrom-Json -ErrorAction Stop}
@@ -157,6 +189,7 @@ function Get-ObservedQuotaHold($Config,[long]$NotBefore=0) {
             # Refresh immediately at either known window reset rather than
             # treating elapsed time as success or waiting out the cache TTL.
             $snapshot=$cache.observation.response
+            if(!$snapshot.PSObject.Properties['accountContext'] -or $snapshot.accountContext -cnotmatch '^[A-F0-9]{64}$'){throw 'Cached account context invalid.'}
             $buckets=@($snapshot.rateLimits)
             if($snapshot.PSObject.Properties['rateLimitsByLimitId']){$buckets+=@($snapshot.rateLimitsByLimitId.PSObject.Properties.Value)}
             foreach($bucket in $buckets){
@@ -168,7 +201,10 @@ function Get-ObservedQuotaHold($Config,[long]$NotBefore=0) {
     }catch{$cache=$null}
     if(!$cache){
         $observation=$null
-        try{$observation=ConvertTo-MinimalQuotaSnapshot (Read-CodexQuota $Config)}catch{}
+        try{
+            $observation=ConvertTo-MinimalQuotaSnapshot (Read-CodexQuota $Config $Context)
+            if((Get-QuotaContext $Config).scope -cne $Context.scope){$observation=$null}
+        }catch{$observation=$null}
         $cache=[pscustomobject]@{scope=$scope;attemptedAt=$now;observation=$observation}
         $temp="$cachePath.$PID.$([guid]::NewGuid().ToString('N')).tmp"
         try{

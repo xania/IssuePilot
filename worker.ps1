@@ -188,8 +188,8 @@ function Invoke-CodexProcess($Settings,$PromptText,$Sandbox,$OutputFile,$Authori
     Set-RunStage $stage
     $a = Get-AgentArguments $Settings $Sandbox $OutputFile $worktree
     $request = "$OutputFile.request.json"
-    @{executable=(Get-Command $cfg.codex.executable -ErrorAction Stop).Source;arguments=$a;prompt=$PromptText} |
-        ConvertTo-Json -Depth 5 | Set-Content -LiteralPath $request
+    $requestData=@{executable=(Get-Command $cfg.codex.executable -ErrorAction Stop).Source;arguments=$a;prompt=$PromptText}
+    $requestData | ConvertTo-Json -Depth 5 | Set-Content -LiteralPath $request
     $info = [Diagnostics.ProcessStartInfo]::new((Get-Process -Id $PID).Path)
     $info.UseShellExecute = $false
     $info.CreateNoWindow = $true
@@ -221,7 +221,16 @@ function Invoke-CodexProcess($Settings,$PromptText,$Sandbox,$OutputFile,$Authori
             $gate = Enter-UsageLock
             try {
                 Test-Cancellation
-                try { $probe = Reserve-UsageProbe }
+                try {
+                    try{$quotaContext=Get-QuotaContext $cfg}catch{throw (New-UsagePauseError)}
+                    $probe = Reserve-UsageProbe $quotaContext
+                    # Execute exactly the native tool and effective home used
+                    # by the quota observation, not PATH in a candidate cwd.
+                    $requestData.executable=$quotaContext.executable
+                    $requestData | ConvertTo-Json -Depth 5 | Set-Content -LiteralPath $request
+                    $info.Environment['CODEX_HOME']=$quotaContext.home
+                    if((Get-QuotaContext $cfg).scope -cne $quotaContext.scope){throw (New-UsagePauseError)}
+                }
                 catch {
                     if (Test-UsagePauseError $_) { $_.Exception.Data['IssuePilotPrelaunchQuotaPause']=$true }
                     throw
