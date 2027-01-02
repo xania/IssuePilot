@@ -2,6 +2,7 @@
 . "$PSScriptRoot/handoff.ps1"
 . "$PSScriptRoot/capacity-lease.ps1"
 . "$PSScriptRoot/sandbox-probe-policy.ps1"
+. "$PSScriptRoot/quota-guard.ps1"
 function Get-ConfiguredWindowsSandbox($Config) {
     if (!$Config.PSObject.Properties['windowsSandbox'] -or $null -eq $Config.windowsSandbox) { return '' }
     if ($Config.windowsSandbox -isnot [string] -or $Config.windowsSandbox -cnotin 'mxc','elevated') {
@@ -31,6 +32,7 @@ $ErrorActionPreference = 'Stop'
 $PSNativeCommandUseErrorActionPreference = $false
 $OutputEncoding = [System.Text.UTF8Encoding]::new($false)
 $cfg = Get-Content -LiteralPath $ConfigPath -Raw | ConvertFrom-Json
+$null=Get-QuotaThreshold $cfg
 $configDir = Split-Path -Parent $ConfigPath
 $state = [IO.Path]::GetFullPath($cfg.stateDirectory,$configDir)
 $root = [IO.Path]::GetFullPath($cfg.cloneRoot,$configDir)
@@ -405,12 +407,20 @@ function Test-UsageProbe($Record) {
 function Test-UsagePause($Record) {
     return ($Record -and ($Record.resumeAt -gt [DateTimeOffset]::UtcNow.ToUnixTimeSeconds() -or (Test-UsageProbe $Record)))
 }
-function Get-BlockingUsagePause {
+function Get-BlockingUsagePause([switch]$TerminalOnly) {
     $lock = Enter-UsageLock
     try {
         $record = Read-UsagePause
         if (Test-UsagePause $record) { return $record }
+        if(!$TerminalOnly){return Get-ObservedQuotaHold $cfg -NotBefore $(if($record){[long]$record.resumeAt}else{0})}
     } finally { $lock.Dispose() }
+}
+function Get-UsagePauseNotice($Record) {
+    if($Record.PSObject.Properties['reason'] -or ($Record -is [System.Collections.IDictionary] -and $Record.Contains('reason'))){
+        if($Record.reason -eq 'unknown'){return 'Codex quota could not be verified; no new paid calls until a fresh usage read.'}
+        if($Record.reason -eq 'headroom'){return "Codex remaining usage or permission insufficient; no new paid calls until verified headroom."}
+    }
+    return "Codex paused until $([DateTimeOffset]::FromUnixTimeSeconds($Record.resumeAt).ToLocalTime().ToString('f'))."
 }
 function New-UsagePauseError {
     $exception = [InvalidOperationException]::new('Codex usage paused; retry after quota reset.')
@@ -425,6 +435,7 @@ function Reserve-UsageProbe {
     # worker probes recovery; other workers defer until it finishes.
     $record = Read-UsagePause
     if (Test-UsagePause $record) { throw (New-UsagePauseError) }
+    if(Get-ObservedQuotaHold $cfg -NotBefore $(if($record){[long]$record.resumeAt}else{0})){throw (New-UsagePauseError)}
     if ($record) {
         $record.probe = [guid]::NewGuid().ToString('N')
         $record.probePid = $PID
@@ -448,6 +459,7 @@ function Set-UsagePause([long]$ResumeAt) {
         $record = Read-UsagePause
         if ($record -and $record.resumeAt -gt $ResumeAt) { $ResumeAt = $record.resumeAt }
         Write-UsagePause @{resumeAt=$ResumeAt;probe=$null;probePid=0;probeStarted=0}
+        Remove-Item -LiteralPath (Join-Path $locks 'codex-quota-observation.json') -ErrorAction SilentlyContinue
     } finally { $lock.Dispose() }
     Write-Host "Codex quota exhausted; paused until $([DateTimeOffset]::FromUnixTimeSeconds($ResumeAt).ToLocalTime().ToString('f'))."
 }

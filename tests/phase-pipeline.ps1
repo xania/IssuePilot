@@ -22,6 +22,7 @@ $commonSource = Get-Content -LiteralPath $fixtureCommon -Raw
 $appData = '([Environment]::GetFolderPath(''LocalApplicationData''))'
 if (!$commonSource.Contains($appData)) { throw 'Dispatcher fixture could not isolate application data.' }
 $commonSource.Replace($appData, '(Join-Path $env:FIXTURE appdata)') | Set-Content -LiteralPath $fixtureCommon
+Get-Content -LiteralPath "$PSScriptRoot/fixtures/quota-source.ps1" | Add-Content -LiteralPath $fixtureCommon
 @'
 function Invoke-RestMethod {
     if (Test-Path -LiteralPath (Join-Path $env:FIXTURE 'ollama-unavailable')) {

@@ -379,10 +379,10 @@ try {
         $pause = if (!$DryRun -and !$signals) { Get-BlockingUsagePause }
         $pauseAllModelWork = $pause -and $selectedProvider -eq 'Codex'
         if ($pause) {
-            if (!$lastPause -and $allowAutoMerge) { $nextScan = [datetime]::UtcNow }
+            if (!$lastPause) { $nextScan = [datetime]::UtcNow }
             if ($pauseAllModelWork) { $deferred = $true }
             $notice = if (Test-UsageProbe $pause) { 'Waiting for the single quota recovery probe.' }
-                else { "Codex paused until $([DateTimeOffset]::FromUnixTimeSeconds($pause.resumeAt).ToLocalTime().ToString('f'))." }
+                else { Get-UsagePauseNotice $pause }
             if ($notice -ne $lastPause) { Write-Host $notice; $lastPause = $notice }
         } elseif ($lastPause) {
             Write-Host 'Codex quota pause elapsed; resuming pending work.'
@@ -394,7 +394,7 @@ try {
             $lastPause = $null
         }
         if (!$signals -and [datetime]::UtcNow -ge $scanNotBefore -and ((!$pauseAllModelWork -and ($deferred -or [datetime]::UtcNow -ge $nextScan)) -or
-            ($pauseAllModelWork -and $allowAutoMerge -and [datetime]::UtcNow -ge $nextScan))) {
+            ($pauseAllModelWork -and [datetime]::UtcNow -ge $nextScan))) {
             try {
                 $candidates = @(Get-Queue @($followOn.Values))
                 $followOn.Clear()

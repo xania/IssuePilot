@@ -253,7 +253,7 @@ function Invoke-CodexProcess($Settings,$PromptText,$Sandbox,$OutputFile,$Authori
             }
             if ($conflictClock -and $conflictClock.Elapsed.TotalMinutes -ge 20) { throw [TimeoutException]::new('Local conflict repair exceeded twenty minutes.') }
             if ($reviewClock -and $reviewClock.Elapsed.TotalMinutes -ge 8) { throw [TimeoutException]::new('Local review exceeded the eight-minute limit.') }
-            $pause = if ($selectedProvider -eq 'Codex') { Get-BlockingUsagePause }
+            $pause = if ($selectedProvider -eq 'Codex') { Get-BlockingUsagePause -TerminalOnly }
             if ($pause -and (!$probe -or $pause.probe -ne $probe)) {
                 # Another worker exhausted the shared allowance. Stop this
                 # in-flight agent cooperatively through the existing cleanup.

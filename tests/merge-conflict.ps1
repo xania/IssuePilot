@@ -9,6 +9,7 @@ $testCfg=Get-Content "$PSScriptRoot/../implement.example.json" -Raw | ConvertFro
 $testCfg.provider='Codex';$testCfg.owners=@('fixture');$testCfg.cloneRoot="$dir/clones";$testCfg.stateDirectory="$dir/state"
 $testCfg|ConvertTo-Json -Depth 9|Set-Content $ConfigPath
 . "$PSScriptRoot/../common.ps1"
+. "$PSScriptRoot/fixtures/quota-source.ps1"
 . "$PSScriptRoot/../workspace.ps1"
 . "$PSScriptRoot/../cloud-fallback.ps1"
 . "$PSScriptRoot/../merge-conflict.ps1"

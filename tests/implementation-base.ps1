@@ -14,6 +14,7 @@ Copy-Item "$PSScriptRoot/../*.ps1","$PSScriptRoot/../coding-standards.json" $dis
 $common="$dispatcherFixture/common.ps1"
 $s=Get-Content $common -Raw
 $s.Replace('([Environment]::GetFolderPath(''LocalApplicationData''))','(Join-Path $env:FIXTURE appdata)')|Set-Content $common
+Get-Content -LiteralPath "$PSScriptRoot/fixtures/quota-source.ps1" | Add-Content -LiteralPath $common
 $cfg=Get-Content "$PSScriptRoot/../implement.example.json" -Raw|ConvertFrom-Json
 $cfg.provider='Codex';$cfg.owners=@('fixture');$cfg.cloneRoot="$dir/clones";$cfg.stateDirectory="$dir/state"
 $cfg.codex.executable="$PSScriptRoot/fixtures/agent-mock.ps1"

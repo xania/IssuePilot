@@ -27,6 +27,7 @@
     "approved": "agent-approved"
   },
   "codex": {
+    "minimumRemainingPercent": 5,
     "executable": "codex",
     "profile": null,
     "implementation": {

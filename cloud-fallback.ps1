@@ -339,7 +339,7 @@ function Invoke-PaidAgent($Settings,$Prompt,$Sandbox,[string]$Prefix,[string]$St
         Test-Cancellation
         $pause=Get-BlockingUsagePause
         if ($pause) {
-            $notice="Codex paused until $([DateTimeOffset]::FromUnixTimeSeconds($pause.resumeAt).ToLocalTime().ToString('f')); no AI calls while waiting."
+            $notice=Get-UsagePauseNotice $pause
             if ($notice -ne $lastNotice) { Write-Host $notice; $lastNotice=$notice }
             Set-RunStage 'waiting for Codex quota'
             Start-Sleep -Seconds 2
