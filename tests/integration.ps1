@@ -236,6 +236,19 @@ try {
     'PASS: default defer, review-only, and mode isolation'
     # An already approved, apparently CLEAN PR still needs the new base.
     $oldHead=& $env:REAL_GIT -C "$dir/remote" rev-parse refs/heads/readypilot/issue-15
+    $oldBase=& $env:REAL_GIT -C "$dir/remote" rev-parse refs/heads/main
+    $approvalPath=Join-Path $locks 'fixture!project!15.ci-review.json'
+    $priorApproval=Get-Content -LiteralPath $approvalPath -Raw|ConvertFrom-Json
+    if ($priorApproval.verdict -cne 'APPROVED' -or $priorApproval.pr -ne 15 -or
+        $priorApproval.url -cne 'https://github.com/fixture/project/pull/15' -or
+        $priorApproval.sha -cne $oldHead -or $priorApproval.base -cne $oldBase -or
+        !$priorApproval.reviewedAt -or $priorApproval.PSObject.Properties['retainedFrom'] -or
+        (Get-Content (Join-Path $locks 'fixture!project!15.approved')) -cne "15:$oldHead") {
+        throw 'Expected original exact independent approval before base refresh'
+    }
+    $priorRequired=@(Get-Content "$dir/required15" -ErrorAction SilentlyContinue)
+    $priorDelta=@(& $env:REAL_GIT -C "$dir/remote" diff --raw --no-abbrev --no-renames $oldBase $oldHead)
+    if ($LASTEXITCODE -ne 0 -or !$priorDelta.Count) { throw 'Missing original feature delta' }
     & $env:REAL_GIT -C "$dir/source" commit -qm advance --allow-empty
     & $env:REAL_GIT -C "$dir/remote" fetch -q "$dir/source" refs/heads/main:refs/heads/main
     $tip=& $env:REAL_GIT -C "$dir/source" rev-parse HEAD
@@ -250,12 +263,25 @@ try {
     $integrated=& $env:REAL_GIT -C "$dir/remote" rev-parse refs/heads/readypilot/issue-15
     if ((& $env:REAL_GIT -C "$dir/remote" show -s --format=%P $integrated) -cne "$oldHead $tip") { throw 'Wrong integration parents' }
     $calls=@(Get-Content "$dir/codex15")
-    if ($calls.Count -ne 3 -or $calls[2] -notlike 'review *' -or
-        (Get-Content (Join-Path $locks 'fixture!project!15.approved')) -cne "15:$integrated" -or
-        (Get-Content "$dir/required15" -Tail 1) -cne $integrated -or (Get-Content "$dir/merged15") -cne $integrated) {
-        throw 'Integration must get exactly one fresh paid review and required CI on the published commit.'
+    $retainedApproval=Get-Content -LiteralPath $approvalPath -Raw|ConvertFrom-Json
+    $refreshedDelta=@(& $env:REAL_GIT -C "$dir/remote" diff --raw --no-abbrev --no-renames $tip $integrated)
+    if ($LASTEXITCODE -ne 0 -or ($refreshedDelta -join "`n") -cne ($priorDelta -join "`n")) {
+        throw 'Integration changed the independently reviewed feature delta'
     }
-    'PASS: clean integration, fresh approval, required CI and normal merge on the exact new head'
+    if ($calls.Count -ne 2 -or $calls[1] -notlike 'review *' -or
+        $retainedApproval.verdict -cne 'APPROVED' -or $retainedApproval.pr -ne $priorApproval.pr -or
+        $retainedApproval.url -cne $priorApproval.url -or $retainedApproval.sha -cne $integrated -or
+        $retainedApproval.base -cne $tip -or $retainedApproval.reviewedAt -cne $priorApproval.reviewedAt -or
+        $retainedApproval.retainedFrom.sha -cne $oldHead -or $retainedApproval.retainedFrom.base -cne $oldBase -or
+        (Get-Content (Join-Path $locks 'fixture!project!15.approved')) -cne "15:$integrated") {
+        throw 'Unchanged integration must retain the original exact independent approval without another paid review.'
+    }
+    $freshRequired=@(Get-Content "$dir/required15"|Select-Object -Skip $priorRequired.Count)
+    if ($freshRequired.Count -lt 1 -or @($freshRequired|Where-Object {$_ -cne $integrated}).Count -or
+        (Get-Content "$dir/merged15") -cne $integrated -or (Get-Content "$dir/15") -cne 'closed') {
+        throw 'Integration must pass fresh required CI and merge normally on the exact published commit.'
+    }
+    'PASS: clean integration, retained original approval, fresh required CI and normal merge on the exact new head'
     $cfg.hybridReview=$false; $cfg.autoMerge=$false
     $cfg | ConvertTo-Json -Depth 8 | Set-Content "$dir/config.json"
     # Run only against the isolated copy whose Ollama preflights and agent process

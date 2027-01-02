@@ -27,7 +27,7 @@ foreach ($status in 'REVIEW','NEEDS_CLOUD','COMPLETE','CHANGES_REQUESTED','HUMAN
 . (Join-Path $PSScriptRoot '../phase-knowledge.ps1')
 # Load only read-only approval helpers; common.ps1 otherwise initializes live state.
 $commonAst=[Management.Automation.Language.Parser]::ParseFile((Join-Path $PSScriptRoot '../common.ps1'),[ref]$null,[ref]$null)
-foreach($name in 'Read-CiReviewApproval','Test-CiReviewApproval','Move-StateFileWithRetry'){
+foreach($name in 'Read-CiReviewApproval','Test-CiReviewApproval','Move-StateFileWithRetry','Test-OnlyApprovedIssue','Get-ReviewApprovalOrigin','Get-RetainableReviewApproval'){
     $definition=$commonAst.Find({param($node) $node -is [Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -eq $name},$true)
     . ([scriptblock]::Create($definition.Extent.Text))
 }
@@ -42,7 +42,7 @@ $n=36
 $branch='readypilot/issue-36'
 $pr=[pscustomobject]@{number=44;url='https://example.invalid/pr/44';headRefOid='head';baseRefName='main'}
 $cfg=@{codex=@{implementation=@{};fallback=@{model=$null};review=@{};maxFallbackAttempts=1}}
-$labels=@{human='human-review';implement='implement';approved='agent-approved';review='agent-review';error='error'}
+$labels=@{human='human-review';implement='implement';approved='agent-approved';review='agent-review';error='error';inProgress='in-progress';changes='changes-requested'}
 $cancel=Join-Path $root 'cancel'
 $issue=@{title='Fixture';body='Do the task and verify with tests.'}
 $Mode='Pipeline'
@@ -542,6 +542,109 @@ try {
         Reset-Test $race
         Invoke-HybridReview ("Review this fixture." + [Environment]::NewLine + (Get-CodingStandards)) 'head' 'base' -CloudOnly
         if ($merges -or $disposition -ne 'agent-review') {throw "Stale PR metadata allowed a merge after $race"}
+    }
+    # Real exact record + marker with only live base moved must not remove
+    # approval or permit merge; scanner will prove integration independently.
+    foreach($staleCase in 'base-only','head-changed','user-review','missing-marker','malformed-origin'){
+        Reset-Test "retention-stale-$staleCase"
+        & {
+            $oldHead='a'*40;$oldBase='b'*40;$newBase='c'*40
+            $pr=@{number=44;url='https://github.com/fixture/project/pull/44';headRefOid=$oldHead;baseRefName='main'}
+            $current=@{number=44;url=$pr.url;state='OPEN';headRefOid=$oldHead;baseRefOid=$oldBase;
+                headRefName=$branch;baseRefName='main';isCrossRepository=$false}
+            function Get-LiveBranchCommit($Repository,$Name){
+                if($Name -ceq 'main'){return $newBase}
+                if($Name -ceq $branch){if($staleCase -ceq 'head-changed'){return ('d'*40)};return $oldHead}
+                throw 'Unexpected ref'
+            }
+            function Get-Issue($Number){return @{state='open';labels=@(@{name=$(if($staleCase -ceq 'user-review'){'agent-review'}else{'agent-approved'})})}}
+            $record=@{pr=44;url=$pr.url;sha=$oldHead;base=$oldBase;verdict='APPROVED';reviewedAt='2026-12-30T08:00:00Z'}
+            if($staleCase -ceq 'malformed-origin'){$record.retainedFrom=@{sha=$oldHead;base='invalid'}}
+            Write-HybridRecord 'ci-review' $record
+            if($staleCase -cne 'missing-marker'){"44:$oldHead"|Set-Content -LiteralPath (Join-Path $locks "$key.approved")}
+            if($staleCase -ceq 'base-only'){
+                $record=Read-CiReviewApproval $key
+                $eligible=Test-OnlyApprovedIssue (Get-Issue $n) $labels
+                $proof=Get-RetainableReviewApproval $key $current (Get-Issue $n) $labels $oldHead $oldBase
+                if(!$proof){throw "Exact base-only fixture proof missing: record=$($record|ConvertTo-Json -Compress); approved=$eligible; marker=$((Get-Content -LiteralPath (Join-Path $locks "$key.approved") -Raw).Trim()); pull=$($current|ConvertTo-Json -Compress)"}
+            }
+            Requeue-StaleReview $current $oldHead $oldBase
+            $next=Get-Content -LiteralPath (Join-Path $runDir 'pipeline-next')
+            if($staleCase -ceq 'base-only'){
+                if($disposition -or $merges -or $next -cne 'rescan' -or (Read-CiReviewApproval $key).sha -cne $oldHead){throw 'Approved base-only stale check lost evidence or bypassed fresh CI'}
+            }elseif($disposition -cne 'agent-review' -or $merges -or $next -cne 'review'){throw "$staleCase incorrectly retained approval"}
+        }
+    }
+    # Real Git tree-delta proof in a local synthetic repository; no remote
+    # transport is involved. The full merge-conflict fixture covers publication.
+    & {
+        $proofDir=Join-Path $root 'review-retention-git'
+        $null=New-Item -ItemType Directory $proofDir
+        . (Join-Path $PSScriptRoot '../native.ps1')
+        . (Join-Path $PSScriptRoot '../workspace.ps1')
+        . (Join-Path $PSScriptRoot '../merge-conflict.ps1')
+        function Invoke-Checked($File,$Arguments){
+            $r=Invoke-NativeCaptured $File $Arguments
+            if($r.exitCode -ne 0){throw "Fixture Git command failed: $($Arguments -join ' ')"}
+            return $r.output
+        }
+        $env:GIT_AUTHOR_NAME=$env:GIT_COMMITTER_NAME='Review fixture'
+        $env:GIT_AUTHOR_EMAIL=$env:GIT_COMMITTER_EMAIL='review@example.invalid'
+        $null=Invoke-Checked git @('init','-q','-b','main',$proofDir)
+        'initial'|Set-Content (Join-Path $proofDir 'feature.txt')
+        $null=Invoke-Checked git @('-C',$proofDir,'add','.')
+        $null=Invoke-Checked git @('-C',$proofDir,'commit','-qm','initial')
+        $oldBase=Invoke-Checked git @('-C',$proofDir,'rev-parse','HEAD')
+        $null=Invoke-Checked git @('-C',$proofDir,'switch','-qc','topic')
+        'topic'|Set-Content (Join-Path $proofDir 'feature.txt')
+        $null=Invoke-Checked git @('-C',$proofDir,'commit','-qam','topic')
+        $oldHead=Invoke-Checked git @('-C',$proofDir,'rev-parse','HEAD')
+        $null=Invoke-Checked git @('-C',$proofDir,'switch','-q','main')
+        'base'|Set-Content (Join-Path $proofDir 'base.txt')
+        $null=Invoke-Checked git @('-C',$proofDir,'add','.')
+        $null=Invoke-Checked git @('-C',$proofDir,'commit','-qm','base')
+        $newBase=Invoke-Checked git @('-C',$proofDir,'rev-parse','HEAD')
+        $null=Invoke-Checked git @('-C',$proofDir,'switch','-q','topic')
+        $null=Invoke-GuardedCheckoutGit $proofDir @('merge','--no-edit','--no-ff',$newBase)
+        $newHead=Invoke-Checked git @('-C',$proofDir,'rev-parse','HEAD')
+        $expectedTree=Invoke-Checked git @('-C',$proofDir,'rev-parse',($newHead+'^{tree}'))
+        if(!(Test-UnchangedReviewIntegration $proofDir $oldBase $oldHead $newBase $newHead $expectedTree)){throw 'Real unchanged feature delta did not retain'}
+        if(Test-UnchangedReviewIntegration $proofDir $oldBase $oldHead $newBase $newHead ('f'*40)){throw 'Wrong merge tree retained'}
+        # Create a two-parent commit with a changed feature blob using the
+        # same exact parents; the raw tree delta must reject that candidate.
+        'altered topic'|Set-Content (Join-Path $proofDir 'feature.txt')
+        $null=Invoke-Checked git @('-C',$proofDir,'add','--','feature.txt')
+        $changedTree=Invoke-Checked git @('-C',$proofDir,'write-tree')
+        $changedHead=Invoke-Checked git @('-C',$proofDir,'commit-tree',$changedTree,'-p',$oldHead,'-p',$newBase,'-m','changed delta')
+        if(Test-UnchangedReviewIntegration $proofDir $oldBase $oldHead $newBase $changedHead $changedTree){throw 'Changed feature delta retained'}
+        # Repeated refresh must prove that the first derived pair still has
+        # the original delta and that both original commit identities survive.
+        $null=Invoke-Checked git @('-C',$proofDir,'reset','--hard',$newHead)
+        $null=Invoke-Checked git @('-C',$proofDir,'switch','-q','main')
+        'next base'|Set-Content (Join-Path $proofDir 'next-base.txt')
+        $null=Invoke-Checked git @('-C',$proofDir,'add','.')
+        $null=Invoke-Checked git @('-C',$proofDir,'commit','-qm','another base')
+        $secondBase=Invoke-Checked git @('-C',$proofDir,'rev-parse','HEAD')
+        $null=Invoke-Checked git @('-C',$proofDir,'switch','-q','topic')
+        $null=Invoke-GuardedCheckoutGit $proofDir @('merge','--no-edit','--no-ff',$secondBase)
+        $secondHead=Invoke-Checked git @('-C',$proofDir,'rev-parse','HEAD')
+        $secondTree=Invoke-Checked git @('-C',$proofDir,'rev-parse',($secondHead+'^{tree}'))
+        $firstReceipt=[pscustomobject]@{sha=$newHead;base=$newBase;retainedFrom=[pscustomobject]@{sha=$oldHead;base=$oldBase}}
+        $origin=Get-ReviewApprovalOrigin $firstReceipt
+        if(!$origin -or $origin.sha -cne $oldHead -or $origin.base -cne $oldBase -or
+            !(Test-ReviewRetentionOrigin $proofDir $origin $newHead $newBase) -or
+            !(Test-UnchangedReviewIntegration $proofDir $newBase $newHead $secondBase $secondHead $secondTree)){throw 'Second real Git refresh lost original provenance'}
+        if(Test-ReviewRetentionOrigin $proofDir ([pscustomobject]@{sha=$changedHead;base=$oldBase}) $newHead $newBase){throw 'Unrelated derived origin accepted'}
+    }
+    Reset-Test 'malformed-derived-exact-approval'
+    & {
+        $exactHead='a'*40;$exactBase='b'*40
+        $pr=@{number=44;url='https://github.com/fixture/project/pull/44';headRefOid=$exactHead;baseRefName='main'}
+        Write-HybridRecord 'ci-review' @{pr=44;url=$pr.url;sha=$exactHead;base=$exactBase;verdict='APPROVED';reviewedAt='2026-12-30T08:00:00Z';retainedFrom=@{sha='invalid';base=('c'*40)}}
+        "44:$exactHead"|Set-Content -LiteralPath (Join-Path $locks "$key.approved")
+        if(Read-CiReviewApproval $key){throw 'Malformed derived receipt accepted by exact approval reader'}
+        Invoke-HybridAutoMerge $exactHead $exactBase
+        if($merges -or $disposition -cne 'human-review'){throw 'Malformed derived exact-current receipt permitted merge'}
     }
     Reset-Test 'stale-approval'
     '44:previous-head' | Set-Content (Join-Path $locks "$key.approved")
