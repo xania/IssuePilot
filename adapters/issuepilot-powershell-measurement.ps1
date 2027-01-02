@@ -1,10 +1,37 @@
 # IssuePilot's repository-owned deterministic PowerShell measurement adapter.
-# Run the trusted pinned copy with the candidate repository as working directory.
+# Legacy pinned copy uses the candidate working directory; explicit source mode uses a protected bundle directory.
 # It reads source blobs or working files as data and never executes candidate code.
+# issuepilot-canonical-measurement-contract: v1; helpers: none
 #requires -Version 7.0
-param([Parameter(Mandatory)][string]$RequestJson)
+param([Parameter(Mandatory)][string]$RequestJson,[string]$RepositoryPath,[string]$GitExecutable)
 Set-StrictMode -Version Latest
 $ErrorActionPreference='Stop'
+
+# This mode is intended only for the independently enrolled canonical-source
+# launcher. It is not a general PowerShell execution sandbox. The dispatcher
+# must supply an absolute trusted Git executable and protect the bundle.
+$script:ExplicitMeasurementSource=$PSBoundParameters.ContainsKey('RepositoryPath') -or $PSBoundParameters.ContainsKey('GitExecutable')
+if($script:ExplicitMeasurementSource){
+    if(!$PSBoundParameters.ContainsKey('RepositoryPath') -or !$PSBoundParameters.ContainsKey('GitExecutable')){exit 2}
+    # Only modules from the already trusted PowerShell installation.
+    $env:PSModulePath=[IO.Path]::Combine($PSHOME,'Modules')
+}
+function Get-PlainMeasurementPath([string]$Path,[bool]$Directory) {
+    if(![IO.Path]::IsPathFullyQualified($Path)){throw 'unqualified-explicit-source-path'}
+    $full=[IO.Path]::GetFullPath($Path)
+    $item=Get-Item -LiteralPath $full -Force -ErrorAction Stop
+    if([bool]$item.PSIsContainer -ne $Directory){throw 'explicit-source-path-type'}
+    while($item){
+        if($item.LinkType -or ($item.Attributes -band [IO.FileAttributes]::ReparsePoint)){throw 'linked-explicit-source-path'}
+        $parent=Split-Path -Parent $item.FullName
+        $item=if($parent -and $parent -ne $item.FullName){Get-Item -LiteralPath $parent -Force -ErrorAction Stop}
+    }
+    $full
+}
+function Test-MeasurementPathContained([string]$Path,[string]$Root){
+    $prefix=$Root.TrimEnd([IO.Path]::DirectorySeparatorChar,[IO.Path]::AltDirectorySeparatorChar)+[IO.Path]::DirectorySeparatorChar
+    $Path -ieq $Root -or $Path.StartsWith($prefix,[StringComparison]::OrdinalIgnoreCase)
+}
 
 function Read-MeasurementRequest([string]$Json) {
     if($Json.Length -gt 32768){throw 'request-bound'}
@@ -45,11 +72,28 @@ function Read-MeasurementRequest([string]$Json) {
 }
 function Invoke-MeasurementGit([string]$Root,[string[]]$Arguments,[int]$Limit,[Diagnostics.Stopwatch]$Budget) {
     if($Budget.Elapsed.TotalSeconds -gt 45){throw 'provider-time-budget'}
-    $executable=(Get-Command git -CommandType Application -ErrorAction Stop | Select-Object -First 1).Source
+    $executable=if($script:ExplicitMeasurementSource){$script:MeasurementGitExecutable}else{(Get-Command git -CommandType Application -ErrorAction Stop | Select-Object -First 1).Source}
     $candidatePrefix=[IO.Path]::GetFullPath($Root).TrimEnd([IO.Path]::DirectorySeparatorChar,[IO.Path]::AltDirectorySeparatorChar)+[IO.Path]::DirectorySeparatorChar
     if([IO.Path]::GetFullPath($executable).StartsWith($candidatePrefix,[StringComparison]::OrdinalIgnoreCase)){throw 'candidate-controlled-git'}
     $psi=[Diagnostics.ProcessStartInfo]::new($executable)
-    $psi.WorkingDirectory=$Root;$psi.UseShellExecute=$false;$psi.CreateNoWindow=$true
+    $psi.WorkingDirectory=if($script:ExplicitMeasurementSource){$script:MeasurementLaunchRoot}else{$Root}
+    $psi.UseShellExecute=$false;$psi.CreateNoWindow=$true
+    if($script:ExplicitMeasurementSource){
+        if(!$Arguments.Count -or $Arguments[0] -cnotin 'rev-parse','ls-tree','cat-file'){throw 'unexpected-measurement-git-command'}
+        # Do not let inherited Git/config/path overrides select a different
+        # repository or executable. All invoked Git commands are built-in data reads.
+        foreach($name in @($psi.Environment.Keys|Where-Object {$_ -imatch '^GIT_'})){$null=$psi.Environment.Remove($name)}
+        $psi.Environment['GIT_CONFIG_NOSYSTEM']='1'
+        $psi.Environment['GIT_CONFIG_GLOBAL']=if($IsWindows){'NUL'}else{'/dev/null'}
+        $psi.Environment['GIT_OPTIONAL_LOCKS']='0'
+        # A missing promisor blob must remain missing. Git's built-in reads
+        # can otherwise lazy-fetch through candidate-configured remote helpers.
+        $psi.Environment['GIT_NO_LAZY_FETCH']='1'
+        $psi.Environment['GIT_ALLOW_PROTOCOL']=''
+        $psi.ArgumentList.Add('-c');$psi.ArgumentList.Add('protocol.allow=never')
+        $psi.Environment['PATH']=@((Split-Path -Parent $executable),$(if($IsWindows){[Environment]::GetFolderPath([Environment+SpecialFolder]::System)}else{'/usr/bin'})) -join [IO.Path]::PathSeparator
+        $psi.ArgumentList.Add('-C');$psi.ArgumentList.Add($Root)
+    }
     $psi.RedirectStandardOutput=$psi.RedirectStandardError=$true
     foreach($arg in @('--no-replace-objects','--literal-pathspecs','-c','core.hooksPath=/dev/null','-c','core.fsmonitor=false')+$Arguments){$psi.ArgumentList.Add($arg)}
     $process=[Diagnostics.Process]::Start($psi);$out=[IO.MemoryStream]::new()
@@ -330,7 +374,18 @@ try{
     if(!$paths.Count){throw 'no-powershell-source'}
     if($paths.Count -gt 32){throw 'scope-file-bound'}
     $budget=[Diagnostics.Stopwatch]::StartNew()
-    $root=(Get-Location).Path
+    if($script:ExplicitMeasurementSource){
+        $root=Get-PlainMeasurementPath $RepositoryPath $true
+        $script:MeasurementLaunchRoot=Get-PlainMeasurementPath (Get-Location).Path $true
+        $script:MeasurementGitExecutable=Get-PlainMeasurementPath $GitExecutable $false
+        $sourceDirectory=Get-PlainMeasurementPath $PSScriptRoot $true
+        if($script:MeasurementLaunchRoot -cne $sourceDirectory -or
+            (Test-MeasurementPathContained $sourceDirectory $root) -or (Test-MeasurementPathContained $root $sourceDirectory) -or
+            (Test-MeasurementPathContained $script:MeasurementGitExecutable $root) -or (Test-MeasurementPathContained $script:MeasurementGitExecutable $sourceDirectory)){
+            throw 'explicit-source-boundary-mismatch'
+        }
+        if([IO.Path]::GetFileName($script:MeasurementGitExecutable) -inotmatch '^git(?:\.exe)?$'){throw 'unexpected-explicit-git-tool'}
+    }else{$root=(Get-Location).Path}
     $top=(ConvertFrom-MeasurementUtf8 (Invoke-MeasurementGit $root @('rev-parse','--show-toplevel') 4096 $budget)).Trim()
     if([IO.Path]::GetFullPath($top) -ine [IO.Path]::GetFullPath($root)){throw 'candidate-root-mismatch'}
     $head=(ConvertFrom-MeasurementUtf8 (Invoke-MeasurementGit $root @('rev-parse','HEAD') 128 $budget)).Trim()
