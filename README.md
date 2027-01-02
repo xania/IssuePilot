@@ -326,3 +326,26 @@ The bundle root must not overlap candidate, clone, installation, state or locks.
 Both base and head invocations use one manifest, exact candidate and unchanged tool identities, rechecking canonical default, source bytes, tool bytes and candidate guards immediately before and after each invocation. A version-2 local advisory record carries default commit, blob and automatically calculated SHA-256 identities plus the manifest/tool hashes. A stale default or invalid/missing canonical receipt is not-measured in the reviewer, never replaced by an old pinned record. No manual per-version hash entry is required. Non-enrolled repositories continue to use their existing pinned registration and invocation unchanged.
 
 This remains advisory measurement only. Existing local verifiers, strict fixtures, mandatory CI, independent review, provenance and central security gates are unaffected. Arbitrary canonical verification scripts and helper execution are not enabled by this change.
+
+### Narrow canonical-default verifier opt-in (ServiceHub only)
+
+This independent, owner-enrolled route is limited to `xania/ServiceHub`, canonical `verify.ps1`, with no repository helper dependencies. It retrieves the current default branch's exact raw blob and materializes it outside candidate, clone, installation, state and locks. Candidate verifier files are never read or executed as trusted source, even if a PR modifies them. No manual per-version source hash is required. Legacy pinned verifiers remain unchanged where this opt-in is absent.
+
+Example trusted configuration shape only (not active configuration):
+
+    "canonicalVerificationAdapters": {
+      "xania/ServiceHub": {
+        "root": "<pre-existing protected absolute bundle root>",
+        "shellExecutable": "<absolute owner-trusted PowerShell 7 pwsh.exe>",
+        "gitExecutable": "<absolute owner-trusted plain git.exe>",
+        "dotnetExecutable": "<absolute owner-trusted plain dotnet.exe>",
+        "requiredCheck": "<existing exact required verification CI check>",
+        "checkAppId": 123
+      }
+    }
+
+Both actual strict MXC disposable workspace-outside-write and read-only bundle-CWD probes must pass in the freshly materialized directory before verification. The known canonical source must have the compatible ServiceHub parameter/function shape and no external script imports. In the original strict workspace sandbox, a no-profile trusted launcher fixes PowerShell module and executable search paths, checks Git and dotnet resolve to the owner-enrolled applications, and invokes only the protected absolute source with named CandidateRoot and Head. CWD remains the candidate to permit the existing intentional dotnet build/test/smoke payload, not to select verifier code. The compatibility check is not a generic proof for arbitrary PowerShell or application code. The owner-reviewed default source is trusted; candidate build/test code stays inside the original sandbox.
+
+The source bundle, live default ref, all enrolled tool byte identities, exact candidate and existing authorization/submodule guards are checked before and after execution. The verifier must return its existing structured version-2 audit-pending result for the exact head: no audit weakening, additional suppression, or automatic retry/fallback is introduced. A version-2 local canonical receipt additionally binds the default commit, raw blob and manifest/tool digests; a changed current default or enrolled tool, missing or malformed receipt, or unrelated candidate invalidates it. Existing exact-head required CI check name, GitHub App identity, verification start instant, independent review, provenance and mandatory merge gates remain authoritative. If an updated default source or tool invalidates a previously recorded receipt, the normal fresh-verification path must produce a current receipt before merge.
+
+The configuration remains disabled until separately enrolled and independently verified against the actual strict sandbox. No production deployment, source mutation or arbitrary verifier is authorized by this change.
