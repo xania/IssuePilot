@@ -85,6 +85,11 @@ function Invoke-MeasurementGit([string]$Root,[string[]]$Arguments,[int]$Limit,[D
         $psi.Environment['GIT_CONFIG_NOSYSTEM']='1'
         $psi.Environment['GIT_CONFIG_GLOBAL']=if($IsWindows){'NUL'}else{'/dev/null'}
         $psi.Environment['GIT_OPTIONAL_LOCKS']='0'
+        # A missing promisor blob must remain missing. Git's built-in reads
+        # can otherwise lazy-fetch through candidate-configured remote helpers.
+        $psi.Environment['GIT_NO_LAZY_FETCH']='1'
+        $psi.Environment['GIT_ALLOW_PROTOCOL']=''
+        $psi.ArgumentList.Add('-c');$psi.ArgumentList.Add('protocol.allow=never')
         $psi.Environment['PATH']=@((Split-Path -Parent $executable),$(if($IsWindows){[Environment]::GetFolderPath([Environment+SpecialFolder]::System)}else{'/usr/bin'})) -join [IO.Path]::PathSeparator
         $psi.ArgumentList.Add('-C');$psi.ArgumentList.Add($Root)
     }

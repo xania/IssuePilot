@@ -28,6 +28,8 @@ function Invoke-Provider($Request,[string]$Tree,[switch]$RawJson,[switch]$Explic
         foreach($arg in '-RepositoryPath',$Tree,'-GitExecutable',$GitPath){$psi.ArgumentList.Add($arg)}
         $psi.Environment['GIT_DIR']=Join-Path $Tree 'not-the-git-directory'
         $psi.Environment['GIT_WORK_TREE']=Join-Path $Tree 'not-the-worktree'
+        $psi.Environment['GIT_NO_LAZY_FETCH']='0'
+        $psi.Environment['GIT_ALLOW_PROTOCOL']='file:ext'
         $psi.Environment['PATH']=$Tree+[IO.Path]::PathSeparator+$psi.Environment['PATH']
         $psi.Environment['PSModulePath']=$Tree+[IO.Path]::PathSeparator+$psi.Environment['PSModulePath']
     }
@@ -163,6 +165,30 @@ try{
     $allBig=New-RepositoryProviderRequest 'xania/IssuePilot' $base $head 'working' $manyPaths 'measure' 'working'
     $snapshotBound=ConvertFrom-RepositoryProviderResult (Invoke-Provider $allBig $root) $allBig
     if($snapshotBound.status -cne 'not-measured' -or $snapshotBound.reason -cne 'source-size-bound' -or $snapshotBound.metrics.Count){throw 'Remaining working snapshot byte budget ignored'}
+    # Actual incomplete promisor repository. The same blob exists in the
+    # disposable local origin; without the no-fetch policy Git could lazily
+    # obtain it, or invoke the candidate-configured ext remote helper.
+    $promisor=Join-Path $root 'promisor-fixture'
+    $null=New-Item -ItemType Directory -Path $promisor
+    Copy-Item -LiteralPath (Join-Path $root '.git') -Destination (Join-Path $promisor '.git') -Recurse
+    $missingBlob=Invoke-FixtureGit @('-C',$promisor,'rev-parse',($head+':a.ps1'))
+    if($missingBlob -cnotmatch '\A[a-f0-9]{40}\z'){throw 'Fixture blob identity invalid'}
+    $object=Join-Path $promisor ('.git/objects/'+$missingBlob.Substring(0,2)+'/'+$missingBlob.Substring(2))
+    $object=[IO.Path]::GetFullPath($object)
+    if(!$object.StartsWith(([IO.Path]::GetFullPath($promisor).TrimEnd([IO.Path]::DirectorySeparatorChar)+[IO.Path]::DirectorySeparatorChar),[StringComparison]::OrdinalIgnoreCase) -or !(Test-Path -LiteralPath $object -PathType Leaf)){throw 'Missing loose fixture blob'}
+    Remove-Item -LiteralPath $object -Force
+    foreach($setting in @(@('core.repositoryformatversion','1'),@('extensions.partialClone','origin'),@('remote.origin.promisor','true'),@('remote.origin.url',$root),@('protocol.file.allow','always'),@('protocol.ext.allow','always'))){
+        $null=Invoke-FixtureGit (@('-C',$promisor,'config')+$setting)
+    }
+    $incomplete=ConvertFrom-RepositoryProviderResult (Invoke-Provider $after $promisor -Explicit) $after
+    if($incomplete.status -cne 'not-measured' -or $incomplete.metrics.Count -or (Test-Path -LiteralPath $object)){throw 'Explicit provider lazily fetched a missing blob'}
+    if($IsWindows){
+        $marker=Join-Path $promisor 'unexpected-remote-helper.txt'
+        $url='ext::cmd.exe /c echo PROBE>'+($marker.Replace(' ','% '))
+        $null=Invoke-FixtureGit @('-C',$promisor,'config','remote.origin.url',$url)
+        $incomplete=ConvertFrom-RepositoryProviderResult (Invoke-Provider $after $promisor -Explicit) $after
+        if($incomplete.status -cne 'not-measured' -or $incomplete.metrics.Count -or (Test-Path -LiteralPath $marker) -or (Test-Path -LiteralPath $object)){throw 'Explicit provider invoked a remote helper'}
+    }
     'PASS: real IssuePilot PowerShell AST provider; exact Git revisions, complexity, static import fanout/edges/cycle, affected modules, working changes, unsupported/invalid scope and deterministic output.'
 }finally{
     $resolved=[IO.Path]::GetFullPath($root)
