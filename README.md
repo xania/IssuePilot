@@ -414,3 +414,54 @@ status; stale head/base follows existing reconciliation. Otherwise keep the
 approval for existing registered-verifier status polling or retain an ordinary
 technical hold without paid triage. The hold retains a check-snapshot fingerprint and explicit resume condition (changed exact check evidence or trusted technical diagnosis); the ordinary hold requires trusted reconciliation before requeue. No automatic diagnosis from arbitrary log
 messages, no inferred failing test names, no new review or relaxed CI gate.
+### Opt-in dispatcher model routing
+
+Existing configurations keep their existing provider and fallback behavior. To
+activate centralized routing, add a `modelRouting` object to the owner-controlled
+configuration; `model-routing.example.json` is the object for implementation-only
+local operation with `issuepilot-gpt-oss:20b`. Do not change the live configuration
+while a dispatcher is running.
+
+- `local-only`: implementation, correction, conflict repair and model-assisted
+  integration verification use explicitly configured local profiles. Review and
+  triage requiring cloud models are deferred; no new approval or automatic merge is
+  inferred. An explicit owner autoMerge setting may still process an already independently approved exact candidate through all existing gates. Legacy -NoCloudFallback forbids merge. Deterministic Git integration and lifecycle housekeeping buy no
+  model.
+- `hybrid`: local implementation and explicit Codex review/triage profiles;
+  existing review and auto-merge flags still apply.
+- `cloud`: Codex phases using explicit owner-configured profiles.
+
+Each role has `standard` and optionally `elevated` profile IDs. The dispatcher
+selects a heuristic tier (not a measured complexity score) using the actual role, dispatcher self-maintenance repository, and
+validated correction/conflict/integration context. Missing or null required
+routes block rather than guessing. The selected profile must match the phase's
+existing provider topology. Profiles permit only a named model and, for Codex,
+low/medium/high effort. No agent chooses a model through issue text or output.
+Explicit policy mode refuses automatic fallback (including old fallback
+markers); a future evidence-bound fallback protocol must be independently
+designed before enabling it. Local availability is checked before the guarded
+launch, with no paid substitute. Retained review corrections are validated against the exact current PR before dispatcher admission and again under the worker issue lock. The dispatcher binds the exact selected model, effort, role, profile, tier and correction identity/head/base to the worker; a changed or missing admission defers and is checked again before the initial model launch. A blocked or unavailable route is recorded locally and rechecked on the normal bounded poll, not treated as an error or another model attempt.
+
+Every queued job carries its operating-mode sentinel. Removing or changing the policy cannot revive legacy model routing; deterministic CI and clean Git retain the established gates. After acquiring the execution lease, the worker rechecks the current owner policy and exact live correction refs immediately before the native start. Recent local readiness evidence is reused; an older observation is refreshed.
+
+The per-run `model-routes.jsonl` records actual selected role, tier, profile ID,
+model, provider and effort before launch. It is local execution evidence (a
+selection is not evidence of completion), not authorization or a review receipt.
+CI, quota, sandbox, capacity and merge restrictions remain mandatory.
+
+A known prelaunch local-model availability failure in conflict repair or final
+integrated-candidate verification permits one five-second retry of the same
+guarded task only. The owner policy is checked before and after that wait.
+Changed policy/evidence, real integration failures and model execution failures
+are not retried this way.
+
+If routing still defers a prepared integration, the dispatcher retains the
+exact worktree, candidate commit, target base, and merge head in its local
+integration continuation checkpoint. The queue does not replay implementation,
+delete the candidate, or classify a verified route deferral as a terminal
+integration error. **Durable automatic continuation of such a checkpoint is
+not yet implemented**: the exact recorded candidate must be revalidated and
+resumed at the integration or verification phase, not through ordinary
+implementation. Until that continuation exists, the checkpoint remains fenced
+from dispatch. A failed checkpoint identity verification is still a genuine
+technical hold.

@@ -117,6 +117,13 @@ try{
     if(!(Confirm-CiRepairAdmission $script:prior $null $bound -Claimed)){throw 'Current claimed receipt rejected before model admission'}
     $script:case='passed'
     if(Confirm-CiRepairAdmission $script:prior $null $bound -Claimed){throw 'CI success after claim did not stop model admission'}
+    # The actual process boundary performs the final claimed check and emits
+    # a typed zero-model stop only after the exact receipt hold is persisted.
+    $script:case='code';$script:prior=$saved.PSObject.Copy();$script:prior.state='claimed'
+    Assert-CiRepairAtActualStart $bound
+    $script:case='passed';$heldBefore=$script:held;$nativeStopped=$false
+    try{Assert-CiRepairAtActualStart $bound}catch{$nativeStopped=(Test-CiRepairAdmissionStopError $_) -and [bool]$_.Exception.Data['IssuePilotPrelaunchCiRepairStop']}
+    if(!$nativeStopped -or $script:prior.state -cne 'blocked' -or $script:prior.id -cne $pendingId -or $script:held -ne ($heldBefore+1)){throw 'Actual-start CI repair stop lost its exact hold'}
     $script:case='code'
     $ordinary=$saved.PSObject.Copy()
     $ordinary.text='Ordinary local repair'

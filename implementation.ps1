@@ -29,7 +29,18 @@ Start your final response with one status on its own line. Use REVIEW if a human
         $implementationPhaseTrial.estimatedContextTokens=$phasePrompt.evidence.estimatedContextTokens
     }
     if(Get-Command Get-RepositoryMeasurementInstructions -ErrorAction SilentlyContinue){$prompt+=[Environment]::NewLine+(Get-RepositoryMeasurementInstructions $cfg $repo $baseSha)}
-    $correctionHandoff = Get-LocalCorrectionHandoff
+    if(Get-Variable -Name modelRoutingPolicy -ValueOnly -ErrorAction SilentlyContinue){
+        $null=Assert-BoundModelAdmission $modelRoutingPolicy $kind $repo $n $locks $ModelAdmissionJson
+    }
+    try{$correctionHandoff=Get-LocalCorrectionHandoff}
+    catch{
+        if(Get-Variable -Name modelRoutingPolicy -ValueOnly -ErrorAction SilentlyContinue){
+            # Reclassify only a proven binding change as a deferred model
+            # route. Other handoff/security errors retain their own gates.
+            $null=Assert-BoundModelAdmission $modelRoutingPolicy $kind $repo $n $locks $ModelAdmissionJson
+        }
+        throw
+    }
     $repair=Get-Variable -Name errorRepairPrompt -ValueOnly -ErrorAction SilentlyContinue
     if ($repair) { $prompt += [Environment]::NewLine + $repair }
     $attempt = 0
@@ -41,7 +52,13 @@ Start your final response with one status on its own line. Use REVIEW if a human
         $prompt += [Environment]::NewLine + 'If the task is too complex for you or a substantive code verification fails without a reliable fix, use NEEDS_CLOUD on the first line (not COMPLETE). Use INFRASTRUCTURE for confirmed environmental or permissions failures. Use REVIEW only for a genuine decision requiring the issue owner.'
     }
     if (!$resumeCloud) {
-        $correction = Get-LocalCorrectionPrompt $correctionHandoff
+        try{$correction=Get-LocalCorrectionPrompt $correctionHandoff}
+        catch{
+            if(Get-Variable -Name modelRoutingPolicy -ValueOnly -ErrorAction SilentlyContinue){
+                $null=Assert-BoundModelAdmission $modelRoutingPolicy $kind $repo $n $locks $ModelAdmissionJson -PermitClaimed
+            }
+            throw
+        }
         if ($correction) { $prompt += [Environment]::NewLine + $correction }
         while ($true) {
             try {
@@ -50,7 +67,15 @@ Start your final response with one status on its own line. Use REVIEW if a human
                 $task = if ($attempt -eq 0) { $prompt } else { $prompt + [Environment]::NewLine + 'Inspect the current worktree after a previous incomplete attempt. Address remaining work within the issue scope.' }
                 Write-Host "Implementing issue #$n (attempt $($attempt + 1))"
                 $report = Join-Path $runDir "implementation-$attempt.txt"
-                Invoke-Codex -Settings $settings -PromptText $task -Sandbox 'workspace-write' -OutputFile $report
+                $role=if($attempt -gt 0){'fallback'}elseif($repair){'repair'}else{'implementation'}
+                $routing=Get-Variable -Name modelRoutingPolicy -ValueOnly -ErrorAction SilentlyContinue
+                if($routing){
+                    $route=Get-DispatcherModelRoute $routing $role ($repo -ieq 'xania/IssuePilot') ([bool]$correctionHandoff)
+                    if($route.State -cne 'selected'){throw (New-ModelRouteDeferralError)}
+                    $settings=$route.Settings
+                    if($route.Provider -ceq 'Ollama'){$localModel=$route.Model}
+                }
+                Invoke-Codex -Settings $settings -PromptText $task -Sandbox 'workspace-write' -OutputFile $report -ModelRole $role
                 $outcome = if (Test-Path -LiteralPath $report) { Get-Content -LiteralPath $report -TotalCount 1 }
                 if ($outcome -cnotin 'COMPLETE','REVIEW') {
                     throw "Task completion not confirmed. See $report."
@@ -63,12 +88,14 @@ Start your final response with one status on its own line. Use REVIEW if a human
                 break
             } catch {
                 if ((Test-SubmoduleInfrastructureError $_) -or ($verifiedRoot -and (Test-SelfMaintenanceIsolationError $_))) { throw }
+                if ((Get-Variable -Name modelRoutingPolicy -ValueOnly -ErrorAction SilentlyContinue) -and (Test-ModelRouteDeferralError $_)){throw}
+                if ((Get-Command Test-CiRepairAdmissionStopError -ErrorAction SilentlyContinue) -and (Test-CiRepairAdmissionStopError $_)){throw}
                 if (Test-UsagePauseError $_) { throw }
                 Test-Cancellation
                 $reason = Get-ImplementationFallbackReason $report ([string]$_) -ExcludeDispatcherHints:([bool]$verifiedRoot)
                 $model = if ($selectedProvider -eq 'Ollama') { [string](Get-Variable localModel -ValueOnly -ErrorAction SilentlyContinue) } elseif ($settings -and $settings.PSObject.Properties['model']) { [string]$settings.model } else { $selectedProvider }
                 Write-ImplementationAttemptMetric $report $model $reason
-                if ($reason -ne 'substantive-code-failure') {
+                if ((Get-Variable -Name modelRoutingPolicy -ValueOnly -ErrorAction SilentlyContinue) -or $reason -ne 'substantive-code-failure') {
                     Write-Host "No model fallback: $reason. Preserving work for existing error triage or human review."
                     throw
                 }

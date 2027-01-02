@@ -38,6 +38,14 @@ $allowHybridReview = !$NoCloudFallback -and $cfg.PSObject.Properties['hybridRevi
 $allowAutoMerge = $allowHybridReview -and $cfg.PSObject.Properties['autoMerge'] -and $cfg.autoMerge
 $allowErrorTriage = !$NoCloudFallback -and $cfg.PSObject.Properties['errorTriage'] -and $cfg.errorTriage
 $allowCloudFallback = $selectedProvider -eq 'Ollama' -and !$NoCloudFallback -and $cfg.PSObject.Properties['cloudFallback'] -and $cfg.cloudFallback
+if($modelRoutingPolicy){
+    # A policy cannot turn a legacy pending fallback marker into authority.
+    $allowCloudFallback=$false
+    if($modelRoutingPolicy.Mode -ceq 'local-only'){
+        $allowPaidReview=$allowHybridReview=$allowErrorTriage=$false
+        $allowAutoMerge=Test-LocalOnlyMergePermission $cfg $true ([bool]$NoCloudFallback)
+    }
+}
 $maxTriageAgents=if($cfg.PSObject.Properties['maxTriageAgents']){[int]$cfg.maxTriageAgents}else{3}
 if($maxTriageAgents -notin 1..5){throw 'maxTriageAgents must be 1 through 5.'}
 if((!$allowErrorTriage -or $Mode -eq 'Review') -and (!$allowHybridReview -or $Mode -eq 'Implement')){$maxTriageAgents=0}
@@ -202,10 +210,11 @@ function Get-Queue($FinishedItems) {
             $reason = if ($priority -eq 'conflict') { 'conflicting priority-high and priority-low labels' }
                 elseif ($claimed) { 'already claimed' }
                 elseif(@($item.labels|ForEach-Object name) -contains (Get-TechnicalHoldLabel $labels) -or (Test-Path -LiteralPath (Get-IssueTechnicalHoldPath $locks $name $item.number))){'technical hold'}
+                elseif (Test-Path -LiteralPath (Join-Path $locks "$key.model-integration-deferred.json")) { 'retained integration checkpoint: exact continuation required' }
                 elseif (!$kind) { 'workflow state, retry or safety checks prevent scheduling' }
                 elseif (!(Test-JobMode $kind $Mode)) { "excluded by $Mode mode or configuration" }
                 elseif ($kind -ne 'closed' -and (Test-Blocked $item $name)) { 'open dependencies' }
-            [pscustomobject]@{Key=$key; Repo=$name; Number=[int]$item.number; Title=$item.title; Kind=$kind
+            [pscustomobject]@{Key=$key; Repo=$name; Number=[int]$item.number; Title=$item.title; GoalHash=(Get-DispatcherGoalHash $item); Kind=$kind
                 Priority=$priority; Created=[datetime]$item.created_at; Reason=$reason; PendingCloudFallback=(Test-PendingPaidRecovery $kind $selectedProvider $allowCloudFallback $locks $key)}
         } catch { Write-Warning "$name#$($item.number) skipped: $_"; $script:failed++ }
     }
@@ -277,8 +286,13 @@ try {
                 }
                 elseif (Test-Path -LiteralPath (Join-Path $entry.Dir 'paused')) {
                     $attemptOutcome='deferred'
-                    $deferred = $true
-                    Register-IssueRefresh $followOn $entry.Item; $reconsider=$true
+                    # A route availability/evidence deferral is rechecked on the
+                    # regular bounded poll; never immediately spin/claim again.
+                    $pausedReason=Get-Content -LiteralPath (Join-Path $entry.Dir 'paused') -TotalCount 1
+                    if($pausedReason -cne 'model-routing'){
+                        $deferred = $true
+                        Register-IssueRefresh $followOn $entry.Item; $reconsider=$true
+                    }
                 }
                 else {
                     $completed++
@@ -319,8 +333,10 @@ try {
             if($entry.Execution){
                 try {
                     $milestone='unknown'
+                    $successor=$null
+                    $observed=$null
                     try{
-                        $observed=Invoke-Checked gh @('api',"repos/$($entry.Item.Repo)/issues/$($entry.Item.Number)",'--jq','{state,labels: [.labels[]|{name}]}')|ConvertFrom-Json
+                        $observed=Invoke-Checked gh @('api',"repos/$($entry.Item.Repo)/issues/$($entry.Item.Number)",'--jq','{state,title,body,labels: [.labels[]|{name}]}')|ConvertFrom-Json
                         $milestone=Get-IssueExecutionMilestone $observed $labels
                     }catch{Write-Warning 'Remote milestone could not be observed; local attempt outcome is retained.'}
                     # A vanished worker can leave the same exact remote phase
@@ -332,7 +348,9 @@ try {
                         Register-IssueRefresh $followOn $entry.Item
                         $deferred=$true
                     }
-                    $closed=Close-IssueExecutionAttempt $executionRoot $entry.Execution $attemptOutcome $milestone
+                    try{$successor=Get-ValidatedIssueSuccessor $entry.Execution.context $attemptOutcome $milestone $observed -AllowMerge:$allowAutoMerge}
+                    catch{Write-Warning 'Exact successor proof unavailable; existing eligible task discovery will revalidate.'}
+                    $closed=Close-IssueExecutionAttempt $executionRoot $entry.Execution $attemptOutcome $milestone $entry.Dir $successor
                     try{
                         $finishedTask=Get-IssueExecutionTask $closed $entry.Execution.context.task
                         if($finishedTask.status -ceq 'technical-blocked'){
@@ -342,7 +360,7 @@ try {
                 }
                 catch {
                     $failed++; Write-Warning "Local execution state could not record $id : $_"
-                    $pendingExecutionClosures[$id]=@{Attempt=$entry.Execution;Outcome=$attemptOutcome;Milestone=$milestone;RetryAt=[datetime]::MinValue;Retries=0}
+                    $pendingExecutionClosures[$id]=@{Attempt=$entry.Execution;Outcome=$attemptOutcome;Milestone=$milestone;RunDirectory=$entry.Dir;Successor=$successor;RetryAt=[datetime]::MinValue;Retries=0}
                     Register-ExecutionPersistenceRetry $entry.Item
                 }
             }
@@ -365,7 +383,7 @@ try {
                 $issueLock=Enter-Lock $id
                 if(!$issueLock){$pending.RetryAt=[datetime]::UtcNow.AddSeconds(2);continue}
                 try{
-                    $null=Close-IssueExecutionAttempt $executionRoot $pending.Attempt $pending.Outcome $pending.Milestone
+                    $null=Close-IssueExecutionAttempt $executionRoot $pending.Attempt $pending.Outcome $pending.Milestone $pending.RunDirectory $pending.Successor
                     $pendingExecutionClosures.Remove($id)
                 }catch{
                     $pending.RetryAt=[datetime]::UtcNow.AddSeconds([Math]::Max(5,[int]$cfg.pollSeconds))
@@ -464,12 +482,13 @@ try {
                             $prepareLock=Enter-Lock $item.Key
                             if(!$prepareLock){continue}
                             try {
-                                $head=$base=''
+                                $head=$base='';$pull=$null
                                 if($phase -cin 'review','merge'){
                                     $pull=Get-OpenPR $item.Repo $item.Number
                                     if(!$pull -or $pull.headRefOid -cnotmatch '^[a-f0-9]{40}$' -or $pull.baseRefOid -cnotmatch '^[a-f0-9]{40}$'){throw 'Exact candidate unavailable.'}
                                     $head=$pull.headRefOid;$base=$pull.baseRefOid
                                 }
+                                if(!$pull -and $phase -cin 'implementation','repair'){$pull=Get-OpenPR $item.Repo $item.Number}
                                 $existing=Read-IssueExecutionState $executionRoot $item.Repo $item.Number
                                 if($existing.claim -and $existing.claim.actor -ceq $executionActor -and !$active.ContainsKey($item.Key)){
                                     $existing=Repair-IssueExecutionOwnedClaim $executionRoot $existing $executionActor
@@ -478,7 +497,8 @@ try {
                                     if(!(Test-AbandonedIssueExecutionClaim $existing.claim)){continue}
                                     # Recovery is performed at safe dispatch under the worker lock.
                                 }else{
-                                    $prepared=Prepare-IssueExecutionTask $executionRoot $item.Repo $item.Number $phase $item.Priority $executionActor $head $base
+                                    $eligibility=Get-DispatcherIssueEligibility $item $pull $existing $locks
+                                    $prepared=Prepare-IssueExecutionTask $executionRoot $item.Repo $item.Number $phase $item.Priority $executionActor $head $base -Eligibility $eligibility
                                     $item|Add-Member NoteProperty PreparedTask $prepared.task -Force
                                 }
                             }catch{Write-Warning "Local queue preparation deferred $($item.Key): $_";Register-ExecutionPersistenceRetry $item;continue}
@@ -547,6 +567,19 @@ try {
                 $queue.Enqueue($item)
                 continue
             }
+            $modelAdmissionJson=''
+            $queuedModelRoutingMode=Get-ModelPolicyMode $modelRoutingPolicy
+            if($modelRoutingPolicy -and $item.Kind -in 'implement','recover','repair','repair-recover'){
+                $route=Get-ModelImplementationAdmission $modelRoutingPolicy $item.Kind $item.Repo $item.Number $locks $selectedProvider {param($name) Assert-LocalModelReady $name}
+                if($route.State -cne 'selected'){
+                    $retryAt=Save-ModelRouteDeferral $route $item.Repo $item.Number $run $cfg.pollSeconds
+                    $settledThisRun[$item.Key]=@{Item=$item;Outcome='model-route-deferred';RetryAfter=$retryAt}
+                    if($pool){$globalCapacity.Remove($pool)}
+                    Write-Host "$($item.Repo)#$($item.Number) model route deferred: $($route.Reason)"
+                    continue
+                }
+                $modelAdmissionJson=ConvertTo-ModelAdmission $route $item.Repo $item.Number
+            }
             $dir = Join-Path $run "$($item.Key)-$([guid]::NewGuid().ToString('N'))"
             $execution=$null
             $taskContext=''
@@ -555,7 +588,7 @@ try {
                 $phase=Get-IssueExecutionPhase $item.Kind
                 if($phase){
                     try {
-                        $head=$base=''
+                        $head=$base='';$pull=$null
                         if($phase -cin 'review','merge'){
                             $pull=Get-OpenPR $item.Repo $item.Number
                             if(!$pull -or $pull.headRefOid -cnotmatch '^[a-f0-9]{40}$' -or $pull.baseRefOid -cnotmatch '^[a-f0-9]{40}$'){throw 'Exact candidate unavailable for local task.'}
@@ -566,8 +599,13 @@ try {
                         $workerLock=Enter-Lock $item.Key
                         if(!$workerLock){continue}
                         try {
+                            if(!$pull -and $phase -cin 'implementation','repair'){$pull=Get-OpenPR $item.Repo $item.Number}
+                            $scopeState=Read-IssueExecutionState $executionRoot $item.Repo $item.Number
+                            $eligibility=Get-DispatcherIssueEligibility $item $pull $scopeState $locks
                             $preparedId=if($item.PSObject.Properties['PreparedTask']){[string]$item.PreparedTask}else{''}
-                            $execution=Open-IssueExecutionAttempt $executionRoot $item.Repo $item.Number $phase $item.Priority $executionActor $head $base -RecoverAbandoned -PreparedTask $preparedId
+                            $execution=Open-IssueExecutionAttempt $executionRoot $item.Repo $item.Number $phase $item.Priority $executionActor $head $base -RecoverAbandoned -PreparedTask $preparedId -Eligibility $eligibility
+                            $routeBinding=New-TaskRoutingBinding $queuedModelRoutingMode $modelRoutingPolicy $modelAdmissionJson
+                            Register-IssueExecutionLaunch $executionRoot $execution $state $dir $routeBinding
                         }
                         finally {$workerLock.Dispose()}
                         $claimContext=ConvertTo-Json -InputObject @{actor=$execution.actor;fence=$execution.fence} -Compress
@@ -576,7 +614,7 @@ try {
                 }
             }
             try {
-                $job = Start-Job -ScriptBlock { param($scriptFile) & $scriptFile @args } -ArgumentList "$PSScriptRoot/worker.ps1",$ConfigPath,$item.Repo,$item.Number,$checkout,$dir,$cancel,$selectedProvider,$Mode,$allowCloudFallback,$allowHybridReview,$allowAutoMerge,$allowErrorTriage,$maxTriageAgents,$allowPaidReview,$item.Kind,$item.Priority,$taskContext,$claimContext
+                $job = Start-Job -ScriptBlock { param($scriptFile) & $scriptFile @args } -ArgumentList "$PSScriptRoot/worker.ps1",$ConfigPath,$item.Repo,$item.Number,$checkout,$dir,$cancel,$selectedProvider,$Mode,$allowCloudFallback,$allowHybridReview,$allowAutoMerge,$allowErrorTriage,$maxTriageAgents,$allowPaidReview,$item.Kind,$item.Priority,$taskContext,$claimContext,$modelAdmissionJson,$queuedModelRoutingMode
             }catch{
                 if($execution){
                     try{$null=Close-IssueExecutionAttempt $executionRoot $execution 'failed'}

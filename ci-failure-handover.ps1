@@ -127,3 +127,21 @@ function Confirm-CiRepairAdmission($Record,$Current,[string]$ExpectedIdentity,[s
     Request-TechnicalHold 'ci-repair-evidence-changed' "Repair admission stopped ($admission); preserve existing work, any surviving receipt and independent approval. Reconcile exact current CI evidence and candidate before restoring approval/CI polling or authorizing a different repair. No model retry."
     return $false
 }
+function Test-CiRepairAdmissionStopError($Failure){
+    return $Failure.Exception.Data.Contains('issuepilot-ci-repair-admission-stop')
+}
+# This is the final claimed-receipt admission, placed at actual process start
+# after execution capacity and model-route validation. It replaces the earlier
+# pre-implementation check instead of buying a duplicate exact CI observation.
+function Assert-CiRepairAtActualStart([string]$ExpectedIdentity){
+    $record=$null
+    try{$record=Read-HybridRecord 'error-repair'}catch{}
+    if(Confirm-CiRepairAdmission $record $null $ExpectedIdentity -Claimed){return}
+    # Confirm has retained the exact receipt and persisted its technical hold.
+    # No model launched; preserve that outcome rather than generating a new
+    # generic implementation failure or completing a replacement handoff.
+    $e=[InvalidOperationException]::new('Exact CI repair admission stopped before model process start.')
+    $e.Data['issuepilot-ci-repair-admission-stop']=$true
+    $e.Data['IssuePilotPrelaunchCiRepairStop']=$true
+    throw $e
+}

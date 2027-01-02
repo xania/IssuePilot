@@ -331,6 +331,20 @@ function Write-ImplementationAttemptMetric([string] $Report, [string] $Model, [s
     Add-Content -LiteralPath $script:LogFile -Value ('Implementation attempt ' + ($record | ConvertTo-Json -Compress))
 }
 function Invoke-PaidAgent($Settings,$Prompt,$Sandbox,[string]$Prefix,[string]$StageName,[switch]$RequireVerifiedCompletion) {
+    $routing=Get-Variable -Name modelRoutingPolicy -ValueOnly -ErrorAction SilentlyContinue
+    $queuedMode=Get-Variable -Name QueuedModelRoutingMode -ValueOnly -ErrorAction SilentlyContinue
+    if($queuedMode -or $routing){Assert-QueuedModelPolicyMode $routing $queuedMode}
+    $routeRole=switch -CaseSensitive ($StageName){
+        'implementation cloud fallback' {'fallback'}
+        'error triage cloud' {'triage'}
+        'review cloud validation' {'review'}
+        'merge conflict repair' {'conflict'}
+        default {''}
+    }
+    if($routing){
+        $route=Get-DispatcherModelRoute $routing $routeRole
+        if($route.State -cne 'selected' -or $route.Provider -cne 'Codex'){throw (New-ModelRouteDeferralError)}
+    }
     $selectedProvider='Codex'
     $stage=$StageName
     $quotaRetries=0
@@ -351,7 +365,7 @@ function Invoke-PaidAgent($Settings,$Prompt,$Sandbox,[string]$Prefix,[string]$St
             $attemptPrompt=if ($RequireVerifiedCompletion -and $quotaRetries) {
                 $Prompt + [Environment]::NewLine + 'Inspect retained work and previous command failures. Re-run unresolved failed commands only when safe and within scope; if they cannot be successfully re-verified, report BLOCKED. Do not claim COMPLETE with unresolved failures.'
             } else { $Prompt }
-            Invoke-Codex -Settings $Settings -PromptText $attemptPrompt -Sandbox $Sandbox -OutputFile $report
+            Invoke-Codex -Settings $Settings -PromptText $attemptPrompt -Sandbox $Sandbox -OutputFile $report -ModelRole $routeRole
             if ($RequireVerifiedCompletion -and (Test-Path -LiteralPath $report) -and (Get-Content -LiteralPath $report -TotalCount 1) -ceq 'COMPLETE') {
                 $logs=@(for ($attempt=0;$attempt -le $quotaRetries;$attempt++) {
                     Join-Path $runDir "$Prefix-$attempt.txt.jsonl"

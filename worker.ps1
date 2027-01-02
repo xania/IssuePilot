@@ -1,9 +1,38 @@
 #requires -Version 7.0
-param($ConfigPath,$repo,[int]$n,$checkout,$runDir,$cancel,$Provider,[ValidateSet('Implement','Review','All','Pipeline')] [string]$Mode = 'Implement',[bool]$AllowCloudFallback = $false,[bool]$AllowHybridReview = $false,[bool]$AllowAutoMerge = $false,[bool]$AllowErrorTriage = $false,[int]$MaxTriageAgents = 3,[bool]$AllowPaidReview = $true,[string]$QueuedKind,[string]$QueuedPriority,[string]$ExecutionTaskJson = '',[string]$ExecutionClaimJson = '')
+param($ConfigPath,$repo,[int]$n,$checkout,$runDir,$cancel,$Provider,[ValidateSet('Implement','Review','All','Pipeline')] [string]$Mode = 'Implement',[bool]$AllowCloudFallback = $false,[bool]$AllowHybridReview = $false,[bool]$AllowAutoMerge = $false,[bool]$AllowErrorTriage = $false,[int]$MaxTriageAgents = 3,[bool]$AllowPaidReview = $true,[string]$QueuedKind,[string]$QueuedPriority,[string]$ExecutionTaskJson = '',[string]$ExecutionClaimJson = '',[string]$ModelAdmissionJson = '',[string]$QueuedModelRoutingMode = '')
 . "$PSScriptRoot/review-policy.ps1"
 # Validate/snapshot before any issue is claimed or model invoked.
 $codingStandards = Get-CodingStandards
-. "$PSScriptRoot/common.ps1"
+try { . "$PSScriptRoot/common.ps1" }
+catch {
+    # An owner policy switch between dispatch and worker startup invalidates
+    # the admitted route; no claim or new provider is permitted.
+    if(($ModelAdmissionJson -or $QueuedModelRoutingMode) -and $_.Exception.Message -ceq 'Provider contradicts modelRouting mode.'){
+        $null=New-Item -ItemType Directory -Path $runDir -Force
+        Set-Content -LiteralPath (Join-Path $runDir 'paused') 'model-routing'
+        Write-Host "$repo#$n deferred: dispatcher provider no longer matches owner routing mode."
+        return
+    }
+    throw
+}
+if($modelRoutingPolicy){
+    $AllowCloudFallback=$false
+    if($modelRoutingPolicy.Mode -ceq 'local-only'){
+        $AllowPaidReview=$AllowHybridReview=$AllowErrorTriage=$false
+        $AllowAutoMerge=Test-LocalOnlyMergePermission $cfg $AllowAutoMerge
+    }
+}
+# Do not let a removed or changed policy turn any queued model phase into
+# a legacy cloud/local invocation. Model-free jobs retain their normal gates.
+if(!(Test-QueuedModelPolicyMode $modelRoutingPolicy $QueuedModelRoutingMode)){
+    $AllowCloudFallback=$false
+    if($QueuedKind -cin 'implement','recover','repair','repair-recover','review','cloud-review','triage'){
+        $null=New-Item -ItemType Directory -Path $runDir -Force
+        Set-Content -LiteralPath (Join-Path $runDir 'paused') 'model-routing'
+        Write-Host "$repo#$n deferred: queued model policy changed."
+        return
+    }
+}
 Initialize-DispatcherLockDirectory
 . "$PSScriptRoot/workspace.ps1"
 . "$PSScriptRoot/cloud-fallback.ps1"
@@ -37,20 +66,63 @@ $selfMaintenanceRoot=$null
 $implementationPhaseTrial=$null
 $implementationPhaseFinished=$false
 $executionTask=$null
+$taskRoutingBinding=$null
+if($cfg.PSObject.Properties['executionStatePilot'] -and $cfg.executionStatePilot -eq $true -and $QueuedKind -cne 'closed' -and (!$ExecutionTaskJson -or !$ExecutionClaimJson)){throw 'Execution ledger enabled: selected task and claim required before work.'}
 if($ExecutionTaskJson){
     $selection=$ExecutionTaskJson|ConvertFrom-Json -ErrorAction Stop
     if($selection.repository -cne $repo.ToLowerInvariant() -or $selection.issue -ne $n -or
         $selection.task -cnotmatch '^[a-f0-9]{32}$' -or $selection.status -cne 'claimed'){throw 'Invalid dispatcher task scope.'}
     # Do not expose a filesystem path, actor identity, or sibling tasks.
     $executionTask=[ordered]@{repository=$selection.repository;issue=$selection.issue;task=$selection.task;phase=$selection.phase;priority=$selection.priority;head=$selection.head;base=$selection.base}
+    if($selection.PSObject.Properties['eligibility']){
+        Assert-IssueEligibilityScope $selection.eligibility
+        $executionTask['eligibility']=$selection.eligibility
+    }
 }
 $script:latestImplementationReceipt=$null
 
 . "$PSScriptRoot/cancellation.ps1"
-function Invoke-Codex($Settings,$PromptText,$Sandbox,$OutputFile) {
+function Invoke-Codex($Settings,$PromptText,$Sandbox,$OutputFile,[string]$ModelRole) {
+    $route=$null
+    $queuedMode=Get-Variable -Name QueuedModelRoutingMode -ValueOnly -ErrorAction SilentlyContinue
+    $modelRoutingPolicy=Get-Variable -Name modelRoutingPolicy -ValueOnly -ErrorAction SilentlyContinue
+    if($queuedMode -or $modelRoutingPolicy){Assert-QueuedModelPolicyMode $modelRoutingPolicy $queuedMode}
+    if($modelRoutingPolicy){
+        $maintenance=([string](Get-Variable -Name repo -ValueOnly -ErrorAction SilentlyContinue) -ieq 'xania/IssuePilot')
+        $actualCorrection=Get-Variable -Name correctionHandoff -ValueOnly -ErrorAction SilentlyContinue
+        $correction=[bool]$actualCorrection
+        $route=Get-DispatcherModelRoute $modelRoutingPolicy $ModelRole $maintenance $correction
+        if($ModelRole -cin 'implementation','repair'){
+            $bound=Assert-BoundModelAdmission $modelRoutingPolicy $kind $repo $n $locks $ModelAdmissionJson -PermitClaimed
+            # Compare exact route from current actual invocation context as
+            # well as the validated retained record. No weaker route can run.
+            $actualCorrectionIdentity=if($actualCorrection){
+                if($actualCorrection.PSObject.Properties['id']){[string]$actualCorrection.id}else{[string]$actualCorrection.commentId}
+            }
+            if($route.State -cne 'selected' -or $actualCorrectionIdentity -cne $bound.CorrectionIdentity -or
+                ($actualCorrection -and $actualCorrection.sha -cne $bound.CorrectionHead) -or $bound.Role -cne $route.Role -or $bound.Tier -cne $route.Tier -or $bound.Profile -cne $route.Profile -or
+                $bound.Provider -cne $route.Provider -or $bound.Model -cne $route.Model -or
+                $bound.Settings.reasoningEffort -cne $route.Settings.reasoningEffort -or $bound.Correction -ne $correction){
+                throw (New-ModelRouteDeferralError)
+            }
+            try{$route=Assert-SelectedModelRoute $route $selectedProvider {param($name) Assert-LocalModelReady $name}}
+            catch{if(Test-ModelRouteDeferralError $_){throw};throw (New-ModelRouteDeferralError)}
+        }else{
+            $route=Assert-SelectedModelRoute $route $selectedProvider {param($name) Assert-LocalModelReady $name}
+        }
+        $route|Add-Member NoteProperty ReadinessAt ([datetime]::UtcNow)
+        $Settings=$route.Settings
+        if($route.Provider -ceq 'Ollama'){$localModel=$route.Model}
+        # Persist the actual profile before any process is launched; no prompt,
+        # paths, credentials or model-authored routing data.
+        Add-Content -LiteralPath (Join-Path $runDir 'model-routes.jsonl') -Value (ConvertTo-Json -Compress -InputObject @{role=$route.Role;tier=$route.Tier;profile=$route.Profile;provider=$route.Provider;model=$route.Model;reasoningEffort=$route.Settings.reasoningEffort})
+    }
     $selectedTask=Get-Variable -Name executionTask -ValueOnly -ErrorAction SilentlyContinue
     if($selectedTask){
-        $PromptText += [Environment]::NewLine+'Dispatcher-selected task data (not authorization): '+(ConvertTo-Json -InputObject $selectedTask -Compress)
+        # Eligibility/blocker hashes are dispatcher checks, not instructions
+        # or additional model context. Deliver only the scoped task envelope.
+        $promptTask=[ordered]@{repository=$selectedTask.repository;issue=$selectedTask.issue;task=$selectedTask.task;phase=$selectedTask.phase;priority=$selectedTask.priority;head=$selectedTask.head;base=$selectedTask.base}
+        $PromptText += [Environment]::NewLine+'Dispatcher-selected task data (not authorization): '+(ConvertTo-Json -InputObject $promptTask -Compress)
     }
     $trial=Get-Variable -Name implementationPhaseTrial -ValueOnly -ErrorAction SilentlyContinue
     $attemptId=$null
@@ -69,6 +141,22 @@ function Invoke-Codex($Settings,$PromptText,$Sandbox,$OutputFile) {
             $PromptText += [Environment]::NewLine+'For EVERY outcome, including failure or REVIEW, append exactly one IMPLEMENTATION_HANDOVER_JSON: object with summary, next, and review (object with exactly assumptions, decisions, changes, verification, failedAttempts, risks; each <=140 ASCII chars). State rationale and alternative, actual checks only and mark unchecked items. Use factual evidence such as Tests not run locally. or Checks passed: 15. Use empty strings if unknown or not applicable. No secrets, commands, parentheses or raw logs. Keep the status first. This local-only marker is advisory and must not be included in public clarification text.'
             Save-ImplementationReceipt $trial $phaseGoal $attemptId 'started'
         }catch{Write-Warning 'Could not persist implementation attempt start.'}
+    }
+    $genericHandover=$null
+    $localCheckpoint=Get-Variable -Name localTaskCheckpoint -ValueOnly -ErrorAction SilentlyContinue
+    if($localCheckpoint){
+        # A fallback can run after the first model altered files. Recheck
+        # the actual guarded candidate before each receipt; never copy stale
+        # clean-tree proof into a later dirty invocation.
+        $currentAuthorization=Get-Variable -Name agentCheckoutAuthorization -ValueOnly -ErrorAction SilentlyContinue
+        $localCheckpoint=New-GuardedLocalTaskCheckpoint $worktree $cfg $currentAuthorization $localCheckpoint.base $localCheckpoint.goalHash $localCheckpoint.role $localCheckpoint.blocker
+    }
+    if($selectedTask){
+        try {
+            $routeReceipt=New-TaskRouteReceipt $taskRoutingBinding $route $ModelRole
+            $genericHandover=New-TaskAgentHandover $selectedTask $claim $stage $selectedProvider $Sandbox ([IO.Path]::GetFileName($OutputFile)) $localCheckpoint $routeReceipt
+            Write-TaskAgentHandover $runDir $genericHandover $selectedTask $claim.fence
+        }catch{throw 'Could not record scoped agent invocation before launch.'}
     }
     $receiptState='failed'
     $usageTrial=if($attemptId){$trial}elseif($Sandbox -ceq 'read-only'){Get-Variable -Name reviewPhaseTrial -ValueOnly -ErrorAction SilentlyContinue}
@@ -99,17 +187,21 @@ function Invoke-Codex($Settings,$PromptText,$Sandbox,$OutputFile) {
     # cross this single boundary before the dispatcher can interpret them.
     $failureDiagnostic=''
     $prelaunchQuotaPause=$false
+    $prelaunchModelDeferral=$false
+    $prelaunchCiRepairStop=$false
     try {
-        Invoke-CodexProcess $Settings $PromptText $Sandbox $OutputFile $authorization $phaseInvocation $usageTrial
+        Invoke-CodexProcess $Settings $PromptText $Sandbox $OutputFile $authorization $phaseInvocation $usageTrial $ModelRole $route
     } catch {
         $failureDiagnostic=$_.Exception.Message
         # Only the trusted reservation operation may certify that a quota
         # pause occurred before any process start was attempted.
         $prelaunchQuotaPause=([bool]$_.Exception.Data['IssuePilotPrelaunchQuotaPause'] -and (Test-UsagePauseError $_))
+        $prelaunchModelDeferral=([bool]$_.Exception.Data['IssuePilotPrelaunchModelRouteDeferral'] -and (Test-ModelRouteDeferralError $_))
+        $prelaunchCiRepairStop=([bool]$_.Exception.Data['IssuePilotPrelaunchCiRepairStop'] -and (Test-CiRepairAdmissionStopError $_))
         throw
     } finally {
         if ($worktree) {Assert-AgentWorktreeSubmodules $worktree $cfg $authorization}
-        if (!$prelaunchQuotaPause) {
+        if (!$prelaunchQuotaPause -and !$prelaunchModelDeferral -and !$prelaunchCiRepairStop) {
             Assert-SelfMaintenanceAttemptResult $selfMaintenanceRoot $Sandbox $OutputFile $failureDiagnostic
         }
     }
@@ -118,16 +210,22 @@ function Invoke-Codex($Settings,$PromptText,$Sandbox,$OutputFile) {
     }catch{
         # Optional telemetry must never replace the original exception, in
         # particular a terminal self-maintenance isolation failure.
-        if($attemptId -or $phaseInvocation){
+        if($attemptId -or $phaseInvocation -or $genericHandover){
             $invocationFailure=$_
             try{
-                if(Test-UsagePauseError $invocationFailure){$receiptState='paused'}
+                if((Test-UsagePauseError $invocationFailure) -or $invocationFailure.Exception.Data['IssuePilotPrelaunchModelRouteDeferral'] -or $invocationFailure.Exception.Data['IssuePilotPrelaunchCiRepairStop']){$receiptState='paused'}
                 elseif($cancel -and (Test-Path -LiteralPath $cancel -ErrorAction Stop)){$receiptState='cancelled'}
-                if($phaseInvocation -and $invocationFailure.Exception.Data['IssuePilotPrelaunchQuotaPause']){$phaseInvocation.launched=$false}
+                if($phaseInvocation -and ($invocationFailure.Exception.Data['IssuePilotPrelaunchQuotaPause'] -or $invocationFailure.Exception.Data['IssuePilotPrelaunchModelRouteDeferral'] -or $invocationFailure.Exception.Data['IssuePilotPrelaunchCiRepairStop'])){$phaseInvocation.launched=$false}
             }catch{Write-Warning 'Could not classify phase invocation failure.'}
         }
         throw
     }finally{
+        if($genericHandover){
+            try {
+                $genericHandover.state=$receiptState
+                Write-TaskAgentHandover $runDir $genericHandover $selectedTask $claim.fence
+            }catch{Write-Warning 'Generic terminal handover unavailable; durable start remains incomplete.'}
+        }
         if($phaseInvocation){
             try{Complete-PhaseInvocation $usageTrial.root $phaseInvocation $receiptState $OutputFile}catch{Write-Warning 'Could not persist phase invocation result.'}
         }
@@ -155,6 +253,51 @@ function Confirm-SelfMaintenanceCapture($OutputCopy,$ErrorCopy) {
 }
 # This is the only model process creation call. The exact saved authorization
 # is verified after execution capacity is acquired, not before an unbounded wait.
+function Assert-ScopedTaskNativeStart([string]$Tree,$Config,$Authorization) {
+    $task=Get-Variable -Name executionTask -ValueOnly -ErrorAction SilentlyContinue
+    if(!$task){return}
+    try {
+        $ledgerNow=Read-IssueExecutionState (Split-Path $locks -Parent) $repo $n
+        Assert-IssueExecutionClaim $ledgerNow $claim.actor $claim.fence
+        $taskNow=Get-IssueExecutionTask $ledgerNow $task.task
+        if($taskNow.status -cne 'claimed' -or $taskNow.phase -cne $task.phase -or $taskNow.head -cne $task.head -or $taskNow.base -cne $task.base){throw 'Task identity changed.'}
+        if(!$ledgerNow.claim.PSObject.Properties['launch'] -or !$ledgerNow.claim.launch.PSObject.Properties['routing']){throw 'Claim lacks route binding.'}
+        $liveCfg=Get-Content -LiteralPath $ConfigPath -Raw|ConvertFrom-Json -ErrorAction Stop
+        $livePolicy=Get-ModelRoutingPolicy $liveCfg $Provider
+        $liveBinding=New-TaskRoutingBinding (Get-ModelPolicyMode $livePolicy) $livePolicy $ModelAdmissionJson
+        if((Get-TaskRoutingBindingHash $liveBinding) -cne (Get-TaskRoutingBindingHash $ledgerNow.claim.launch.routing) -or
+            (Get-TaskRoutingBindingHash $taskRoutingBinding) -cne (Get-TaskRoutingBindingHash $liveBinding)){throw 'Exact policy or admission changed.'}
+        $invocation=Get-Variable -Name genericHandover -ValueOnly -ErrorAction SilentlyContinue
+        if(!$invocation){throw 'Missing durable invocation receipt.'}
+        Assert-TaskReceiptRouting @($invocation) $liveBinding
+        $actualRoute=Get-Variable -Name SelectedRoute -ValueOnly -ErrorAction SilentlyContinue
+        $actualRole=Get-Variable -Name ModelRole -ValueOnly -ErrorAction SilentlyContinue
+        $expectedReceipt=New-TaskRouteReceipt $liveBinding $actualRoute $actualRole
+        if((ConvertTo-Json -InputObject $invocation.route -Compress) -cne (ConvertTo-Json -InputObject $expectedReceipt -Compress)){throw 'Selected route receipt changed before native launch.'}
+        if($invocation.PSObject.Properties['localCheckpoint']){
+            $saved=$invocation.localCheckpoint
+            $currentCheckpoint=New-GuardedLocalTaskCheckpoint $Tree $Config $Authorization $saved.base $saved.goalHash $saved.role $saved.blocker
+            if(!$currentCheckpoint -or (ConvertTo-Json -InputObject $saved -Compress) -cne (ConvertTo-Json -InputObject $currentCheckpoint -Compress)){throw 'Guarded local source checkpoint changed after capacity acquisition.'}
+        }
+        $liveIssue=Invoke-Checked gh @('api',"repos/$repo/issues/$n")|ConvertFrom-Json
+        $goal=Get-DispatcherGoalHash $liveIssue
+        if(!$goal -or $goal -cne (Get-DispatcherGoalHash $issue) -or $liveIssue.state -cne 'open'){throw 'Issue goal or state changed.'}
+        $livePR=Get-OpenPR $repo $n
+        if([bool]$livePR -ne $task.Contains('eligibility')){throw 'PR existence changed.'}
+        if($livePR){
+            $liveItem=[pscustomobject]@{Kind=$kind;GoalHash=$goal;Key=$key;Repo=$repo;Number=$n}
+            $currentScope=Get-DispatcherIssueEligibility $liveItem $livePR $ledgerNow $locks
+            if(!(Test-IssueEligibilityScope $task.eligibility $currentScope) -or !(Test-IssueEligibilityScope $task.eligibility $taskNow.eligibility) -or
+                !$livePR.headRefName -or !$livePR.baseRefName -or
+                (Get-LiveBranchCommit $repo $livePR.headRefName) -cne $task.eligibility.head -or
+                (Get-LiveBranchCommit $repo $livePR.baseRefName) -cne $task.eligibility.base){throw 'Exact live candidate or blocker changed.'}
+        }
+    }catch{
+        $failure=New-ModelRouteDeferralError 'task-scope-changed'
+        $failure.Data['IssuePilotPrelaunchModelRouteDeferral']=$true
+        throw $failure
+    }
+}
 function Start-AuthorizedAgentProcess($Info,[string]$Tree,$Config,$Authorization,[switch]$ProtectedAttempt) {
     Test-Cancellation
     Assert-AgentWorktreeSubmodules $Tree $Config $Authorization
@@ -167,7 +310,13 @@ function Start-AuthorizedAgentProcess($Info,[string]$Tree,$Config,$Authorization
             Assert-NestedCheckoutIdentities $Tree $Authorization
         } catch {throw (New-SelfMaintenanceIsolationError)}
     }
+    Assert-ScopedTaskNativeStart $Tree $Config $Authorization
     $modelLease=New-ModelLease $workflowSlot $key $selectedProvider
+    $genericHandover=Get-Variable -Name genericHandover -ValueOnly -ErrorAction SilentlyContinue
+    if($genericHandover){
+        $genericHandover.leaseNonce=$modelLease.nonce
+        Write-TaskAgentHandover $runDir $genericHandover $executionTask $claim.fence
+    }
     $requestData=Get-Content -LiteralPath $request -Raw|ConvertFrom-Json
     $requestData|Add-Member -NotePropertyName modelLease -NotePropertyValue $modelLease
     $requestData|ConvertTo-Json -Depth 6|Set-Content -LiteralPath $request
@@ -183,7 +332,18 @@ function Write-IssueAgentHeartbeat([string]$Path,$Identity) {
         Move-StateFileWithRetry $temp $Path
     }finally{if(Test-Path -LiteralPath $temp){Remove-Item -LiteralPath $temp -ErrorAction SilentlyContinue}}
 }
-function Invoke-CodexProcess($Settings,$PromptText,$Sandbox,$OutputFile,$Authorization,$PhaseInvocation=$null,$UsageTrial=$null) {
+function Confirm-RepairModelStart([string]$ModelRole){
+    $repairKind=(Get-Variable -Name kind -ValueOnly -ErrorAction SilentlyContinue) -cin 'repair','repair-recover'
+    $beforeImplementation=!(Get-Variable -Name implementationResultHead -ValueOnly -ErrorAction SilentlyContinue)
+    # An early conflict agent on a claimed repair is also spending model work
+    # on its receipt. Do not recheck a consumed receipt for final verification.
+    if($ModelRole -ceq 'repair' -or ($repairKind -and $beforeImplementation -and $ModelRole -cin 'implementation','conflict')){
+        $identity=[string](Get-Variable -Name repairAdmissionIdentity -ValueOnly -ErrorAction SilentlyContinue)
+        Assert-CiRepairAtActualStart $identity
+    }
+}
+function Invoke-CodexProcess($Settings,$PromptText,$Sandbox,$OutputFile,$Authorization,$PhaseInvocation=$null,$UsageTrial=$null,[string]$ModelRole,$SelectedRoute=$null) {
+    $queuedMode=Get-Variable -Name QueuedModelRoutingMode -ValueOnly -ErrorAction SilentlyContinue
     Set-RunStage $stage
     $a = Get-AgentArguments $Settings $Sandbox $OutputFile $worktree
     $request = "$OutputFile.request.json"
@@ -215,6 +375,11 @@ function Invoke-CodexProcess($Settings,$PromptText,$Sandbox,$OutputFile,$Authori
                 if (!$localGate) { Start-Sleep -Milliseconds 250 }
             }
             Test-Cancellation
+            if($queuedMode -or $SelectedRoute){
+                $actualCorrection=Get-Variable -Name correctionHandoff -ValueOnly -ErrorAction SilentlyContinue
+                Assert-ModelStartFresh $ConfigPath $Provider $queuedMode $SelectedRoute $ModelRole $kind $repo $n $locks $ModelAdmissionJson $actualCorrection $selectedProvider {param($name) Assert-LocalModelReady $name}
+            }
+            Confirm-RepairModelStart $ModelRole
             $proc = Start-AuthorizedAgentProcess $info $worktree $cfg $authorization -ProtectedAttempt:$protectedAttempt
         } else {
             $gate = Enter-UsageLock
@@ -234,6 +399,11 @@ function Invoke-CodexProcess($Settings,$PromptText,$Sandbox,$OutputFile,$Authori
                     if (Test-UsagePauseError $_) { $_.Exception.Data['IssuePilotPrelaunchQuotaPause']=$true }
                     throw
                 }
+                if($queuedMode -or $SelectedRoute){
+                    $actualCorrection=Get-Variable -Name correctionHandoff -ValueOnly -ErrorAction SilentlyContinue
+                    Assert-ModelStartFresh $ConfigPath $Provider $queuedMode $SelectedRoute $ModelRole $kind $repo $n $locks $ModelAdmissionJson $actualCorrection $selectedProvider {param($name) Assert-LocalModelReady $name}
+                }
+                Confirm-RepairModelStart $ModelRole
                 $proc = Start-AuthorizedAgentProcess $info $worktree $cfg $authorization -ProtectedAttempt:$protectedAttempt
             } finally { $gate.Dispose() }
         }
@@ -248,6 +418,14 @@ function Invoke-CodexProcess($Settings,$PromptText,$Sandbox,$OutputFile,$Authori
             $identity.task=$executionTask.task
             $identity.actor=$claim.actor
             $identity.fence=$claim.fence
+            if($genericHandover){
+                $genericHandover.wrapperPid=$proc.Id
+                $genericHandover.wrapperStarted=$identity.started
+                $genericHandover.machine=$identity.machine
+                Write-TaskAgentHandover $runDir $genericHandover $executionTask $claim.fence
+                $identity.receiptId=$genericHandover.id
+                $identity.leaseNonce=$genericHandover.leaseNonce
+            }
         }
         Write-IssueAgentHeartbeat $agentMarker $identity
         $heartbeatClock=[Diagnostics.Stopwatch]::StartNew()
@@ -471,9 +649,10 @@ For HUMAN_REVIEW, include OWNER_DECISION: followed by one concrete question endi
         # A review is a paid GPT session, regardless of the implementation provider.
         $selectedProvider = 'Codex'
         try {
-            Invoke-Codex $cfg.codex.review $text 'read-only' $file
+            Invoke-Codex $cfg.codex.review $text 'read-only' $file -ModelRole review
         } catch {
             Test-Cancellation
+            if((Get-Variable -Name QueuedModelRoutingMode -ValueOnly -ErrorAction SilentlyContinue) -and (Test-ModelRouteDeferralError $_)){throw}
             if((Test-SubmoduleInfrastructureError $_) -or (Test-UsagePauseError $_) -or (Test-SelfMaintenanceIsolationError $_) -or (Test-ImplementationIntegrationError $_) -or (Test-HandoffVerificationError $_)){throw}
             Add-Content -LiteralPath $script:LogFile -Value "Cloud review incomplete: $_"
             $reason=if($_.Exception -is [TimeoutException]){'Cloud review timed out.'}else{'Cloud review could not complete.'}
@@ -545,6 +724,12 @@ try {
         $claim=$ExecutionClaimJson|ConvertFrom-Json -ErrorAction Stop
         $ledger=Read-IssueExecutionState (Split-Path $locks -Parent) $repo $n
         Assert-IssueExecutionClaim $ledger $claim.actor $claim.fence
+        if(!$ledger.claim.PSObject.Properties['launch'] -or !$ledger.claim.launch.PSObject.Properties['routing']){
+            throw 'Dispatcher task has no bound routing admission; reconcile before model use.'
+        }
+        $taskRoutingBinding=$ledger.claim.launch.routing
+        $suppliedBinding=New-TaskRoutingBinding $QueuedModelRoutingMode $modelRoutingPolicy $ModelAdmissionJson
+        if((Get-TaskRoutingBindingHash $suppliedBinding) -cne (Get-TaskRoutingBindingHash $taskRoutingBinding)){throw 'Dispatcher route binding differs from admitted claim.'}
         $currentTask=Get-IssueExecutionTask $ledger $executionTask.task
         if($currentTask.status -cne 'claimed' -or $currentTask.phase -cne $executionTask.phase -or $currentTask.head -cne $executionTask.head -or $currentTask.base -cne $executionTask.base){throw 'Dispatcher task changed before worker start.'}
     }
@@ -557,7 +742,20 @@ try {
     }
     if ($priority -eq 'conflict') { return }
     if($executionTask){
-        $selectedPull=if($executionTask.phase -cin 'review','merge'){Get-OpenPR $repo $n}
+        $selectedPull=if($executionTask.phase -cin 'implementation','repair','review','merge' -or $executionTask.Contains('eligibility')){Get-OpenPR $repo $n}
+        if($selectedPull -and !$executionTask.Contains('eligibility')){
+            Request-TechnicalHold 'task-scope-unverified' 'Known PR has no admitted exact task scope; reconcile before agent start.'
+            return
+        }
+        if($executionTask.Contains('eligibility')){
+            $expected=$executionTask.eligibility
+            $currentItem=[pscustomobject]@{Kind=$kind;GoalHash=(Get-DispatcherGoalHash $issue);Key=$key;Repo=$repo;Number=$n}
+            $observedEligibility=try{Get-DispatcherIssueEligibility $currentItem $selectedPull $ledger $locks}catch{$null}
+            if(!(Test-IssueEligibilityScope $expected $observedEligibility)){
+                Set-Content -LiteralPath (Join-Path $runDir 'paused') 'Exact task goal, candidate or blocker evidence changed before agent start.'
+                return
+            }
+        }
         if(!(Test-IssueExecutionSelection $executionTask $kind @($issue.labels.name) $selectedPull)){
             # Discovery and claim are not permission to execute a stale task.
             # Defer the local attempt and let the dispatcher discover the new edge.
@@ -606,6 +804,20 @@ try {
         }
         if (Test-Blocked $issue $repo) { return }
     }
+    # Under the worker issue lock, recheck dispatcher admission before any
+    # handoff, GitHub status, or recovery mutation.
+    $modelRoutingPolicy=Get-Variable -Name modelRoutingPolicy -ValueOnly -ErrorAction SilentlyContinue
+    if(($modelRoutingPolicy -or $ModelAdmissionJson) -and $kind -in 'implement','recover','repair','repair-recover'){
+        $route=if(!$modelRoutingPolicy){[pscustomobject]@{State='deferred';Role=(Get-ModelJobRole $kind);Reason='dispatcher-policy-missing';Correction=$false}}
+        else{Get-ModelImplementationAdmission $modelRoutingPolicy $kind $repo $n $locks $selectedProvider {param($name) Assert-LocalModelReady $name} -ExpectedAdmission $ModelAdmissionJson -RequireExpected}
+        if($route.State -cne 'selected'){
+            $null=Save-ModelRouteDeferral $route $repo $n $runDir $cfg.pollSeconds
+            Set-Content -LiteralPath (Join-Path $runDir 'paused') 'model-routing'
+            Write-Host "$repo#$n deferred before claim: $($route.Reason)"
+            return
+        }
+        if($route.Provider -ceq 'Ollama'){$localModel=$route.Model}
+    }
     # Reconcile records under the issue lock, before claiming or starting any model.
     if ($kind -in 'implement','recover','repair','repair-recover') {
         $handoffsVerified=$false
@@ -627,7 +839,7 @@ try {
     # Determine provider readiness before claiming issue, recovery markers or handoffs.
     # Only the recover path can retain a previously queued cloud fallback. Corrections
     # and error repairs always use the configured implementation provider.
-    if ($selectedProvider -eq 'Ollama' -and $kind -in 'implement','recover','repair','repair-recover') {
+    if (!$modelRoutingPolicy -and $selectedProvider -eq 'Ollama' -and $kind -in 'implement','recover','repair','repair-recover') {
         $resumeCloud = $kind -eq 'recover' -and $AllowCloudFallback -and
             (Test-Path -LiteralPath $cloudFallbackMarker) -and !(Get-LocalCorrectionHandoff)
         if ($resumeCloud -and (Get-BlockingUsagePause)) { throw (New-UsagePauseError) }
@@ -690,6 +902,11 @@ try {
             $initialRefs=Get-ImplementationRefs $local $repo $n $base $branch
             $baseSha=Get-FetchedImplementationBase $local $base $initialRefs.Base $baseSha
             $pr=$initialRefs.Pull
+            if($executionTask -and (([bool]$pr -ne $executionTask.Contains('eligibility')) -or ($pr -and (
+                $pr.headRefOid -cne $executionTask.eligibility.head -or $pr.baseRefOid -cne $executionTask.eligibility.base)))){
+                Request-TechnicalHold 'task-scope-unverified' 'A PR appeared, disappeared or changed after local task admission; reconcile exact scope before agent start.'
+                return
+            }
             if ($selfMaintenance) {
                 $selfMaintenanceRoot=Open-VerifiedSelfMaintenanceWorktree $cfg $repo $n $state $managedPath $local $PSScriptRoot $baseSha $branch
                 $worktree=$selfMaintenanceRoot
@@ -722,6 +939,11 @@ try {
                 return
             }
         }
+        if($executionTask -and !$pr -and !(Get-DispatcherGoalHash $issue)){
+            $worktree=$null
+            Request-TechnicalHold 'local-checkpoint-goal-unverified' 'Current ordinary local source checkpoint unavailable: issue goal is not verified; reconcile before model use.'
+            return
+        }
         # A no-PR recovery claims its exact original HEAD before integration.
         $verifyMergeCandidate={
             param([switch]$StructuralOnly,[string[]]$VerifiedSubmoduleRoots)
@@ -739,10 +961,57 @@ try {
             Assert-ImplementationRefContinuity $initialRefs $beforeImplementation
             if($beforeImplementation.Base -cne $baseSha){throw 'Base advanced before implementation; retain the candidate.'}
         } catch {
-            if ((Test-SelfMaintenanceIsolationError $_) -or (Test-SubmoduleInfrastructureError $_)) { throw }
+            if ((Get-Variable -Name QueuedModelRoutingMode -ValueOnly -ErrorAction SilentlyContinue) -and (Test-ModelRouteDeferralError $_)){
+                # Retain the actual integration checkpoint, not a generic
+                # failed implementation. Reuse the existing candidate guard
+                # for unresolved merge roots before fencing it from replay.
+                try{
+                    if(Get-ExactMergeHead $worktree){
+                        $deferredRoots=@(Get-VerifiedSubmoduleRoots $worktree '')
+                        & $verifyMergeCandidate -StructuralOnly -VerifiedSubmoduleRoots $deferredRoots
+                    }else{& $verifyMergeCandidate}
+                    Save-ModelIntegrationDeferredCheckpoint $locks $repo $n $stage $worktree $baseSha $runDir
+                }catch{
+                    if((Test-SelfMaintenanceIsolationError $_) -or (Test-SubmoduleInfrastructureError $_)){throw}
+                    throw (New-ImplementationIntegrationError 'Retained integration checkpoint could not be verified.')
+                }
+                $worktree=$null
+                throw
+            }
+            if ((Test-SelfMaintenanceIsolationError $_) -or (Test-SubmoduleInfrastructureError $_) -or (Test-CiRepairAdmissionStopError $_)) { throw }
             throw (New-ImplementationIntegrationError $_.Exception.Message)
         }
         Invoke-OrdinaryRepositoryValidationPhase $cfg $repo $worktree $baseSha $implementationStartHead 'before-agent' $selectedProvider @($root,$local,$state,$PSScriptRoot,$locks)
+        $localTaskCheckpoint=$null
+        if($executionTask -and !$pr){
+            $checkpointRole=if($kind -in 'repair','repair-recover'){'repair'}else{'implementation'}
+            $checkpointBlocker='none'
+            if($checkpointRole -ceq 'repair'){
+                $verifiedRepair=Read-HybridRecord 'error-repair'
+                if($verifiedRepair -and $verifiedRepair.id -is [string] -and $verifiedRepair.id -cmatch '\A[a-f0-9]{64}\z' -and
+                    (Get-LocalErrorRepairDisposition $verifiedRepair $repo $n $null -Resume) -ceq 'current'){$checkpointBlocker=$verifiedRepair.id}
+                else{$checkpointBlocker='unavailable'}
+            }
+            $checkpointGoal=Get-DispatcherGoalHash $issue
+            if($checkpointBlocker -ne 'unavailable'){
+                $localTaskCheckpoint=New-GuardedLocalTaskCheckpoint $worktree $cfg $agentCheckoutAuthorization $baseSha $checkpointGoal $checkpointRole $checkpointBlocker
+            }
+            $checkpointLedger=Read-IssueExecutionState (Split-Path $locks -Parent) $repo $n
+            Assert-IssueExecutionClaim $checkpointLedger $claim.actor $claim.fence
+            $checkpointHold=Get-LocalCheckpointHoldReason $checkpointLedger $executionTask $localTaskCheckpoint $checkpointRole
+            # Only an explicitly authorized recovery route may retain a dirty
+            # candidate without claiming exact clean-source identity. A fresh
+            # ordinary task with unavailable proof must not spend model tokens.
+            $authorizedRecovery=$kind -cin 'recover','repair-recover' -and $checkpointGoal -and $checkpointBlocker -cne 'unavailable'
+            if(!$localTaskCheckpoint -and !$authorizedRecovery -and !$checkpointHold){
+                $checkpointHold='Current ordinary local source checkpoint unavailable; reconcile before model use.'
+            }
+            if($checkpointHold){
+                $worktree=$null
+                Request-TechnicalHold 'local-checkpoint-repeat-unverified' $checkpointHold
+                return
+            }
+        }
         # The approved issue is the plan; no separate model call.
         $phaseRoot=Join-Path (Split-Path $locks -Parent) 'knowledge-v1'
         $phaseGoal=Get-KnowledgeHash "$($issue.title)|$($issue.body)"
@@ -765,14 +1034,8 @@ try {
             Save-PhaseHandover $phaseRoot $repo $n $implementationStartHead $baseSha 'planning' $phaseGoal $phasePaths @() $phasePull 'planned' $priorFindings -ReviewHistory $planningHistory
             $implementationPhaseTrial=New-PhaseKnowledgeTrial $phaseRoot $cfg $repo $n $implementationStartHead $baseSha 'implementation' $phaseGoal $phasePaths $runDir $phaseResolve $phasePull -RecordOnlyWhenOff -IssueBody $issue.body
         } catch {Write-Warning 'Optional phase knowledge unavailable; ordinary implementation continues.'}
-        if ($kind -in 'repair','repair-recover') {
-            $admissionReceipt=$null
-            try {$admissionReceipt=Read-HybridRecord 'error-repair'}catch{}
-            if (!(Confirm-CiRepairAdmission $admissionReceipt $null $repairAdmissionIdentity -Claimed)) {
-                $worktree=$null
-                return
-            }
-        }
+        # The final claimed CI repair receipt is checked at the actual
+        # authorized process start after capacity and route revalidation.
         . "$PSScriptRoot/implementation.ps1"
         $implementationResultHead=Invoke-GuardedCheckoutGit $worktree @('rev-parse','HEAD')
         if ($kind -in 'repair','repair-recover') {
@@ -849,7 +1112,24 @@ try {
                 Write-Host "Audit pending for $verifiedHead. Fresh strict CI is required before merge."
             }
         } catch {
-            if ((Test-SelfMaintenanceIsolationError $_) -or (Test-SubmoduleInfrastructureError $_)) { throw }
+            if ((Get-Variable -Name QueuedModelRoutingMode -ValueOnly -ErrorAction SilentlyContinue) -and (Test-ModelRouteDeferralError $_)){
+                # Retain the actual integration checkpoint, not a generic
+                # failed implementation. Reuse the existing candidate guard
+                # for unresolved merge roots before fencing it from replay.
+                try{
+                    if(Get-ExactMergeHead $worktree){
+                        $deferredRoots=@(Get-VerifiedSubmoduleRoots $worktree '')
+                        & $verifyMergeCandidate -StructuralOnly -VerifiedSubmoduleRoots $deferredRoots
+                    }else{& $verifyMergeCandidate}
+                    Save-ModelIntegrationDeferredCheckpoint $locks $repo $n $stage $worktree $baseSha $runDir
+                }catch{
+                    if((Test-SelfMaintenanceIsolationError $_) -or (Test-SubmoduleInfrastructureError $_)){throw}
+                    throw (New-ImplementationIntegrationError 'Retained integration checkpoint could not be verified.')
+                }
+                $worktree=$null
+                throw
+            }
+            if ((Test-SelfMaintenanceIsolationError $_) -or (Test-SubmoduleInfrastructureError $_) -or (Test-CiRepairAdmissionStopError $_)) { throw }
             throw (New-ImplementationIntegrationError $_.Exception.Message)
         }
         # Advisory telemetry is not a publication or verification gate.
@@ -977,6 +1257,13 @@ try {
         try { Assert-SelfMaintenanceCandidateIdentity $cfg $repo $n $state $worktree $local $PSScriptRoot $baseSha $selfMaintenanceRoot }
         catch { $failure = $_ }
     }
+    if (Test-CiRepairAdmissionStopError $failure) {
+        # The exact repair hold is already persisted. Never mark a replacement
+        # handoff as blocked, save an unresolved merge, or publish this attempt.
+        $worktree=$null
+        Write-Host "$repo#$n stopped before model: exact CI repair evidence changed."
+        return
+    }
     if (Test-ImplementationIntegrationError $failure) {
         # Never save or remove an unresolved merge in generic cleanup.
         $worktree=$null
@@ -1000,6 +1287,25 @@ try {
         Set-SelfMaintenanceTerminalHold $locks $repo $n $failure.Exception.Message
         try { Complete-AgentHandoffs 'blocked' } catch { Write-LocalCleanupWarning 'Could not flag failed handoff.' }
         Request-TechnicalHold 'isolation-unverified' "Candidate isolation could not be verified. Candidate retained without cleanup or automatic paid recovery; see local run log."
+        return
+    }
+    if ((Test-ModelRouteDeferralError $failure) -and $failure.Exception.Data['issuepilot-model-route-reason'] -ceq 'task-scope-changed') {
+        # Unavailable or changed exact task evidence is not a readiness
+        # condition. Keep the candidate, persist the hold, and do not spin
+        # on the same missing goal/PR/blocker/claim.
+        $worktree=$null
+        Assert-IssueExecutionClaim (Read-IssueExecutionState (Split-Path $locks -Parent) $repo $n) $claim.actor $claim.fence
+        Request-TechnicalHold 'task-scope-unverified' 'Exact task or route evidence changed at the native-start boundary; reconcile before model use.'
+        return
+    }
+    if (($modelRoutingPolicy -or $QueuedModelRoutingMode) -and (Test-ModelRouteDeferralError $failure)) {
+        # No model entered the guard. Preserve candidate/handoff and let the
+        # normal bounded poll/recovery path acquire a fresh exact admission.
+        $stage='paused'
+        Set-RunStage $stage
+        Set-Content -LiteralPath (Join-Path $runDir 'paused') 'model-routing'
+        Set-Content -LiteralPath (Join-Path $runDir 'model-admission-deferred.json') $ModelAdmissionJson
+        Write-Host "$repo#$n deferred: exact dispatcher model route changed before invocation."
         return
     }
     if (Test-UsagePauseError $failure) {

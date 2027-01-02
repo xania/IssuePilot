@@ -28,7 +28,7 @@ $root=(New-Item -ItemType Directory -Path (Join-Path $temp ('issuepilot-finaliza
 $script:LogFile=Join-Path $root 'run.log'
 try {
     $workerAst=[Management.Automation.Language.Parser]::ParseFile((Join-Path $PSScriptRoot '../worker.ps1'),[ref]$null,[ref]$null)
-    foreach($name in 'Confirm-SelfMaintenanceProcessStopped','Confirm-SelfMaintenanceCapture','Start-AuthorizedAgentProcess','Invoke-CodexProcess','Invoke-Codex'){
+    foreach($name in 'Confirm-SelfMaintenanceProcessStopped','Confirm-SelfMaintenanceCapture','Assert-ScopedTaskNativeStart','Confirm-RepairModelStart','Start-AuthorizedAgentProcess','Invoke-CodexProcess','Invoke-Codex'){
         $fn=$workerAst.Find({param($node) $node -is [Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -eq $name},$true)
         . ([scriptblock]::Create($fn.Extent.Text))
     }
