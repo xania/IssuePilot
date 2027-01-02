@@ -1,6 +1,7 @@
 # IssuePilot's repository-owned deterministic PowerShell measurement adapter.
 # Legacy pinned copy uses the candidate working directory; explicit source mode uses a protected bundle directory.
 # It reads source blobs or working files as data and never executes candidate code.
+# issuepilot-canonical-measurement-contract: v1; helpers: none
 #requires -Version 7.0
 param([Parameter(Mandatory)][string]$RequestJson,[string]$RepositoryPath,[string]$GitExecutable)
 Set-StrictMode -Version Latest

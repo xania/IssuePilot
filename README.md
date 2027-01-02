@@ -306,3 +306,23 @@ Existing pinned adapter, strict fixture, sandbox, central security, review, prov
 The existing pinned invocation remains supported without change. The provider additionally supports `-RepositoryPath <absolute-candidate-root> -GitExecutable <absolute-owner-enrolled-git>` together with `-RequestJson`. Start the PowerShell process with its current directory equal to the protected provider entrypoint directory, not the candidate. The candidate is an explicit data source; the provider issues only built-in Git data-read commands with `-C` and does not import candidate scripts or modules. This provider has no repository helper dependencies. The explicit mode resolves PowerShell modules only from the trusted runtime, rejects linked/relative/candidate-contained tool paths, and removes inherited Git repository/config/tool environment overrides from its Git child process. Missing local Git objects are never lazy-fetched: all Git transport protocols are disabled in explicit mode, so candidate promisor or remote-helper configuration cannot provide measurement data.
 
 This is a compatibility contract for this known provider, not a generic PowerShell dependency-closure guarantee or production opt-in. Enrollment must independently prove the chosen bundle is protected under the actual strict MXC profile, supply an absolute trusted shell/tool installation, and bind the exact candidate and default-branch commit plus complete bundle identity to the existing provider receipt, rechecking before and after execution. A missing, stale or invalid protected source must report not-measured, never silently fall back to candidate code or invent evidence. Existing mandatory CI, independent review, trusted pinned verifiers, safety and provenance gates remain unchanged.
+
+### Narrow canonical-default measurement opt-in (IssuePilot only)
+
+After independent review and deployment, an owner may explicitly enroll the known IssuePilot metric source in trusted configuration. This mode does not discover arbitrary scripts, does not change verification or validation adapters, and is not enabled by default. The fixed repository and path are `xania/IssuePilot`, `adapters/issuepilot-powershell-measurement.ps1`, with no repository helper dependencies. A compatible reviewed source declares the explicit invocation contract and must already exist on the current canonical default branch.
+
+Example shape only (not active configuration):
+
+    "canonicalMeasurementAdapters": {
+      "xania/IssuePilot": {
+        "root": "<pre-existing protected absolute bundle root>",
+        "shellExecutable": "<absolute owner-trusted PowerShell 7 pwsh.exe>",
+        "gitExecutable": "<absolute owner-trusted plain git.exe>"
+      }
+    }
+
+The bundle root must not overlap candidate, clone, installation, state or locks. The dispatcher retrieves the exact current default bytes without reading any candidate verifier, then uses the existing workspace-isolation probe on a disposable file in the actual materialized directory and a read-only MXC probe with the actual protected entrypoint CWD. If either proof fails, no provider is launched. The known provider receives the exact candidate as a data path, with absolute tools and no candidate executable imports; final reads disable lazy Git fetching and all transports. The narrow source compatibility check is not a universal PowerShell dependency-security analyzer. The current default branch is the owner-reviewed trusted source.
+
+Both base and head invocations use one manifest, exact candidate and unchanged tool identities, rechecking canonical default, source bytes, tool bytes and candidate guards immediately before and after each invocation. A version-2 local advisory record carries default commit, blob and automatically calculated SHA-256 identities plus the manifest/tool hashes. A stale default or invalid/missing canonical receipt is not-measured in the reviewer, never replaced by an old pinned record. No manual per-version hash entry is required. Non-enrolled repositories continue to use their existing pinned registration and invocation unchanged.
+
+This remains advisory measurement only. Existing local verifiers, strict fixtures, mandatory CI, independent review, provenance and central security gates are unaffected. Arbitrary canonical verification scripts and helper execution are not enabled by this change.

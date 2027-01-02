@@ -408,7 +408,7 @@ Follow with a concise public Markdown review including evidence, file locations 
         if($strictEvidence){$text += [Environment]::NewLine+$strictEvidence}
         try{
             $measurement=Read-HybridRecord "measurement-$sha"
-            $text+=[Environment]::NewLine+(Get-RepositoryMeasurementReviewPrompt $measurement $repo $reviewBase $sha)
+            $text+=[Environment]::NewLine+(Get-RepositoryMeasurementReviewPrompt $measurement $repo $reviewBase $sha $cfg)
         }catch{Write-Warning 'Advisory measurement unavailable; review continues.'}
         if ($AllowHybridReview -and !$pr.isCrossRepository) {
             Invoke-HybridReview $text $sha $reviewBase -CloudOnly -DiffBase $mergeBase
@@ -762,7 +762,7 @@ try {
             $headBeforePublish=Assert-ImplementationCandidate $worktree $local $branch $initialRefs.Head
             if($headBeforePublish -cne $verifiedHead){throw 'Verified candidate head changed.'}
             Prepare-WorktreeSubmodules $worktree $cfg $verifiedHead -VerifyOnly
-            $measurement=Get-RepositoryMeasurementEvidence $cfg $repo $worktree $baseSha $verifiedHead $selectedProvider @($local,$state,$PSScriptRoot)
+            $measurement=Get-RepositoryMeasurementEvidence $cfg $repo $worktree $baseSha $verifiedHead $selectedProvider @($local,$state,$PSScriptRoot) -CanonicalExcludedRoots @($locks)
             try{Write-HybridRecord "measurement-$verifiedHead" $measurement}catch{Write-Warning 'Advisory measurement record could not be saved.'}
             Test-Cancellation
             & $verifyMergeCandidate
