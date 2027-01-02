@@ -5,7 +5,7 @@ function Complete-CiFailureEvidence($Record) {
     [pscustomobject]$Record
 }
 function Get-DeterministicCiFailure([string]$Repository,[string]$Sha,[string]$Base,$Checks) {
-    $record=[ordered]@{version=1;repository=$Repository.ToLowerInvariant();pr=$(if($Checks.Current){$Checks.Current.number}else{0});head=$Sha;base=$Base;classification='unknown';reason='no-exact-actionable-evidence';run='';job='';attempt=0;workflow='';step=0;diagnostics=@();checkFingerprint='';resumeCondition='changed-exact-check-snapshot-or-trusted-technical-diagnosis';fingerprint=''}
+    $record=[ordered]@{version=1;repository=$Repository.ToLowerInvariant();pr=$(if($Checks.Current){$Checks.Current.number}else{0});head=$Sha;base=$Base;classification='unknown';reason='no-exact-actionable-evidence';run='';job='';attempt=0;workflow='';soleFailedStep=0;diagnosticSource='check-run-annotation';diagnostics=@();checkFingerprint='';resumeCondition='changed-exact-check-snapshot-or-trusted-technical-diagnosis';fingerprint=''}
     if($Sha -cnotmatch '^[a-f0-9]{40}$' -or $Base -cnotmatch '^[a-f0-9]{40}$' -or $Checks.State -cne 'failed' -or $record.pr -isnot [int] -and $record.pr -isnot [long] -or $record.pr -le 0 -or !$Checks.PSObject.Properties['Runs']){return (Complete-CiFailureEvidence $record)}
     try{
         if(@($Checks.Runs).Count -gt 100){return (Complete-CiFailureEvidence $record)}
@@ -29,7 +29,7 @@ function Get-DeterministicCiFailure([string]$Repository,[string]$Sha,[string]$Ba
         }elseif($job.conclusion -cin 'cancelled','timed_out'){$record.reason='actions-run-interrupted'}elseif($job.conclusion -ceq 'failure'){
             $steps=@($job.steps|Where-Object {$_.conclusion -ceq 'failure' -and $_.status -ceq 'completed'})
             if($steps.Count -eq 1 -and ($steps[0].number -is [int] -or $steps[0].number -is [long]) -and $steps[0].number -gt 0){
-                $record.step=$steps[0].number
+                $record.soleFailedStep=$steps[0].number
                 # Project only compiler diagnostic identifiers and validated
                 # location syntax; no annotation message/title or log content.
                 $jq='[.[]|{level:.annotation_level,path:(.path|if type=="string" and test("^[A-Za-z0-9_./ -]{1,180}$") then . else null end),line:.start_line,code:(.message|if type=="string" then ((try capture("^(?:error )?(?<code>CS[0-9]{4})(?:[: ])").code catch null) // null) else null end)}]'

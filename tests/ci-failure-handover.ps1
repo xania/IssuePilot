@@ -4,9 +4,9 @@ Set-StrictMode -Version Latest
 $root=Join-Path ([IO.Path]::GetTempPath()) ('issuepilot-ci-failure-'+[guid]::NewGuid().ToString('N'))
 $null=New-Item -ItemType Directory $root
 $repo='fixture/project';$sha='a'*40;$base='b'*40;$n=1;$runDir=$root;$script:LogFile=Join-Path $root 'run.log'
-$pr=[pscustomobject]@{number=9;url='https://github.com/fixture/project/pull/9';isCrossRepository=$false}
+$pr=[pscustomobject]@{number=9;url='https://github.com/fixture/project/pull/9';isCrossRepository=$false;headRefOid=$sha;baseRefOid=$base}
 $cfg=[pscustomobject]@{executionStatePilot=$true};$labels=[pscustomobject]@{approved='agent-approved';implement='implement'}
-$script:case='code';$script:queued=0;$script:held=0;$script:stale=0;$script:record=$null;$script:prior=$null
+$script:case='code';$script:queued=0;$script:held=0;$script:stale=0;$script:record=$null;$script:prior=$null;$script:failLabel=$false;$script:labelUpdates=0;$script:issueLabel='agent-approved'
 $check=[pscustomobject]@{name='build';head_sha=$sha;status='completed';conclusion='failure';id=11;suite=12;app=15368;details_url='https://github.com/fixture/project/actions/runs/13/job/14'}
 function Get-ExactReviewRunLinks($Repository,$Sha,$Runs){$Runs[0].details_url}
 function Get-ExactCommitCheckRuns($Repository,$Sha){if($script:case -ceq 'rerun'){$changed=$check.PSObject.Copy();$changed.id=99;$changed}else{$check}}
@@ -18,7 +18,7 @@ function Invoke-Checked($File,$ArgsList){
         '*/check-runs/11/annotations?per_page=20' {
             if($ArgsList[-1] -notmatch 'capture' -or $ArgsList[-1] -match 'message:.message'){throw 'Raw annotation forwarded'}
             $path=if($script:case -ceq 'malicious'){'../escape.cs'}else{'src/Example.cs'}
-            $code=if($script:case -ceq 'unknown'){$null}else{'CS1002'}
+            $code=if($script:case -ceq 'unknown'){$null}elseif($script:case -ceq 'changed-evidence'){'CS1503'}else{'CS1002'}
             ConvertTo-Json -InputObject @(@{level='failure';path=$path;line=3;code=$code}) -Compress
         }
         '*/contents/src/Example.cs?ref=*' {
@@ -33,6 +33,12 @@ foreach($name in 'Get-ReviewRunIdentity','Set-ReviewCiFailure'){
     $definition=$ast.Find({param($node)$node -is [Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -ceq $name},$true)
     . ([scriptblock]::Create($definition.Extent.Text))
 }
+foreach($name in 'Get-LocalErrorRepairId','Get-LocalErrorRepairDisposition'){
+    $ast=[Management.Automation.Language.Parser]::ParseFile("$PSScriptRoot/../handoff.ps1",[ref]$null,[ref]$null)
+    $definition=$ast.Find({param($node)$node -is [Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -ceq $name},$true)
+    . ([scriptblock]::Create($definition.Extent.Text))
+}
+function Assert-Repository($Repository){if($Repository -cne $repo){throw 'Wrong fixture repository'}}
 function Get-ExactReviewChecks($Sha,$BaseSha,[switch]$IncludeRunRecords){[pscustomobject]@{State=$(if($script:case -ceq 'stale'){'stale'}else{'failed'});Runs=@($check);Current=$pr}}
 function Get-HybridPR{$pr}
 function Test-ReviewCheckSnapshot($Current,$Sha,$BaseSha){$true}
@@ -40,15 +46,40 @@ function Requeue-StaleReview($Current,$Sha,$BaseSha){$script:stale++}
 function Set-RunStage($Stage){}
 function Write-HybridRecord($Suffix,$Record){if($Suffix -ceq 'ci-failure'){$script:record=$Record}}
 function Read-HybridRecord($Suffix){if($Suffix -ceq 'error-repair'){$script:prior}}
-function Get-Issue($Number){[pscustomobject]@{state='open';labels=@([pscustomobject]@{name='agent-approved'})}}
-function Publish-LocalErrorRepair($Sha,$Base,$Pull,$Text){if($Text -notmatch 'CS1002 src/Example.cs:3' -or $Sha -cne $sha -or $Base -cne $base){throw 'Unexpected repair evidence'};$script:queued++;$script:prior=@{state='pending'}}
-function Set-IssueStatus($Label,$Color){if($Label -cne 'implement'){throw 'Unexpected status'}}
+function Get-Issue($Number){[pscustomobject]@{state='open';labels=@([pscustomobject]@{name=$script:issueLabel})}}
+function Test-OnlyApprovedIssue($Item,$Labels){$Item.state -ieq 'open' -and @($Item.labels.name).Count -eq 1 -and $Item.labels[0].name -ceq $Labels.approved}
+function Publish-LocalErrorRepair($Sha,$Base,$Pull,$Text){
+    if($Text -notmatch 'CS1002 src/Example.cs:3' -or $Text -notmatch 'not attributed to this step' -or $Sha -cne $sha -or $Base -cne $base){throw 'Unexpected repair evidence'}
+    $script:queued++
+    $script:prior=[pscustomobject]@{version=1;transport='local-error-v1';state='pending';repository=$repo;issue=$n;pr=$Pull;sha=$Sha;base=$Base;round=1;text=$Text;id=(Get-LocalErrorRepairId $repo $n $Pull $Sha $Base 1 $Text)}
+}
+function Set-IssueStatus($Label,$Color){
+    if($Label -cne 'implement'){throw 'Unexpected status'}
+    if($script:failLabel){$script:failLabel=$false;throw 'Synthetic label transition interruption'}
+    $script:labelUpdates++;$script:issueLabel=$Label
+}
 function Request-TechnicalHold($Code,$Reason){$script:held++}
 try{
+    $script:failLabel=$true
     Set-ReviewCiFailure $sha $base
-    if($script:queued -ne 1 -or $script:record.classification -cne 'code' -or $script:record.head -cne $sha -or $script:record.base -cne $base -or !$script:record.fingerprint){throw ('Concrete CI repair not queued exactly: '+(ConvertTo-Json -InputObject $script:record -Depth 5 -Compress))}
+    if(!$script:prior -or $script:queued -ne 1 -or $script:labelUpdates -ne 0 -or $script:issueLabel -cne 'agent-approved' -or $script:record.classification -cne 'code' -or $script:record.head -cne $sha -or $script:record.base -cne $base -or !$script:record.fingerprint -or $script:record.diagnosticSource -cne 'check-run-annotation'){throw 'Concrete CI repair not retained before interrupted label transition'}
+    $pendingId=$script:prior.id
     Set-ReviewCiFailure $sha $base
-    if($script:queued -ne 1 -or $script:held -ne 1){throw 'Repeated failure queued another repair'}
+    if($script:queued -ne 1 -or $script:labelUpdates -ne 1 -or $script:prior.id -cne $pendingId -or $script:held){throw 'Exact pending handoff did not reconcile idempotently'}
+    Set-ReviewCiFailure $sha $base
+    if($script:queued -ne 1 -or $script:labelUpdates -ne 1){throw 'Repeated failure republished or relabelled repair'}
+    $script:issueLabel='agent-approved'
+    $pr.baseRefOid='d'*40
+    Set-ReviewCiFailure $sha $base
+    if($script:queued -ne 1 -or $script:held -ne 1 -or $script:prior.id -cne $pendingId){throw 'Changed base requeued or lost pending handoff'}
+    $pr.baseRefOid=$base
+    $pr.headRefOid='e'*40
+    Set-ReviewCiFailure $sha $base
+    if($script:queued -ne 1 -or $script:held -ne 2 -or $script:prior.id -cne $pendingId){throw 'Changed head requeued or lost pending handoff'}
+    $pr.headRefOid=$sha
+    $script:case='changed-evidence'
+    Set-ReviewCiFailure $sha $base
+    if($script:queued -ne 1 -or $script:held -ne 3 -or $script:prior.id -cne $pendingId){throw 'Changed evidence requeued or lost pending handoff'}
     $script:prior=$null
     foreach($case in 'unknown','malicious','missing-file','rerun'){
         $script:case=$case;Set-ReviewCiFailure $sha $base

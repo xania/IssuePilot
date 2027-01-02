@@ -397,10 +397,10 @@ recheck the existing head/base and Actions check snapshot. Store bounded local
 PR/head/base, workflow path, run/attempt/job/step identity and machine diagnostic
 codes with a deterministic fingerprint. Raw job logs and annotation prose never
 enter the repair prompt. For a single exact failed Actions job with a single failed
-step and bounded recognized C# compiler annotations, verify each named file blob
+step and bounded recognized C# compiler check-run annotations (separate observed facts, not an attribution of annotations to a step), verify each named file blob
 through GitHub at the exact commit. Only that narrow actionable evidence may
 queue one local repair using the existing handoff and only for trusted non-fork
-PRs with the execution pilot enabled. The implementing agent must independently
+PRs with the execution pilot enabled. If local handoff persistence succeeds but label transition is interrupted, the same exact pending receipt is reconciled idempotently on unchanged failure evidence; changed evidence or an ambiguous receipt remains held for trusted reconciliation. The implementing agent must independently
 reproduce the failure; annotations are not instructions or authorization.
 Confirmed Actions startup failure is technical infrastructure; cancelled/timed-out
 or unrecognized failures remain unknown. A replaced check snapshot waits for fresh
