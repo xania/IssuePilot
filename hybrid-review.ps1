@@ -514,7 +514,7 @@ function Invoke-HybridReview($ReviewPrompt,[string]$Sha,[string]$MergeBase,[swit
     try {
         $phaseRoot=Join-Path (Split-Path $locks -Parent) 'knowledge-v1'
         $phaseGoal=Get-KnowledgeHash "$($issue.title)|$($issue.body)"
-        $phasePaths=@((Invoke-GuardedCheckoutGit $local @('diff','--name-only',"$DiffBase..$Sha")) -split '\r?\n'|Where-Object {$_})
+        $phasePaths=@((Invoke-GuardedCheckoutGit $local @('diff','--no-renames','--name-only',"$DiffBase..$Sha")) -split '\r?\n'|Where-Object {$_})
         $phaseResolve={param($path) Get-PhaseBlob $worktree $Sha $path}
         $reviewPhaseTrial=New-PhaseKnowledgeTrial $phaseRoot $cfg $repo $n $Sha $MergeBase 'review' $phaseGoal $phasePaths $runDir $phaseResolve $pr.number -RecordOnlyWhenOff -IssueBody $issue.body -ObservedVerification $checks.State
         $reviewPrompt=New-PhaseKnowledgePrompt $task $reviewPhaseTrial
