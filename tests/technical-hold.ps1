@@ -83,6 +83,46 @@ try{
     Remove-Item -LiteralPath $safety
     $resumed=Try-ReleaseIssueTechnicalHold $repo $issue $locks $root $labels @('fixture')
     if(!$resumed -or $script:labelChanges -ne 1 -or (Read-IssueTechnicalHold $locks $repo $issue)){throw 'Satisfied dependency did not clear exact technical hold'}
+    # Joint regression: dependency reconciliation is deterministic and may
+    # release its exact hold while low quota still forbids starting review.
+    & {
+        . "$PSScriptRoot/../quota-guard.ps1"
+        $cfg=[pscustomobject]@{codex=[pscustomobject]@{executable='fixture';profile=$null}}
+        $source=[Management.Automation.Language.Parser]::ParseFile("$PSScriptRoot/../common.ps1",[ref]$null,[ref]$null)
+        foreach($name in 'Get-BlockingUsagePause','New-UsagePauseError','Test-UsagePauseError','Reserve-UsageProbe','Test-JobUsesPaidModel','Get-StartDeferral','Test-JobCapacity','Get-WorkflowPool','Test-ImplementationKind','Test-CloudTriageKind','Get-IssuePriorityRank'){
+            $node=$source.Find({param($n)$n -is [Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -ceq $name},$true)
+            . ([scriptblock]::Create($node.Extent.Text))
+        }
+        function Enter-UsageLock {return [IO.MemoryStream]::new()}
+        function Read-UsagePause {return $null}
+        function Test-UsagePause($Record){return $false}
+        function Get-QuotaContext($Config){[pscustomobject]@{scope='joint-fixture';executable='fixture';home='fixture';profile=''}}
+        function Read-CodexQuota($Config,$Context){
+            $now=[DateTimeOffset]::UtcNow.ToUnixTimeSeconds()
+            $bucket=[pscustomobject]@{limitId='codex';primary=[pscustomobject]@{usedPercent=95;windowDurationMins=300;resetsAt=$now+300};secondary=[pscustomobject]@{usedPercent=20;windowDurationMins=10080;resetsAt=$now+600}}
+            @{observedAt=$now;response=[pscustomobject]@{accountId='fixture';ordinaryUsageAllowed=$true;rateLimits=$bucket}}
+        }
+        function Get-TrackedPR($Repository,$Number){[pscustomobject]@{number=9;state='OPEN';headRefOid=$head;baseRefOid=$base}}
+        function Get-OpenPR($Repository,$Number){Get-TrackedPR $Repository $Number}
+        function Test-ManagedIntegrationCandidate {return $false}
+        function Read-CiReviewApproval($Key){if($Key -eq (Get-Key $repo 8)){return @{head=$head;base=$base}}}
+        function Test-CiReviewApproval($CodeApproval,$Pull){return ($CodeApproval -and $CodeApproval.head -ceq $Pull.headRefOid -and $CodeApproval.base -ceq $Pull.baseRefOid)}
+        $AllowAutoMerge=$true
+        $quotaHold=Get-BlockingUsagePause
+        if(!$quotaHold -or $quotaHold.reason -cne 'headroom'){throw 'Joint fixture missing proactive quota hold'}
+        $reviewKind=Get-JobKind $resumed $repo
+        if($reviewKind -cne 'review'){throw "Exact released review is not discoverable: $reviewKind"}
+        $deferredReview=Get-StartDeferral ([pscustomobject]@{Kind=$reviewKind;Priority='normal'}) @() 'Codex' 5 3 $true $false
+        if($deferredReview -cne 'Codex quota paused'){throw 'Released exact review bypassed quota standby'}
+        $denied=$false;try{$null=Reserve-UsageProbe}catch{$denied=Test-UsagePauseError $_}
+        if(!$denied){throw 'Paid start bypassed quota standby'}
+        $ciIssue=[pscustomobject]@{state='open';number=8;labels=@([pscustomobject]@{name='agent-approved'})}
+        $ciKind=Get-JobKind $ciIssue $repo
+        if($ciKind -cne 'ci-gate' -or (Get-StartDeferral ([pscustomobject]@{Kind=$ciKind;Priority='normal'}) (@('implement','review','triage','repair','merge-conflict') | ForEach-Object {[pscustomobject]@{Kind=$_;Priority='normal'}}) 'Codex' 5 3 $true $false)){throw 'Deterministic CI gate blocked by quota/capacity'}
+        $unchanged=Read-IssueExecutionState $root $repo $issue
+        if($unchanged.claim -or (Get-IssueExecutionTask $unchanged $attempt.context.task).status -cne 'deferred' -or $script:humanCount -ne 2 -or $script:technicalCount -ne 5){throw 'Quota standby changed deferred task, claimed it, or manufactured human review'}
+        'PASS: technical dependency release and quota standby coexist; no paid launch, same deferred task, no human request, deterministic CI remains eligible.'
+    }
     $again=Open-IssueExecutionAttempt $root $repo $issue review normal (New-IssueExecutionActorId) $head $base
     if($again.context.task -cne $attempt.context.task){throw 'Technical recovery created a different task'}
     $manual=New-IssueTechnicalHold $repo $issue $again.context 'verification-infrastructure' 'Fixture verification unavailable.' 'verification' 'fixture!run-2'
