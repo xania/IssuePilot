@@ -6,7 +6,7 @@ $sources = @{
     'common.ps1' = @('Assert-Repository','Get-Key','Get-IssuePriority','Get-PhaseRank','Get-IssuePriorityRank','Sort-IssueQueue',
         'Test-JobMode','Test-ImplementationKind','Test-CloudTriageKind','Test-JobCapacity',
         'Test-JobUsesPaidModel','Test-PendingPaidRecovery','Get-StartDeferral','Get-WorkflowPool','Get-GlobalWorkflowCapacity','Get-GlobalWorkflowDeferral','Get-AvailableWorkflowSlot','Enter-Lock')
-    'implement.ps1' = @('Find-FollowOnIssues','Get-Queue')
+    'implement.ps1' = @('Find-FollowOnIssues','Get-Queue','Get-PostMergeRescanPlan','Select-DispatchableCandidates')
 }
 foreach ($source in $sources.Keys) {
     $ast = [Management.Automation.Language.Parser]::ParseFile("$PSScriptRoot/../$source",[ref]$null,[ref]$null)
@@ -217,6 +217,9 @@ try {
 function Assert-LocalSandboxReady { param([switch]$IncludeCodex) }
 function Get-BlockingUsagePause {
     $dir=(Split-Path -Parent $PSScriptRoot)
+    if(Test-Path (Join-Path $dir 'post-merge-quota')){
+        return @{resumeAt=[DateTimeOffset]::UtcNow.ToUnixTimeSeconds()+60;probe=$false}
+    }
     if((Test-Path (Join-Path $dir 'quota-fixture')) -and !(Test-Path (Join-Path $dir 'quota-resumed'))){
         return @{resumeAt=[DateTimeOffset]::UtcNow.ToUnixTimeSeconds()+60;probe=$false}
     }
@@ -224,6 +227,10 @@ function Get-BlockingUsagePause {
 }
 function Start-Sleep([int]$Milliseconds) {
     $dir=(Split-Path -Parent $PSScriptRoot)
+    if(Test-Path (Join-Path $dir 'post-merge-quota')){
+        if((Test-Path (Join-Path $dir 'done-83')) -and $active.Count -eq 0){throw 'Fixture post-merge quota scan completed'}
+        if([datetime]::UtcNow -gt [datetime]::Parse((Get-Content -LiteralPath (Join-Path $dir 'post-merge-quota')))){throw 'Post-merge quota scan exceeded bounded wait'}
+    }
     if((Test-Path (Join-Path $dir 'quota-fixture')) -and !(Test-Path (Join-Path $dir 'quota-resumed'))){
         'yes'|Set-Content -LiteralPath (Join-Path $dir 'quota-resumed')
     }
@@ -246,6 +253,12 @@ function Test-Blocked { return $false }
 function Get-JobKind($Item,$Name) { if($Item.state -eq 'open'){return $Item.fixtureKind} }
 function Get-PriorityFixtureIssue([int]$Number,[switch]$Direct) {
     $dir=(Split-Path -Parent $PSScriptRoot)
+    if($Number -in 80,81,82,83){
+        $phase=if($Number -in 80,83){'ci-gate'}elseif($Number -eq 81){'merge-conflict'}else{$null}
+        $label=if($Number -eq 82){'human-review'}else{'agent-approved'}
+        $status=if(Test-Path (Join-Path $dir "done-$Number")){'closed'}else{'open'}
+        return [pscustomobject]@{repository_url='https://api.github.com/repos/fixture/project';number=$Number;title="Post-merge fixture $Number";body='Fixture';state=$status;labels=@([pscustomobject]@{name=$label});created_at=[datetime]::new(2026,1,1).AddDays($Number);fixtureKind=$phase}
+    }
     $phase=if($Number -in 4,5,7){'cloud-review'}elseif($Number -eq 6){'review'}else{'implement'}
     # Search intentionally lags the directly observed owner promotion.
     $label=if($Number -in 1,4 -or ($Direct -and $Number -eq 3 -and (Test-Path (Join-Path $dir 'promoted'))) -or ($Direct -and $Number -eq 7 -and (Test-Path (Join-Path $dir 'quota-resumed')))){'priority-high'}elseif($Number -in 3,7){'priority-low'}else{'normal'}
@@ -262,6 +275,12 @@ function Invoke-Checked([string]$File,[string[]]$Arguments) {
     }
     if($Arguments -contains 'search/issues'){
         $dir=Split-Path -Parent $PSScriptRoot
+        if(Test-Path (Join-Path $dir 'post-merge-fixture')){
+            $numbers=if(!(Test-Path (Join-Path $dir 'done-80'))){@(80)}elseif(Test-Path (Join-Path $dir 'post-merge-quota')){@(81,82,83,83)}else{@(81,82,81)}
+            if(Test-Path (Join-Path $dir 'done-80')){'fresh'|Add-Content -LiteralPath (Join-Path $dir 'post-merge-searches')}
+            $items=@($numbers|ForEach-Object {Get-PriorityFixtureIssue $_}|Where-Object state -eq 'open')
+            return (ConvertTo-Json -InputObject @(@{items=$items;incomplete_results=$false;total_count=$items.Count}) -Depth 6 -Compress)
+        }
         if((Test-Path (Join-Path $dir 'scan-failure')) -and (Test-Path (Join-Path $dir 'promoted'))){
             if(!(Test-Path (Join-Path $dir 'scan-failed'))){
                 'yes'|Set-Content -LiteralPath (Join-Path $dir 'scan-failed')
@@ -302,6 +321,9 @@ try {
         'acquired'|Set-Content -LiteralPath (Join-Path $RunDir 'workflow-slot-acquired')
     }
     $Number|Add-Content -LiteralPath (Join-Path $dir 'started-order')
+    if($Number -eq 80){
+        'post-merge-rescan'|Set-Content -LiteralPath (Join-Path $RunDir 'pipeline-next')
+    }
     if($Number -eq 1){'high'|Set-Content -LiteralPath (Join-Path $dir 'promoted');if(Test-Path (Join-Path $dir 'simulate-deferral')){return}}
     if($slot){Start-Sleep -Milliseconds 400}
     'done'|Set-Content -LiteralPath (Join-Path $dir "done-$Number")
@@ -364,6 +386,36 @@ try {
         try{& "$fixtureScripts/implement.ps1" -Repos $invalid -ConfigPath "$fixtureRoot/config.json" -Mode Implement -DryRun}catch{$rejected=$true}
         if(!$rejected){throw 'Invalid multi-repository scope accepted'}
     }
+    # One initial status-only merge leaves the queue empty. The normal
+    # dispatcher must immediately discover the newly stale PR, deduplicate
+    # repeated search results, and never start the human-held item.
+    Remove-Item -LiteralPath "$fixtureRoot/started-order","$fixtureRoot/multi-repo"
+    'yes'|Set-Content -LiteralPath "$fixtureRoot/post-merge-fixture"
+    $config.autoMerge=$true;$config.pollSeconds=60;$config|ConvertTo-Json -Depth 8|Set-Content -LiteralPath "$fixtureRoot/config.json"
+    & "$fixtureScripts/implement.ps1" -Repo fixture/project -ConfigPath "$fixtureRoot/config.json" -Mode Pipeline
+    if(((Get-Content -LiteralPath "$fixtureRoot/started-order") -join ',') -cne '80,81' -or !(Test-Path "$fixtureRoot/post-merge-searches")){throw 'Confirmed merge with empty queue did not rescan exactly once for eligible integration'}
+    Remove-Item -LiteralPath "$fixtureRoot/started-order","$fixtureRoot/done-80","$fixtureRoot/done-81","$fixtureRoot/post-merge-searches"
+    [datetime]::UtcNow.AddSeconds(25).ToString('o')|Set-Content -LiteralPath "$fixtureRoot/post-merge-quota"
+    try{
+        & "$fixtureScripts/implement.ps1" -Repo fixture/project -ConfigPath "$fixtureRoot/config.json" -Mode Pipeline
+        throw 'Quota fixture exited before completed scan sentinel'
+    }catch{if($_.Exception.Message -ne 'Fixture post-merge quota scan completed'){throw}}
+    if(((Get-Content -LiteralPath "$fixtureRoot/started-order") -join ',') -cne '80,83' -or !(Test-Path "$fixtureRoot/post-merge-searches")){throw 'Confirmed merge under quota did not refresh status-only work or launched model/held work'}
+    # Same-phase suppression is relaxed only for an eligible merge-conflict
+    # previously settled successfully in the advancing repository.
+    function New-SettledCandidate($Key,$Repo,$Kind,$Reason=''){
+        [pscustomobject]@{Key=$Key;Repo=$Repo;Kind=$Kind;Reason=$Reason;Priority='normal';Number=90;Created=[datetime]::UtcNow}
+    }
+    $eligible=New-SettledCandidate 'ok' 'fixture/project' 'merge-conflict'
+    $failed=New-SettledCandidate 'failed' 'fixture/project' 'merge-conflict'
+    $held=New-SettledCandidate 'held' 'fixture/project' 'merge-conflict' 'human hold'
+    $other=New-SettledCandidate 'other' 'fixture/other' 'merge-conflict'
+    $review=New-SettledCandidate 'review' 'fixture/project' 'review'
+    $settled=@{};foreach($row in @($eligible,$failed,$held,$other,$review)){$settled[$row.Key]=@{Item=$row;Outcome=$(if($row.Key -ceq 'failed'){'failed'}else{'completed'})}}
+    $plan=Get-PostMergeRescanPlan 'post-merge-rescan' 'Pipeline' $true 0 'fixture/project' ([datetime]::UtcNow)
+    if(!$plan -or $plan.ScanNotBefore -ne [datetime]::MinValue -or $plan.NextScan -gt [datetime]::UtcNow){throw 'Confirmed merge rescan was not immediate'}
+    $selected=@(Select-DispatchableCandidates @($eligible,$failed,$held,$other,$review) $settled @{ 'fixture/project'=$true})
+    if($selected.Count -ne 1 -or $selected[0].Key -cne 'ok' -or $settled.Count -ne 4){throw 'Post-merge settlement refresh released unrelated or failed work'}
     $ast=[Management.Automation.Language.Parser]::ParseFile("$PSScriptRoot/../implement.ps1",[ref]$null,[ref]$null)
     $definition=$ast.Find({param($node)$node -is [Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -eq 'Register-IssueRefresh'},$true)
     . ([scriptblock]::Create($definition.Extent.Text))

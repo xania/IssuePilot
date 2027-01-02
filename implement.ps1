@@ -134,6 +134,31 @@ function Find-FollowOnIssues($FinishedItems) {
         } catch { throw "Could not refresh $($item.Repo)#$($item.Number) directly: $_" }
     }
 }
+# A post-merge signal is distinct from a deferred attempt. It schedules a
+# complete fresh scan within the configured scope, even under a quota pause.
+function Get-PostMergeRescanPlan([string]$Next,[string]$Mode,[bool]$AllowAutoMerge,[int]$Signals,[string]$Repository,[datetime]$Now) {
+    if($Next -ceq 'post-merge-rescan' -and $AllowAutoMerge -and $Mode -in 'Pipeline','Review','All' -and !$Signals){
+        return [pscustomobject]@{Repository=$Repository;NextScan=$Now;ScanNotBefore=[datetime]::MinValue}
+    }
+}
+function Select-DispatchableCandidates($Candidates,[hashtable]$Settled,[hashtable]$PostMergeRepositories) {
+    # Only relax settling for an actually eligible, newly classified stale
+    # merge-related PR in the repository whose base advanced. A failed or
+    # held issue never qualifies and other repositories remain untouched.
+    foreach($candidate in @($Candidates)){
+        if(!$candidate.Reason -and $candidate.Kind -ceq 'merge-conflict' -and
+            $PostMergeRepositories.ContainsKey($candidate.Repo) -and $Settled.ContainsKey($candidate.Key)){
+            $previous=$Settled[$candidate.Key]
+            if($previous.Outcome -ceq 'completed' -and $previous.Item.Kind -cin 'ci-gate','merge-conflict'){
+                $Settled.Remove($candidate.Key)
+            }
+        }
+    }
+    return @(Sort-IssueQueue @($Candidates | Where-Object {
+        !$_.Reason -and (!$Settled.ContainsKey($_.Key) -or
+            $Settled[$_.Key].Item.Kind -cne $_.Kind -or $Settled[$_.Key].Item.Priority -cne $_.Priority)
+    }))
+}
 function Get-Queue($FinishedItems) {
     if (!$DryRun) {
         if($allowedRepos.Count){foreach($repository in $allowedRepos){Publish-PendingReviewFollowups $repository $locks $labels.implement @($cfg.owners)}}
@@ -195,7 +220,7 @@ function Register-ExecutionPersistenceRetry($Item) {
     }else{
         # A persistent filesystem failure must not trap the whole dispatcher.
         # A watch-mode poll or a new invocation may retry the retained claim.
-        $settledThisRun[$key]=@{Item=$Item;RetryAfter=[datetime]::UtcNow.AddSeconds([Math]::Max(5,[int]$cfg.pollSeconds))}
+        $settledThisRun[$key]=@{Item=$Item;Outcome='persistence-error';RetryAfter=[datetime]::UtcNow.AddSeconds([Math]::Max(5,[int]$cfg.pollSeconds))}
         $executionRetries.Remove($key)
     }
 }
@@ -209,6 +234,7 @@ $deferred = $false
 $followOn = @{}
 $pausedCandidates = @{}
 $settledThisRun=@{}
+$postMergeRepositories=@{}
 $lastPause = $null
 $interactive = !$DryRun -and ![Console]::IsInputRedirected -and ![Console]::IsOutputRedirected
 if ($interactive) {
@@ -253,7 +279,15 @@ try {
                     if (Test-Path -LiteralPath (Join-Path $entry.Dir 'pipeline-next')) {
                         $next = Get-Content -LiteralPath (Join-Path $entry.Dir 'pipeline-next') -TotalCount 1
                         if ($next -eq 'rescan') { $attemptOutcome='deferred' }
-                        if ($next -eq 'rescan' -or $Mode -eq 'Pipeline' -or ($Mode -in 'Implement','All' -and $next -in 'error-repair','error-triage') -or ($Mode -in 'Review','All' -and $next -in 'cloud-review','review','ci-gate')) {
+                        $postMerge=Get-PostMergeRescanPlan $next $Mode $allowAutoMerge $signals $entry.Item.Repo ([datetime]::UtcNow)
+                        if($postMerge){
+                            $postMergeRepositories[$postMerge.Repository]=$true
+                            $deferred=$true
+                            $nextScan=$postMerge.NextScan
+                            $scanNotBefore=$postMerge.ScanNotBefore
+                            Register-IssueRefresh $followOn $entry.Item
+                            $reconsider=$true
+                        }elseif ($next -ne 'post-merge-rescan' -and ($next -eq 'rescan' -or $Mode -eq 'Pipeline' -or ($Mode -in 'Implement','All' -and $next -in 'error-repair','error-triage') -or ($Mode -in 'Review','All' -and $next -in 'cloud-review','review','ci-gate'))) {
                             $deferred = $true
                             Register-IssueRefresh $followOn $entry.Item; $reconsider=$true
                         }
@@ -268,7 +302,7 @@ try {
                 }
             }
             if(!$reconsider){
-                $settledThisRun[$entry.Item.Key]=@{Item=$entry.Item;RetryAfter=[datetime]::UtcNow.AddSeconds([Math]::Max(5,[int]$cfg.pollSeconds))}
+                $settledThisRun[$entry.Item.Key]=@{Item=$entry.Item;Outcome=$attemptOutcome;RetryAfter=[datetime]::UtcNow.AddSeconds([Math]::Max(5,[int]$cfg.pollSeconds))}
             }
             if($entry.Execution){
                 try {
@@ -370,10 +404,8 @@ try {
                 if($Watch){foreach($key in @($settledThisRun.Keys)){
                     if([datetime]::UtcNow -ge $settledThisRun[$key].RetryAfter){$settledThisRun.Remove($key)}
                 }}
-                $items = @(Sort-IssueQueue @($candidates | Where-Object {
-                    !$_.Reason -and (!$settledThisRun.ContainsKey($_.Key) -or
-                        $settledThisRun[$_.Key].Item.Kind -cne $_.Kind -or $settledThisRun[$_.Key].Item.Priority -cne $_.Priority)
-                }))
+                $items = @(Select-DispatchableCandidates $candidates $settledThisRun $postMergeRepositories)
+                $postMergeRepositories.Clear()
                 $previewPause = if ($DryRun) { Test-UsagePause (Read-UsagePause) }
                 $deferred = $pauseAllModelWork
                 $queue.Clear()
