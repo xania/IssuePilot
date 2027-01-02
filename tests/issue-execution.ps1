@@ -291,17 +291,21 @@ function Move-StateFileWithRetry($Source,$Destination){
     $record.machine='another-machine'
     $record|ConvertTo-Json -Compress|Set-Content -LiteralPath $marker
     Assert-Throws {Test-RecordedProcess $marker}
-    # Actual live child holds issue lock and publishes an intentionally stale
-    # marker. Repeated monitoring must warn once, never modify/replace it.
+    # Actual live child holds issue lock and publishes a marker atomically.
+    # A future observation treats it as stale, warns once, never modifies it.
     $activeKey='active-test'
     $activeMarker=Join-Path $root "$activeKey.agent"
     $go=Join-Path $root 'agent-release'
-    $activeChild=Start-Job -ArgumentList $root,$activeKey,$go -ScriptBlock {
-        param($Root,$Key,$Go)
+    $heartbeatWriter=(Get-Command Write-IssueAgentHeartbeat).ScriptBlock.ToString()
+    $activeChild=Start-Job -ArgumentList $root,$activeKey,$go,$heartbeatWriter -ScriptBlock {
+        param($Root,$Key,$Go,$Writer)
+        function Move-StateFileWithRetry($Source,$Destination){[IO.File]::Move($Source,$Destination,$true)}
         $lock=[IO.File]::Open((Join-Path $Root "$Key.lock"),'OpenOrCreate','ReadWrite','None')
         try{
-            @{pid=$PID;started=(Get-Process -Id $PID).StartTime.ToUniversalTime().Ticks;machine=[Environment]::MachineName;agentId=[guid]::NewGuid().ToString('N');lastHeartbeatAt=[datetime]::UtcNow.AddMinutes(-4).ToString('o')} |
-                ConvertTo-Json -Compress|Set-Content -LiteralPath (Join-Path $Root "$Key.agent")
+            # The real marker writer publishes atomically; Set-Content made a
+            # zero-length/incomplete file visible before the parent read it.
+            $identity=[ordered]@{pid=$PID;started=(Get-Process -Id $PID).StartTime.ToUniversalTime().Ticks;machine=[Environment]::MachineName;agentId=[guid]::NewGuid().ToString('N');lastHeartbeatAt=''}
+            & ([scriptblock]::Create($Writer)) (Join-Path $Root "$Key.agent") $identity
             $deadline=[datetime]::UtcNow.AddSeconds(30)
             while(!(Test-Path -LiteralPath $Go)){
                 if([datetime]::UtcNow -ge $deadline){throw 'Active child fixture timed out'}
@@ -316,23 +320,39 @@ function Move-StateFileWithRetry($Source,$Destination){
             Start-Sleep -Milliseconds 50
         }
         $activeEntry=@{Job=$activeChild}
-        $now=[datetimeoffset]::UtcNow
+        # Advance observation time rather than publishing a non-atomic stale
+        # marker: this still exercises the actual live stale warning threshold.
+        $now=[datetimeoffset]::UtcNow.AddMinutes(4)
         $firstWarning=@(Inspect-ActiveIssueHeartbeat $activeEntry $activeKey $root $now 3>&1)
         $repeatWarning=@(Inspect-ActiveIssueHeartbeat $activeEntry $activeKey $root ($now.AddSeconds(31)) 3>&1)
-        if($firstWarning.Count -ne 1 -or [string]$firstWarning[0] -notmatch 'live=True.*held=True.*no takeover' -or
-           $repeatWarning.Count -or $activeChild.State -ne 'Running' -or !(Test-IssueClaimed $activeKey $root)){throw 'Live stale heartbeat was not held/warned exactly once'}
+        if($firstWarning.Count -ne 1 -or [string]$firstWarning[0] -notmatch 'live=True.*held=True.*no takeover'){
+            throw "Live stale heartbeat first warning mismatch: count=$($firstWarning.Count); text=$($firstWarning -join '|')"
+        }
+        if($repeatWarning.Count){throw "Live stale heartbeat warned again: $($repeatWarning -join '|')"}
+        if($activeChild.State -ne 'Running'){throw "Live stale heartbeat observer interrupted fixture: state=$($activeChild.State)"}
+        if(!(Test-IssueClaimed $activeKey $root)){throw 'Live stale heartbeat observer released issue lock'}
         $original=Get-Content -LiteralPath $activeMarker -Raw
         [IO.File]::WriteAllText($go,'release')
         $null=$activeChild|Wait-Job -Timeout 15
         if($activeChild.State -ne 'Completed'){throw 'Active child was interrupted by observation'}
         $null=Receive-Job $activeChild -ErrorAction Stop
+        # Remoting completion alone is not exact process-death evidence.
+        Remove-Job $activeChild -Force;$activeChild=$null
+        $owner=$original|ConvertFrom-Json -ErrorAction Stop
+        $deadline=[datetime]::UtcNow.AddSeconds(10)
+        while(Test-RecordedProcessIdentity $owner){
+            if([datetime]::UtcNow -ge $deadline){throw 'Exact fixture child did not exit after release'}
+            Start-Sleep -Milliseconds 50
+        }
         $deadEntry=@{}
         $deadWarning=@(Inspect-ActiveIssueHeartbeat $deadEntry $activeKey $root ($now.AddSeconds(62)) 3>&1)
         if($deadWarning.Count -ne 1 -or [string]$deadWarning[0] -notmatch 'live=False.*held=False.*no takeover' -or
            (Get-Content -LiteralPath $activeMarker -Raw) -cne $original){throw 'Dead marker changed during read-only observation'}
     }finally{
-        if($activeChild.State -in 'Running','NotStarted'){[IO.File]::WriteAllText($go,'release');$null=$activeChild|Wait-Job -Timeout 10}
-        Remove-Job $activeChild -Force
+        if($activeChild){
+            if($activeChild.State -in 'Running','NotStarted'){[IO.File]::WriteAllText($go,'release');$null=$activeChild|Wait-Job -Timeout 10}
+            Remove-Job $activeChild -Force
+        }
     }
     'PASS: per-issue durable events, cursor, idempotent replay, exact task identity, scope isolation and atomic revisions.'
 }finally{
