@@ -617,6 +617,9 @@ try {
             return
         }
     }
+    if ($kind -in 'repair','repair-recover') {
+        if (!(Confirm-CiRepairAdmission (Read-HybridRecord 'error-repair') $null)) { return }
+    }
     # Determine provider readiness before claiming issue, recovery markers or handoffs.
     # Only the recover path can retain a previously queued cloud fallback. Corrections
     # and error repairs always use the configured implementation provider.
@@ -753,6 +756,12 @@ try {
             Save-PhaseHandover $phaseRoot $repo $n $implementationStartHead $baseSha 'planning' $phaseGoal $phasePaths @() $phasePull 'planned' $priorFindings -ReviewHistory $planningHistory
             $implementationPhaseTrial=New-PhaseKnowledgeTrial $phaseRoot $cfg $repo $n $implementationStartHead $baseSha 'implementation' $phaseGoal $phasePaths $runDir $phaseResolve $phasePull -RecordOnlyWhenOff -IssueBody $issue.body
         } catch {Write-Warning 'Optional phase knowledge unavailable; ordinary implementation continues.'}
+        if ($kind -in 'repair','repair-recover') {
+            if (!(Confirm-CiRepairAdmission (Read-HybridRecord 'error-repair') $null)) {
+                $worktree=$null
+                return
+            }
+        }
         . "$PSScriptRoot/implementation.ps1"
         $implementationResultHead=Invoke-GuardedCheckoutGit $worktree @('rev-parse','HEAD')
         if ($kind -in 'repair','repair-recover') {

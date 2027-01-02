@@ -5,7 +5,7 @@ $root=Join-Path ([IO.Path]::GetTempPath()) ('issuepilot-ci-failure-'+[guid]::New
 $null=New-Item -ItemType Directory $root
 $repo='fixture/project';$sha='a'*40;$base='b'*40;$n=1;$runDir=$root;$script:LogFile=Join-Path $root 'run.log'
 $pr=[pscustomobject]@{number=9;url='https://github.com/fixture/project/pull/9';isCrossRepository=$false;headRefOid=$sha;baseRefOid=$base}
-$cfg=[pscustomobject]@{executionStatePilot=$true};$labels=[pscustomobject]@{approved='agent-approved';implement='implement'}
+$cfg=[pscustomobject]@{executionStatePilot=$true;baseBranch="main"};$labels=[pscustomobject]@{approved='agent-approved';implement='implement'}
 $script:case='code';$script:queued=0;$script:held=0;$script:stale=0;$script:record=$null;$script:prior=$null;$script:failLabel=$false;$script:labelUpdates=0;$script:issueLabel='agent-approved'
 $check=[pscustomobject]@{name='build';head_sha=$sha;status='completed';conclusion='failure';id=11;suite=12;app=15368;details_url='https://github.com/fixture/project/actions/runs/13/job/14'}
 function Get-ExactReviewRunLinks($Repository,$Sha,$Runs){$Runs[0].details_url}
@@ -13,7 +13,7 @@ function Get-ExactCommitCheckRuns($Repository,$Sha){if($script:case -ceq 'rerun'
 function Invoke-Checked($File,$ArgsList){
     if($File -cne 'gh'){throw 'Unexpected fixture call'}
     switch -Wildcard ($ArgsList[1]){
-        '*/actions/runs/13' { @{id=13;head_sha=$sha;run_attempt=1;repository=$repo;head_repository=$repo;suite=12;path='.github/workflows/ci.yml'}|ConvertTo-Json -Compress }
+        '*/actions/runs/13' { if($script:case -ceq 'missing-run'){throw 'Missing run'}; @{id=13;head_sha=$sha;run_attempt=1;repository=$repo;head_repository=$repo;suite=12;path='.github/workflows/ci.yml'}|ConvertTo-Json -Compress }
         '*/actions/jobs/14' { @{id=14;run_id=13;run_attempt=1;head_sha=$sha;status='completed';conclusion=$check.conclusion;steps=@(@{number=4;status='completed';conclusion='failure'})}|ConvertTo-Json -Depth 5 -Compress }
         '*/check-runs/11/annotations?per_page=20' {
             if($ArgsList[-1] -notmatch 'capture' -or $ArgsList[-1] -match 'message:.message'){throw 'Raw annotation forwarded'}
@@ -38,13 +38,21 @@ foreach($name in 'Get-LocalErrorRepairId','Get-LocalErrorRepairDisposition'){
     $definition=$ast.Find({param($node)$node -is [Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -ceq $name},$true)
     . ([scriptblock]::Create($definition.Extent.Text))
 }
+$ast=[Management.Automation.Language.Parser]::ParseFile("$PSScriptRoot/../error-triage.ps1",[ref]$null,[ref]$null)
+$definition=$ast.Find({param($node)$node -is [Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -ceq 'Get-ErrorRepairPrompt'},$true)
+. ([scriptblock]::Create($definition.Extent.Text))
+$script:claimCalls=0
+function Claim-LocalErrorRepair($Record,$CurrentPR,[switch]$Resume){
+    $script:claimCalls++;$Record.state='claimed';$Record.text
+}
 function Assert-Repository($Repository){if($Repository -cne $repo){throw 'Wrong fixture repository'}}
-function Get-ExactReviewChecks($Sha,$BaseSha,[switch]$IncludeRunRecords){[pscustomobject]@{State=$(if($script:case -ceq 'stale'){'stale'}else{'failed'});Runs=@($check);Current=$pr}}
+function Get-ExactReviewChecks($Sha,$BaseSha,[switch]$ReadOnly,[switch]$IncludeRunRecords){if($script:case -ceq 'network'){throw 'Network unavailable'};[pscustomobject]@{State=$(if($script:case -ceq 'stale'){'stale'}elseif($script:case -ceq 'passed'){'passed'}else{'failed'});Runs=@($check);Current=$pr}}
 function Get-HybridPR{$pr}
-function Test-ReviewCheckSnapshot($Current,$Sha,$BaseSha){$true}
+function Get-OpenPR($Repository,$Issue){$pr}
+function Test-ReviewCheckSnapshot($Current,$Sha,$BaseSha,[switch]$ReadOnly){if($ReadOnly){$Current.headRefOid -ceq $Sha -and $Current.baseRefOid -ceq $BaseSha}else{$true}}
 function Requeue-StaleReview($Current,$Sha,$BaseSha){$script:stale++}
 function Set-RunStage($Stage){}
-function Write-HybridRecord($Suffix,$Record){if($Suffix -ceq 'ci-failure'){$script:record=$Record}}
+function Write-HybridRecord($Suffix,$Record){if($Suffix -ceq 'ci-failure'){$script:record=$Record}elseif($Suffix -ceq 'error-repair'){$script:prior=$Record}}
 function Read-HybridRecord($Suffix){if($Suffix -ceq 'error-repair'){$script:prior}}
 function Get-Issue($Number){[pscustomobject]@{state='open';labels=@([pscustomobject]@{name=$script:issueLabel})}}
 function Test-OnlyApprovedIssue($Item,$Labels){$Item.state -ieq 'open' -and @($Item.labels.name).Count -eq 1 -and $Item.labels[0].name -ceq $Labels.approved}
@@ -80,6 +88,34 @@ try{
     $script:case='changed-evidence'
     Set-ReviewCiFailure $sha $base
     if($script:queued -ne 1 -or $script:held -ne 3 -or $script:prior.id -cne $pendingId){throw 'Changed evidence requeued or lost pending handoff'}
+    $saved=$script:prior.PSObject.Copy()
+    $script:case='code'
+    $script:prior=$saved.PSObject.Copy()
+    if(!(Confirm-CiRepairAdmission $script:prior $null) -or $script:prior.state -cne 'pending'){throw 'Exact unchanged evidence did not admit the repair'}
+    foreach($admissionCase in 'passed','changed-evidence','rerun','missing-run','network','unknown'){
+        $script:case=$admissionCase
+        $script:prior=$saved.PSObject.Copy()
+        $heldBefore=$script:held
+        if(Confirm-CiRepairAdmission $script:prior $null){throw "Obsolete $admissionCase repair admitted"}
+        if($script:prior.state -cne 'blocked' -or $script:prior.id -cne $pendingId -or $script:held -ne ($heldBefore+1)){throw "Obsolete $admissionCase receipt lost or not held"}
+    }
+    # Exercise real prompt path, not just the classifier. A new CI result
+    # between earlier admission and handoff claim must not call Claim.
+    $script:case='passed'
+    $script:prior=$saved.PSObject.Copy()
+    $denied=$false
+    try{Get-ErrorRepairPrompt|Out-Null}catch{if($_.Exception.Message -notmatch 'CI repair evidence changed'){throw};$denied=$true}
+    if(!$denied -or $script:claimCalls){throw 'Obsolete prompt reached claim'}
+    $script:case='code'
+    $script:prior=$saved.PSObject.Copy()
+    if((Get-ErrorRepairPrompt) -notmatch 'CS1002 src/Example.cs:3' -or $script:claimCalls -ne 1){throw 'Current prompt did not claim exact repair'}
+    $script:case='code'
+    $script:prior=$saved.PSObject.Copy()
+    $script:prior.state='claimed'
+    if(!(Confirm-CiRepairAdmission $script:prior $null)){throw 'Current claimed receipt rejected before model admission'}
+    $script:case='passed'
+    if(Confirm-CiRepairAdmission $script:prior $null){throw 'CI success after claim did not stop model admission'}
+    if((Get-CiRepairAdmission ([pscustomobject]@{text='Ordinary local repair'}) $null) -cne 'ordinary'){throw 'Ordinary repair changed'}
     $script:prior=$null
     foreach($case in 'unknown','malicious','missing-file','rerun'){
         $script:case=$case;Set-ReviewCiFailure $sha $base

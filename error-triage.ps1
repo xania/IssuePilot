@@ -187,6 +187,7 @@ function Get-ErrorRepairPrompt {
         $default=if($cfg.baseBranch){$cfg.baseBranch}else{Invoke-Checked gh @('repo','view',$repo,'--json','defaultBranchRef','--jq','.defaultBranchRef.name')}
         $currentBase=if($current){$current.baseRefOid}else{Get-LiveBranchCommit $repo $default}
         if($currentBase -cne $record.base){throw 'Local repair base changed.'}
+        if ((Get-CiRepairAdmission $record $current) -cnotin 'ordinary','current'){throw 'CI repair evidence changed immediately before handoff claim.'}
         $plan=Claim-LocalErrorRepair $record $current -Resume:$resume
     }else{
         $plan=Claim-AgentHandoffs 'error-repair' $record.sha $record.pr $record.commentId -Resume:$resume
