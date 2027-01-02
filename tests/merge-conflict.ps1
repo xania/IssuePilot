@@ -8,6 +8,8 @@ $null=New-Item -ItemType Directory $dir
 $ConfigPath=Join-Path $dir 'config.json'
 $testCfg=Get-Content "$PSScriptRoot/../implement.example.json" -Raw | ConvertFrom-Json
 $testCfg.provider='Codex';$testCfg.owners=@('fixture');$testCfg.cloneRoot="$dir/clones";$testCfg.stateDirectory="$dir/state"
+# The quota fixture resolves the configured executable; hosted CI has no Codex CLI.
+$testCfg.codex.executable=(Resolve-Path -LiteralPath (Join-Path $PSScriptRoot 'fixtures/agent-mock.ps1')).ProviderPath
 $testCfg|ConvertTo-Json -Depth 9|Set-Content $ConfigPath
 . "$PSScriptRoot/../common.ps1"
 . "$PSScriptRoot/fixtures/quota-source.ps1"
@@ -23,6 +25,9 @@ $repo='fixture/project';$n=1;$key=Get-Key $repo $n
 $managedPath=Join-Path $dir 'managed'
 $codingStandards='Test standards';$AllowErrorTriage=$true
 function Assert-True($condition,[string]$message) { if (!$condition) { throw $message } }
+# Fail immediately rather than entering a production-style quota wait if the mock is misconfigured.
+Assert-True ((Get-QuotaContext $cfg).executable -ceq $testCfg.codex.executable) 'Quota context did not resolve the mock executable'
+Assert-True (!(Get-BlockingUsagePause)) 'Healthy fixture quota unavailable before conflict scenarios'
 function Test-Cancellation {}
 
 function Test-RecordedProcess($Path) { return $false }
