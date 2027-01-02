@@ -61,6 +61,12 @@ function Invoke-ErrorTriage {
         $null=Invoke-Checked git @('check-ref-format','--branch',$base)
         $local=Sync-Repository
         $pr=Get-OpenPR $repo $n
+        $selectedExecution=Get-Variable -Name executionTask -ValueOnly -ErrorAction SilentlyContinue
+        if($selectedExecution -and (([bool]$pr -ne $selectedExecution.Contains('eligibility')) -or ($pr -and (
+            $pr.headRefOid -cne $selectedExecution.eligibility.head -or $pr.baseRefOid -cne $selectedExecution.eligibility.base)))){
+            Request-TechnicalHold 'task-scope-unverified' 'A triage PR appeared, disappeared or changed after admission; reconcile exact scope before agent start.'
+            return
+        }
         if($pr){
             $pull=[int]$pr.number
             $null=Invoke-GuardedCheckoutGit $local @('fetch','--no-tags','--no-recurse-submodules','--no-write-fetch-head','origin',"refs/pull/$pull/head")
@@ -88,6 +94,30 @@ function Invoke-ErrorTriage {
     $agentCheckoutAuthorization=New-AgentCheckoutAuthorization $triageTree $sha
     $trial=$null;$feedback=@();$observations=@();$file='';$knowledgeVerdict='unknown'
     try {
+        $localTaskCheckpoint=$null
+        $selectedExecution=Get-Variable -Name executionTask -ValueOnly -ErrorAction SilentlyContinue
+        if($selectedExecution -and !$pr){
+            $checkpointLedger=Read-IssueExecutionState (Split-Path $locks -Parent) $repo $n
+            Assert-IssueExecutionClaim $checkpointLedger $claim.actor $claim.fence
+            # Only a dispatcher-recorded preceding failure is a blocker identity,
+            # never model text, issue title or a generic network error string.
+            $previous=@($checkpointLedger.tasks|Where-Object {
+                $_.id -cne $selectedExecution.task -and $_.status -cin 'failed','technical-blocked' -and
+                (!$_.PSObject.Properties['eligibility'] -or $_.eligibility.role -cne 'triage') -and $_.phase -eq 'implementation'
+            }|Sort-Object lastEvent -Descending|Select-Object -First 1)
+            if(!$previous.Count -or !$repairBase){
+                Request-TechnicalHold 'local-triage-checkpoint-unverified' 'No verified preceding failure and exact local base can identify this no-PR triage task. Reconcile the retained records; no model launched.'
+                return
+            }
+            $blocker=[Convert]::ToHexString([Security.Cryptography.SHA256]::HashData([Text.Encoding]::UTF8.GetBytes("$($previous[0].id)|$($previous[0].lastEvent)"))).ToLowerInvariant()
+            $localTaskCheckpoint=New-GuardedLocalTaskCheckpoint $triageTree $cfg $agentCheckoutAuthorization $repairBase (Get-DispatcherGoalHash $issue) 'triage' $blocker
+            $checkpointHold=Get-LocalCheckpointHoldReason $checkpointLedger $selectedExecution $localTaskCheckpoint 'triage'
+            if(!$localTaskCheckpoint -or $checkpointHold){
+                $reason=if($checkpointHold){$checkpointHold}else{'Current triage source checkpoint unavailable; no model launched.'}
+                Request-TechnicalHold 'local-triage-checkpoint-unverified' $reason
+                return
+            }
+        }
         $mode=Get-KnowledgePilotMode $cfg $runDir
         $signature=Get-KnowledgeErrorSignature $diagnosis
         if($mode -cne 'off' -and $signature){
@@ -157,6 +187,7 @@ For HUMAN_REVIEW explain the blocker. Include OWNER_DECISION: followed by one sp
             $_.Exception.Message | Set-Content -LiteralPath (Join-Path $locks "$key.integration-hold") -ErrorAction Stop
             Request-TechnicalHold 'submodule-infrastructure' (Get-SubmodulePublicReason $_ $repo $branch); return
         }
+        if((Get-Variable -Name QueuedModelRoutingMode -ValueOnly -ErrorAction SilentlyContinue) -and (Test-ModelRouteDeferralError $_)){throw}
         Add-Content -LiteralPath $script:LogFile -Value "Cloud error triage failed: $_"
         Request-TechnicalHold 'triage-incomplete' 'Cloud error triage could not complete. Check the local triage report and logs before retrying.'
     } finally {

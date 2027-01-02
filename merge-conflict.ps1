@@ -58,12 +58,17 @@ function Assert-ConflictScope([string]$Tree,[string[]]$Paths,[string[]]$Index) {
     if (($currentIndex -join "`n") -cne ($Index -join "`n")) { throw 'Agent staged changes outside the conflict set.' }
 }
 function Invoke-ConflictAgent([string[]]$Paths,[string]$Prefix='merge-conflict') {
+    $queuedMode=Get-Variable -Name QueuedModelRoutingMode -ValueOnly -ErrorAction SilentlyContinue
+    $policy=Get-Variable -Name modelRoutingPolicy -ValueOnly -ErrorAction SilentlyContinue
+    if($queuedMode -or $policy){Assert-QueuedModelPolicyMode $policy $queuedMode}
     # Honor the dispatcher-selected implementation provider. Only an explicit
     # local run requires Ollama; cloud repair uses the usual Codex quota gate.
     if ($selectedProvider -eq 'Ollama') {
-        $localModel = if ($cfg.PSObject.Properties['ollamaModel']) { [string]$cfg.ollamaModel } else { 'gpt-oss:20b' }
-        if ($localModel -notmatch '^[A-Za-z0-9][A-Za-z0-9_.:/-]*$' -or $localModel -match '(?i)(:cloud$|-cloud$)') { throw 'Configure a local Ollama model for conflict repair.' }
-        Assert-LocalModelReady $localModel
+        if(!$policy){
+            $localModel=if ($cfg.PSObject.Properties['ollamaModel']) { [string]$cfg.ollamaModel } else { 'gpt-oss:20b' }
+            if ($localModel -notmatch '^[A-Za-z0-9][A-Za-z0-9_.:/-]*$' -or $localModel -match '(?i)(:cloud$|-cloud$)') { throw 'Configure a local Ollama model for conflict repair.' }
+            Assert-LocalModelReady $localModel
+        }
     } elseif ($selectedProvider -ne 'Codex') { throw 'Invalid conflict repair provider.' }
     Assert-LocalSandboxReady
     $stage='merge conflict repair'
@@ -86,7 +91,9 @@ First line must be COMPLETE, REVIEW, or BLOCKED. COMPLETE means every conflict h
     if ($selectedProvider -eq 'Codex') {
         $report=Invoke-PaidAgent $cfg.codex.implementation $prompt 'workspace-write' $Prefix $stage -RequireVerifiedCompletion
     } else {
-        Invoke-Codex -Settings $cfg.codex.implementation -PromptText $prompt -Sandbox 'workspace-write' -OutputFile $report
+        if($policy){
+            Invoke-ModelRouteReadinessRetry $policy $ConfigPath $Provider {Invoke-Codex -Settings $cfg.codex.implementation -PromptText $prompt -Sandbox 'workspace-write' -OutputFile $report -ModelRole conflict}
+        }else{Invoke-Codex -Settings $cfg.codex.implementation -PromptText $prompt -Sandbox 'workspace-write' -OutputFile $report -ModelRole conflict}
     }
     if (!(Test-Path -LiteralPath $report)) { throw 'Conflict agent returned no repair report.' }
     $result=@(Get-Content -LiteralPath $report)
@@ -327,6 +334,16 @@ function Invoke-MergeConflictRepair {
         Set-Content -LiteralPath (Join-Path $runDir 'pipeline-next') 'review'
         Write-Host "Published branch integration to $($pr.url). Fresh review and CI remain required."
     } catch {
+        if((Get-Variable -Name QueuedModelRoutingMode -ValueOnly -ErrorAction SilentlyContinue) -and (Test-ModelRouteDeferralError $_)){
+            if($prepared -and !$published){
+                try{Save-ModelIntegrationDeferredCheckpoint $locks $repo $n $stage $worktree $baseSha $runDir}
+                catch{
+                    Request-TechnicalHold 'integration-checkpoint-unverified' "The retained integration checkpoint for $($pr.url) could not be verified; existing work remains untouched."
+                    return
+                }
+            }
+            throw
+        }
         Add-Content -LiteralPath $script:LogFile -Value "Merge conflict repair failed: $_"
         $currentIssue=Get-Issue $n
         # A user may have removed queue labels or closed the issue while the
@@ -487,7 +504,10 @@ First line COMPLETE only if required checks actually passed (or no checks apply 
 "@
     $agentCheckoutAuthorization=New-AgentCheckoutAuthorization $Tree $Sha
     $report=Join-Path $runDir "integrated-verification-$Attempt.txt"
-    Invoke-Codex -Settings $cfg.codex.implementation -PromptText $prompt -Sandbox 'workspace-write' -OutputFile $report
+    $routing=Get-Variable -Name modelRoutingPolicy -ValueOnly -ErrorAction SilentlyContinue
+    if($routing -and $selectedProvider -ceq 'Ollama'){
+        Invoke-ModelRouteReadinessRetry $routing $ConfigPath $Provider {Invoke-Codex -Settings $cfg.codex.implementation -PromptText $prompt -Sandbox 'workspace-write' -OutputFile $report -ModelRole integration-verification}
+    }else{Invoke-Codex -Settings $cfg.codex.implementation -PromptText $prompt -Sandbox 'workspace-write' -OutputFile $report -ModelRole integration-verification}
     if(!(Test-Path -LiteralPath $report) -or (Get-Content -LiteralPath $report -TotalCount 1) -cne 'COMPLETE' -or
         (Test-ImplementationVerificationBlocked $report -ExcludeDispatcherHints:([bool]$selfMaintenanceRoot)) -or
         (Test-UnresolvedConflictVerificationFailure @("$report.jsonl") -AllCommands)){

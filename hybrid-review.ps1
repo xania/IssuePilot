@@ -498,8 +498,8 @@ function Invoke-HybridReview($ReviewPrompt,[string]$Sha,[string]$MergeBase,[swit
             $reviewPhaseTrial=New-PhaseKnowledgeTrial $phaseRoot ([pscustomobject]@{knowledgePilot='off'}) $repo $n $Sha $MergeBase 'review' $phaseGoal @() "$runDir/preliminary" {param($path)} $pr.number -RecordOnlyWhenOff
         }catch{Write-Warning 'Optional preliminary review telemetry unavailable.'}
         try {
-            if ($selectedProvider -eq 'Ollama') { Assert-LocalModelReady $localModel }
-            Invoke-Codex $cfg.codex.review $localTask 'read-only' $localFile
+            if ($selectedProvider -eq 'Ollama' -and !(Get-Variable -Name modelRoutingPolicy -ValueOnly -ErrorAction SilentlyContinue)) { Assert-LocalModelReady $localModel }
+            Invoke-Codex $cfg.codex.review $localTask 'read-only' $localFile -ModelRole preliminary-review
             if (Test-Path -LiteralPath $localFile) {
                 $v=Get-Content -LiteralPath $localFile -TotalCount 1
                 if ($v -cin 'APPROVED','CHANGES_REQUESTED','HUMAN_REVIEW') {
@@ -510,6 +510,7 @@ function Invoke-HybridReview($ReviewPrompt,[string]$Sha,[string]$MergeBase,[swit
             }
         } catch {
             Test-Cancellation
+            if ((Get-Variable -Name QueuedModelRoutingMode -ValueOnly -ErrorAction SilentlyContinue) -and (Test-ModelRouteDeferralError $_)){throw}
             if ((Test-UsagePauseError $_) -or (Test-SubmoduleInfrastructureError $_)) { throw }
             Add-Content -LiteralPath $script:LogFile -Value "Local review incomplete: $_"
         }
@@ -550,7 +551,7 @@ function Invoke-HybridReview($ReviewPrompt,[string]$Sha,[string]$MergeBase,[swit
     $task+=[Environment]::NewLine+(Get-ReviewFollowupInstructions)
     if ($repo -ceq 'xania/IssuePilot') { $task += [Environment]::NewLine + 'If you approve code quality but require wider CI, include one separate CI_GROUPS_JSON: line containing a JSON array of requested group names from integration, implementation-base, merge-conflict, parallel-review, remaining or full-regression, before any final FOLLOW_UPS_JSON. The trusted dispatcher can add labels and rerun; do not edit GitHub yourself.' }
     try { $file=Invoke-PaidAgent $cfg.codex.review $task 'read-only' 'cloud-review' 'review cloud validation' }
-    catch { Test-Cancellation; if((Test-SubmoduleInfrastructureError $_) -or (Test-UsagePauseError $_)){throw}; Add-Content -LiteralPath $script:LogFile -Value "Codex validation incomplete: $_"; Request-TechnicalReviewRetry "Codex validation could not complete. Existing draft $($pr.url) is preserved."; return }
+    catch { Test-Cancellation; if((Get-Variable -Name QueuedModelRoutingMode -ValueOnly -ErrorAction SilentlyContinue) -and (Test-ModelRouteDeferralError $_)){throw}; if((Test-SubmoduleInfrastructureError $_) -or (Test-UsagePauseError $_)){throw}; Add-Content -LiteralPath $script:LogFile -Value "Codex validation incomplete: $_"; Request-TechnicalReviewRetry "Codex validation could not complete. Existing draft $($pr.url) is preserved."; return }
     $verdict=if(Test-Path -LiteralPath $file){Get-Content -LiteralPath $file -TotalCount 1}
     $current=Get-HybridPR
     if ($current.state -ne 'OPEN') { Set-ClosedPRStatus $current; return }

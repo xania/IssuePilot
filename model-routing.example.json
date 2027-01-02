@@ -1,0 +1,12 @@
+{
+  "mode": "local-only",
+  "profiles": {
+    "local-coding": { "provider": "Ollama", "model": "issuepilot-gpt-oss:20b" }
+  },
+  "roles": {
+    "implementation": { "standard": "local-coding", "elevated": "local-coding" },
+    "repair": { "standard": "local-coding", "elevated": "local-coding" },
+    "conflict": { "standard": "local-coding", "elevated": "local-coding" },
+    "integration-verification": { "standard": "local-coding", "elevated": "local-coding" }
+  }
+}

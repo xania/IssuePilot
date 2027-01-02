@@ -4,6 +4,7 @@
 . "$PSScriptRoot/capacity-lease.ps1"
 . "$PSScriptRoot/sandbox-probe-policy.ps1"
 . "$PSScriptRoot/quota-guard.ps1"
+. "$PSScriptRoot/model-routing.ps1"
 function Get-ConfiguredWindowsSandbox($Config) {
     if (!$Config.PSObject.Properties['windowsSandbox'] -or $null -eq $Config.windowsSandbox) { return '' }
     if ($Config.windowsSandbox -isnot [string] -or $Config.windowsSandbox -cnotin 'mxc','elevated') {
@@ -50,6 +51,11 @@ $requestedProvider = Get-Variable -Name Provider -ValueOnly -ErrorAction Silentl
 $selectedProvider = if ($requestedProvider) { [string]$requestedProvider } elseif ($cfg.PSObject.Properties['provider']) { [string]$cfg.provider } else { 'Codex' }
 if ($selectedProvider -notin 'Codex','Ollama') { throw 'Provider must be Codex or Ollama.' }
 $localModel = if ($cfg.PSObject.Properties['ollamaModel']) { [string]$cfg.ollamaModel } else { 'issuepilot-qwen3:4b' }
+$modelRoutingPolicy=Get-ModelRoutingPolicy $cfg $requestedProvider
+if($modelRoutingPolicy){
+    $selectedProvider=$modelRoutingPolicy.Provider
+    if($selectedProvider -ceq 'Ollama'){$localModel=(Get-ModelRoute $modelRoutingPolicy implementation).Model}
+}
 if ($selectedProvider -eq 'Ollama') {
     if ($localModel -notmatch '^[A-Za-z0-9][A-Za-z0-9_.:/-]*$' -or $localModel -match '(?i)(:cloud$|-cloud$)') { throw 'Configure an installed local Ollama model, not a cloud model.' }
 }
@@ -744,6 +750,11 @@ function Get-StartDeferral($Candidate,$ActiveItems,[string]$Provider,[int]$MaxAg
     }
 }
 function Test-JobMode([string] $Kind,[string] $Mode) {
+    $routing=Get-Variable -Name modelRoutingPolicy -ValueOnly -ErrorAction SilentlyContinue
+    if($routing -and $Kind -cnotin 'ci-gate','closed','merge-conflict'){
+        $route=Get-DispatcherModelRoute $routing (Get-ModelJobRole $Kind)
+        if($route.State -cne 'selected'){return $false}
+    }
     if ($Kind -eq 'ci-gate') { return $Mode -in 'Pipeline','Review','All' -and [bool](Get-Variable -Name AllowAutoMerge -ValueOnly -ErrorAction SilentlyContinue) }
     if ($Kind -eq 'merge-conflict') { return $Mode -in 'Pipeline','Implement','All' }
     if ($Kind -eq 'triage') { return [bool](Get-Variable -Name AllowErrorTriage -ValueOnly -ErrorAction SilentlyContinue) -and $Mode -in 'Pipeline','Implement','All' }
@@ -791,6 +802,10 @@ function Get-JobKind($Item,$Name) {
     $key = Get-Key $Name $Item.number
     if ($Item.state -ne 'open') { return }
     if($names -contains (Get-TechnicalHoldLabel $labels) -or (Test-Path -LiteralPath (Get-IssueTechnicalHoldPath $locks $Name $Item.number))){return}
+    # A retained integration continuation is neither implementation failure
+    # nor permission to replay implementation; preserve it until the exact
+    # guarded integration/verification continuation is available.
+    if(Test-Path -LiteralPath (Join-Path $locks "$key.model-integration-deferred.json")){return}
     # A terminal local safety hold takes priority over stale remote labels.
     if ((Test-Path -LiteralPath (Join-Path $locks "$key.isolation-hold")) -or (Test-Path -LiteralPath (Join-Path $locks "$key.handoff-hold")) -or (Test-Path -LiteralPath (Join-Path $locks "$key.integration-hold"))) { return }
     if (Test-RecordedProcess (Join-Path $locks "$key.agent")) { return }
