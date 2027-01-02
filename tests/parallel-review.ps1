@@ -1,4 +1,4 @@
-param([switch]$ExecutionLedger,[switch]$DirectRecovery,[switch]$Routed,[ValidateSet("late-pr","missing-checkpoint","vanished-pr","native-goal")][string]$ScopeFailure)
+param([switch]$ExecutionLedger,[switch]$DirectRecovery,[switch]$Routed,[ValidateSet("late-pr","missing-checkpoint","vanished-pr","native-goal","native-base","native-blocker")][string]$ScopeFailure)
 
 # Real disposable repository and actual dispatcher, with mocked GitHub and
 # model. A separate fixture process completes CI after code approval.
@@ -62,6 +62,16 @@ if($ScopeFailure){
         if(!$body.Contains($anchor)){throw 'Vanished-PR fixture anchor missing'}
         $body=$body.Replace($anchor,'Remove-Item -LiteralPath "$env:FIXTURE/pr33" -ErrorAction Stop; '+$anchor)
     }
+    if($ScopeFailure -cin 'native-base','native-blocker'){
+        $anchor='    Assert-ScopedTaskNativeStart $Tree $Config $Authorization'
+        if(!$body.Contains($anchor)){throw 'Native base/blocker fixture anchor missing'}
+        $mutation=if($ScopeFailure -ceq 'native-base'){
+            '$oldFixtureBase=& $env:REAL_GIT -C "$env:FIXTURE/remote" rev-parse refs/heads/main; if($LASTEXITCODE){throw "Fixture base unavailable"}; $newFixtureBase=& $env:REAL_GIT -C "$env:FIXTURE/remote" commit-tree "$oldFixtureBase^{tree}" -p $oldFixtureBase -m "Fixture concurrent base advance"; if($LASTEXITCODE){throw "Fixture commit failed"}; & $env:REAL_GIT -C "$env:FIXTURE/remote" update-ref refs/heads/main $newFixtureBase $oldFixtureBase; if($LASTEXITCODE){throw "Fixture ref update failed"}; $newFixtureBase|Set-Content "$env:FIXTURE/native-base-drift"'
+        }else{
+            '$fixtureRecord=Join-Path $locks "$key.error-repair.json"; $recordBefore=Read-HybridRecord "error-repair"; if(!$recordBefore -or $recordBefore.state -cne "claimed"){throw "Fixture repair never claimed"}; $recordBefore.id|Set-Content "$env:FIXTURE/native-blocker-drift"; Remove-Item -LiteralPath $fixtureRecord -ErrorAction Stop'
+        }
+        $body=$body.Replace($anchor,$mutation+[Environment]::NewLine+$anchor)
+    }
     if($ScopeFailure -ceq 'native-goal'){
         $anchor='    Assert-ScopedTaskNativeStart $Tree $Config $Authorization'
         if(!$body.Contains($anchor)){throw 'Native goal fixture anchor missing'}
@@ -93,6 +103,14 @@ try {
         G @('-C',"$dir/remote",'update-ref','-d','refs/pull/33/head')
         'PASS: actual dispatcher defers known PR missing goal before task creation'
     }
+    if($ScopeFailure -ceq 'native-blocker'){
+        $sha=G @('-C',"$dir/remote",'rev-parse','refs/heads/main')
+        $repairText='Fixture verified local repair task.'
+        $identity=ConvertTo-Json -Compress -InputObject @('error-repair','fixture/project',33,0,$sha,$sha,1,$repairText)
+        $id=[Convert]::ToHexString([Security.Cryptography.SHA256]::HashData([Text.Encoding]::UTF8.GetBytes($identity))).ToLowerInvariant()
+        $lockDir="$dir/appdata/IssuePilot/locks";$null=New-Item -ItemType Directory -Path $lockDir -Force
+        @{version=1;transport='local-error-v1';id=$id;repository='fixture/project';issue=33;pr=0;sha=$sha;base=$sha;round=1;state='pending';text=$repairText}|ConvertTo-Json -Compress|Set-Content "$lockDir/fixture!project!33.error-repair.json"
+    }
     if($ScopeFailure -ceq 'vanished-pr'){
         $knownHead=G @('-C',"$dir/remote",'rev-parse','refs/heads/main')
         G @('-C',"$dir/remote",'update-ref','refs/heads/readypilot/issue-33',$knownHead)
@@ -106,15 +124,21 @@ try {
             $file=Join-Path $dir 'appdata/IssuePilot/issue-execution-v1/fixture!project!33.json'
             $state=Get-Content -LiteralPath $file -Raw|ConvertFrom-Json
             Assert-True ($state.tasks.Count -gt 0) 'Actual worker did not receive admitted task'
-            if($ScopeFailure -ceq 'native-goal'){
+            if($ScopeFailure -cin 'native-goal','native-base','native-blocker'){
                 $holds=@(Get-ChildItem "$dir/state","$dir/appdata" -Recurse -File -Filter '*.technical-hold.json'|ForEach-Object {Get-Content $_.FullName -Raw|ConvertFrom-Json}|Where-Object {$_.code -ceq 'task-scope-unverified'})
                 $attempts=@($state.events|Where-Object {$_.PSObject.Properties['handover']}|ForEach-Object {$_.handover.attempts})
                 Assert-True ($holds.Count -eq 1 -and $attempts.Count -eq 1 -and !$attempts[0].leaseNonce -and !$attempts[0].wrapperPid -and $attempts[0].state -ceq 'paused') 'Late goal change did not persist a prelaunch technical hold receipt'
                 Assert-True (@($state.tasks|Where-Object status -ceq 'deferred').Count -eq 1) 'Late goal change did not preserve the original deferred task'
+                if($ScopeFailure -ceq 'native-base'){
+                    $live=G @('-C',"$dir/remote",'rev-parse','refs/heads/main')
+                    Assert-True ((Get-Content "$dir/native-base-drift") -ceq $live -and $attempts[0].localCheckpoint.base -cne $live) 'Fixture did not advance live base after saved local checkpoint.'
+                }elseif($ScopeFailure -ceq 'native-blocker'){
+                    Assert-True ($attempts[0].localCheckpoint.role -ceq 'repair' -and (Get-Content "$dir/native-blocker-drift") -ceq $attempts[0].localCheckpoint.blocker -and !(Test-Path "$dir/appdata/IssuePilot/locks/fixture!project!33.error-repair.json")) 'Fixture did not remove the exact claimed repair blocker at native boundary.'
+                }
                 & "$fixture/implement.ps1" -ConfigPath "$dir/config.json" -Repo fixture/project -Mode Implement -IssueNumber 33
                 $after=Get-Content -LiteralPath $file -Raw|ConvertFrom-Json
                 Assert-True (!(Test-Path "$dir/codex33") -and $after.cursor -eq $state.cursor) 'Unchanged missing goal relaunched or requeued a scoped model'
-                'PASS: actual worker prevents model start when issue goal changes after the capacity gate'
+                "PASS: actual worker prevents model start for $ScopeFailure after the capacity gate"
                 return
             }
             $expected=if($ScopeFailure -ceq 'late-pr'){'Known PR has no admitted exact task scope'}elseif($ScopeFailure -ceq 'vanished-pr'){'A PR appeared, disappeared or changed after local task admission'}else{'Current ordinary local source checkpoint unavailable'}

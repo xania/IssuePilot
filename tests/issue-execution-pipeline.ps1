@@ -2,7 +2,7 @@
 & "$PSScriptRoot/parallel-review.ps1" -ExecutionLedger
 if($LASTEXITCODE){exit $LASTEXITCODE}
 # Actual worker admission regressions (separate disposable fixture each).
-foreach($failure in 'late-pr','missing-checkpoint','vanished-pr','native-goal'){
+foreach($failure in 'late-pr','missing-checkpoint','vanished-pr','native-goal','native-base','native-blocker'){
     & "$PSScriptRoot/parallel-review.ps1" -ExecutionLedger -ScopeFailure $failure
     if($LASTEXITCODE){exit $LASTEXITCODE}
 }

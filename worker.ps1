@@ -274,11 +274,7 @@ function Assert-ScopedTaskNativeStart([string]$Tree,$Config,$Authorization) {
         $actualRole=Get-Variable -Name ModelRole -ValueOnly -ErrorAction SilentlyContinue
         $expectedReceipt=New-TaskRouteReceipt $liveBinding $actualRoute $actualRole
         if((ConvertTo-Json -InputObject $invocation.route -Compress) -cne (ConvertTo-Json -InputObject $expectedReceipt -Compress)){throw 'Selected route receipt changed before native launch.'}
-        if($invocation.PSObject.Properties['localCheckpoint']){
-            $saved=$invocation.localCheckpoint
-            $currentCheckpoint=New-GuardedLocalTaskCheckpoint $Tree $Config $Authorization $saved.base $saved.goalHash $saved.role $saved.blocker
-            if(!$currentCheckpoint -or (ConvertTo-Json -InputObject $saved -Compress) -cne (ConvertTo-Json -InputObject $currentCheckpoint -Compress)){throw 'Guarded local source checkpoint changed after capacity acquisition.'}
-        }
+
         $liveIssue=Invoke-Checked gh @('api',"repos/$repo/issues/$n")|ConvertFrom-Json
         $goal=Get-DispatcherGoalHash $liveIssue
         if(!$goal -or $goal -cne (Get-DispatcherGoalHash $issue) -or $liveIssue.state -cne 'open'){throw 'Issue goal or state changed.'}
@@ -291,6 +287,42 @@ function Assert-ScopedTaskNativeStart([string]$Tree,$Config,$Authorization) {
                 !$livePR.headRefName -or !$livePR.baseRefName -or
                 (Get-LiveBranchCommit $repo $livePR.headRefName) -cne $task.eligibility.head -or
                 (Get-LiveBranchCommit $repo $livePR.baseRefName) -cne $task.eligibility.base){throw 'Exact live candidate or blocker changed.'}
+        }
+        else{
+            # A saved local checkpoint describes the source we inspected, not
+            # current remote truth. Reobserve both the owner's base selection
+            # and exact named ref only after model capacity was acquired.
+            $liveBaseName=if($liveCfg.baseBranch){$liveCfg.baseBranch}else{Invoke-Checked gh @('repo','view',$repo,'--json','defaultBranchRef','--jq','.defaultBranchRef.name')}
+            if(!$liveBaseName -or $liveBaseName -cne $base){throw 'Configured base branch changed after local task admission.'}
+            $liveBase=Get-LiveBranchCommit $repo $liveBaseName
+            $saved=if($invocation.PSObject.Properties['localCheckpoint']){$invocation.localCheckpoint}
+            $priorCheckpoint=Get-Variable -Name localTaskCheckpoint -ValueOnly -ErrorAction SilentlyContinue
+            $expectedBase=if($saved){$saved.base}elseif($priorCheckpoint){$priorCheckpoint.base}elseif($kind -ceq 'triage'){Get-Variable -Name repairBase -ValueOnly -ErrorAction SilentlyContinue}else{Get-Variable -Name baseSha -ValueOnly -ErrorAction SilentlyContinue}
+            if($expectedBase -cnotmatch '\A[a-f0-9]{40}\z' -or $liveBase -cne $expectedBase){throw 'Exact live no-PR base changed after capacity acquisition.'}
+            $role=if($saved){$saved.role}elseif($priorCheckpoint){$priorCheckpoint.role}elseif($kind -cin 'repair','repair-recover'){'repair'}elseif($kind -ceq 'triage'){'triage'}else{'implementation'}
+            $liveBlocker='none'
+            if($role -ceq 'repair'){
+                $freshRepair=Read-HybridRecord 'error-repair'
+                $expectedRepair=Get-Variable -Name repairAdmissionIdentity -ValueOnly -ErrorAction SilentlyContinue
+                if(!$expectedRepair -or !$freshRepair -or $freshRepair.id -isnot [string] -or
+                    $freshRepair.state -cne 'claimed' -or $freshRepair.base -cne $liveBase -or
+                    (Get-RepairAdmissionIdentity $freshRepair) -cne $expectedRepair -or
+                    (Get-LocalErrorRepairDisposition $freshRepair $repo $n $null -Resume) -cne 'current'){throw 'No-PR local repair blocker is unavailable or changed.'}
+                $liveBlocker=$freshRepair.id
+            }elseif($role -ceq 'triage'){
+                $previous=@($ledgerNow.tasks|Where-Object {
+                    $_.id -cne $task.task -and $_.status -cin 'failed','technical-blocked' -and
+                    (!$_.PSObject.Properties['eligibility'] -or $_.eligibility.role -cne 'triage') -and $_.phase -eq 'implementation'
+                }|Sort-Object lastEvent -Descending|Select-Object -First 1)
+                if(!$previous.Count){throw 'No-PR triage blocker is unavailable.'}
+                $liveBlocker=Get-TaskRoutingHash "$($previous[0].id)|$($previous[0].lastEvent)"
+            }
+            $expectedBlocker=if($saved){$saved.blocker}elseif($priorCheckpoint){$priorCheckpoint.blocker}else{$liveBlocker}
+            if($liveBlocker -cne $expectedBlocker){throw 'Exact no-PR blocker changed after capacity acquisition.'}
+            if($saved){
+                $currentCheckpoint=New-GuardedLocalTaskCheckpoint $Tree $Config $Authorization $liveBase $goal $role $liveBlocker
+                if(!$currentCheckpoint -or (ConvertTo-Json -InputObject $saved -Compress) -cne (ConvertTo-Json -InputObject $currentCheckpoint -Compress)){throw 'Guarded local source checkpoint changed after capacity acquisition.'}
+            }
         }
     }catch{
         $failure=New-ModelRouteDeferralError 'task-scope-changed'
