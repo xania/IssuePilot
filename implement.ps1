@@ -17,6 +17,7 @@ param(
 $null = Read-CodingStandards
 $ConfigPath = (Resolve-Path -LiteralPath $ConfigPath -ErrorAction Stop).Path
 . "$PSScriptRoot/common.ps1"
+Initialize-DispatcherLockDirectory
 . "$PSScriptRoot/verification.ps1"
 . "$PSScriptRoot/review-followups.ps1"
 . "$PSScriptRoot/issue-execution.ps1"

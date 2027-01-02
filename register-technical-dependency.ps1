@@ -13,6 +13,7 @@ param(
 # not a model command and does not start an agent, update labels or release work.
 $ConfigPath=(Resolve-Path -LiteralPath $ConfigPath -ErrorAction Stop).Path
 . "$PSScriptRoot/common.ps1"
+Initialize-DispatcherLockDirectory
 . "$PSScriptRoot/issue-execution.ps1"
 . "$PSScriptRoot/issue-execution-dispatch.ps1"
 if(!$cfg.PSObject.Properties['executionStatePilot'] -or $cfg.executionStatePilot -isnot [bool] -or !$cfg.executionStatePilot){throw 'Filesystem execution ledger must be enabled.'}

@@ -351,6 +351,11 @@ The source bundle, live default ref, all enrolled tool byte identities, exact ca
 
 The configuration remains disabled until separately enrolled and independently verified against the actual strict sandbox. No production deployment, source mutation or arbitrary verifier is authorized by this change.
 
+### Owner-only canonical ServiceHub qualification
+
+Before enrolling the canonical verifier, run `qualify-canonical-servicehub.ps1` only from the clean installed current IssuePilot default branch. Supply the immutable saved ServiceHub reference checkout (`-Reference`), exact `-Head` and `-Base`, and the intended absolute `-ProviderRoot`, `-ShellExecutable`, `-GitExecutable`, `-DotnetExecutable`, and `-SdkRoot`. The existing pinned verification configuration supplies the same required CI check and app identity; the proposed canonical enrollment lives only in memory. No alternate configuration path, arbitrary script, or model is accepted.
+
+The operator creates a new private owner-controlled run under `IssuePilot-qualifications` in the Windows user profile, prints its cancellation marker path, creates a non-hardlinked isolated Git clone and guarded detached worktree, and proves the candidate cannot write its operator run directory, then runs the same canonical verifier with the original strict MXC proof and cancellation behavior. Create the printed `cancel` file to stop. It retains only isolated run artifacts and emits a bounded qualification summary, never a persisted verification receipt or merge authorization. Do not enroll the provider until this qualification succeeds; normal exact CI, review, provenance and merge gates still apply.
 ### Acceptance-first independent review
 
 For an issue with an explicit Markdown **Acceptance criteria** (or **Acceptatiecriteria**) heading and up to six single-line list items, the existing private implementation handover can include a compact `acceptance` array. The dispatcher assigns AC1, AC2, etc. from the issue, accepts one bounded factual claim per criterion, binds each changed source/test path to its exact candidate blob, and stores the map in the existing implementation phase handover. A missing, malformed, unsafe, incomplete, stale or foreign map falls back to normal independent review. Oversized or unstructured criteria lists also use normal review rather than silently omitting requirements.
