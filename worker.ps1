@@ -425,7 +425,7 @@ Follow with a concise public Markdown review including evidence, file locations 
             $phaseGoal=Get-KnowledgeHash "$($issue.title)|$($issue.body)"
             $phasePaths=@((Invoke-GuardedCheckoutGit $local @('diff','--name-only',"$mergeBase..$sha")) -split '\r?\n'|Where-Object {$_})
             $phaseResolve={param($path) Get-PhaseBlob $worktree $sha $path}
-            $reviewPhaseTrial=New-PhaseKnowledgeTrial $phaseRoot $cfg $repo $n $sha $reviewBase 'review' $phaseGoal $phasePaths $runDir $phaseResolve $pr.number -RecordOnlyWhenOff
+            $reviewPhaseTrial=New-PhaseKnowledgeTrial $phaseRoot $cfg $repo $n $sha $reviewBase 'review' $phaseGoal $phasePaths $runDir $phaseResolve $pr.number -RecordOnlyWhenOff -IssueBody $issue.body -ObservedVerification $checks.State
             $reviewPrompt=New-PhaseKnowledgePrompt $text $reviewPhaseTrial
         $text=$reviewPrompt.prompt
         $reviewPromptEvidence=$reviewPrompt.evidence
@@ -704,7 +704,7 @@ try {
                 $planningHistory=Read-PhaseCorrectionHistory $phaseRoot $repo $n $initialRefs.Head $baseSha $phaseGoal $phasePull $verifiedCorrection $initialRefs.Pull
             }
             Save-PhaseHandover $phaseRoot $repo $n $implementationStartHead $baseSha 'planning' $phaseGoal $phasePaths @() $phasePull 'planned' $priorFindings -ReviewHistory $planningHistory
-            $implementationPhaseTrial=New-PhaseKnowledgeTrial $phaseRoot $cfg $repo $n $implementationStartHead $baseSha 'implementation' $phaseGoal $phasePaths $runDir $phaseResolve $phasePull -RecordOnlyWhenOff
+            $implementationPhaseTrial=New-PhaseKnowledgeTrial $phaseRoot $cfg $repo $n $implementationStartHead $baseSha 'implementation' $phaseGoal $phasePaths $runDir $phaseResolve $phasePull -RecordOnlyWhenOff -IssueBody $issue.body
         } catch {Write-Warning 'Optional phase knowledge unavailable; ordinary implementation continues.'}
         . "$PSScriptRoot/implementation.ps1"
         $implementationResultHead=Invoke-GuardedCheckoutGit $worktree @('rev-parse','HEAD')
@@ -785,7 +785,7 @@ try {
             throw (New-ImplementationIntegrationError $_.Exception.Message)
         }
         # Advisory telemetry is not a publication or verification gate.
-        $phaseObservations=@();$phaseFindings=@();$phaseSummary=$null
+        $phaseObservations=@();$phaseFindings=@();$phaseSummary=$null;$phaseAcceptance=@()
         if($implementationPhaseTrial){
             try {
                 $implementationPhaseTrial.deliveryConfirmed=$true
@@ -798,6 +798,7 @@ try {
                 Save-PhaseObservations $phaseRoot $phaseOutput.records
                 if($implementationResultHead -ceq $verifiedHead -and $implementationPhaseTrial.base -ceq $baseSha){
                     $phaseObservations=@($phaseOutput.records);$phaseFindings=@($phaseOutput.findings);$phaseSummary=$phaseOutput.summary
+                    $phaseAcceptance=@(ConvertTo-PhaseAcceptanceEvidence $phaseOutput.acceptance $implementationPhaseTrial.acceptanceCriteria @($diff -split '\r?\n'|Where-Object {$_}) $phaseResolve)
                 }
             } catch {Write-Warning 'Optional implementation telemetry could not be persisted.'}
         }
@@ -849,7 +850,7 @@ try {
         if($implementationPhaseTrial -and $pr){
             try {
                 $phaseVerification=if($verificationPolicy -and (Test-RepositoryVerificationRecord $verification $verificationPolicy $verifiedHead $baseSha)){$verification.status}else{'clean-candidate'}
-                Save-PhaseHandover $phaseRoot $repo $n $verifiedHead $baseSha 'implementation' $phaseGoal @($diff -split '\r?\n'|Where-Object {$_}) $phaseObservations $pr.number 'published' $phaseFindings $phaseSummary $phaseVerification -ReviewHistory $implementationPhaseTrial.priorReviewHistory
+                Save-PhaseHandover $phaseRoot $repo $n $verifiedHead $baseSha 'implementation' $phaseGoal @($diff -split '\r?\n'|Where-Object {$_}) $phaseObservations $pr.number 'published' $phaseFindings $phaseSummary $phaseVerification -ReviewHistory $implementationPhaseTrial.priorReviewHistory -Acceptance $phaseAcceptance
             } catch {Write-Warning 'Optional implementation handover could not be persisted; fresh review still required.'}
         }
         if($script:latestImplementationReceipt -and $pr -and $implementationResultHead -ceq $verifiedHead -and $script:latestImplementationReceipt.trial.base -ceq $baseSha){
