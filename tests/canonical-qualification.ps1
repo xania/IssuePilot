@@ -43,6 +43,41 @@ try{
     . "$PSScriptRoot/../verification.ps1"
     . "$PSScriptRoot/../cancellation.ps1"
     . "$PSScriptRoot/../canonical-qualification.ps1"
+    # Exercise the exact production ACL predicate using Windows security
+    # descriptors without writing another owner's SID onto any filesystem.
+    $owner=[Security.Principal.WindowsIdentity]::GetCurrent().User
+    $descriptor=[Security.AccessControl.DirectorySecurity]::new()
+    $descriptor.SetOwner($owner);$descriptor.SetAccessRuleProtection($true,$false)
+    $descriptor.AddAccessRule([Security.AccessControl.FileSystemAccessRule]::new($owner,'FullControl','Allow'))
+    Assert-CanonicalQualificationAcl $descriptor $owner.Value
+    foreach($trustedSid in 'S-1-5-18','S-1-5-32-544'){
+        $descriptor.SetOwner([Security.Principal.SecurityIdentifier]::new($trustedSid))
+        Assert-CanonicalQualificationAcl $descriptor $owner.Value -TrustedAncestor
+        Assert-Rejected {Assert-CanonicalQualificationAcl $descriptor $owner.Value} 'Qualification directory is not owner-controlled.'
+    }
+    $untrusted=[Security.Principal.SecurityIdentifier]::new('S-1-5-21-0-0-0-65534')
+    $descriptor.SetOwner($untrusted)
+    Assert-Rejected {Assert-CanonicalQualificationAcl $descriptor $owner.Value -TrustedAncestor} 'Qualification ancestor has untrusted owner.'
+    $descriptor.SetOwner($owner)
+    $descriptor.AddAccessRule([Security.AccessControl.FileSystemAccessRule]::new($untrusted,'Write','Allow'))
+    Assert-Rejected {Assert-CanonicalQualificationAcl $descriptor $owner.Value -TrustedAncestor} 'Qualification directory has untrusted write access.'
+    Assert-Rejected {Assert-CanonicalQualificationAcl $descriptor $owner.Value} 'Qualification directory has untrusted write access.'
+    if(!$env:CODEX_WINDOWS_SANDBOX_PACKAGE_FAMILY){
+        # Real disposable directory with untrusted/unmapped SID (no credentials
+        # or sensitive data, no effective grant to any known principal).
+        $bad=Join-Path $fixture 'untrusted-write'
+        [IO.FileSystemAclExtensions]::Create([IO.DirectoryInfo]::new($bad),$descriptor)
+        Assert-Rejected {New-CanonicalQualificationRun (Join-Path $bad 'qualification') @()} 'Qualification directory has untrusted write access.'
+        if(Test-Path -LiteralPath (Join-Path $bad 'qualification')){throw 'Untrusted ancestor allocated qualification state.'}
+        # Ordinary default owner/inherited ACL is not acceptable for a
+        # pre-existing qualification root, even under a trusted ancestor.
+        $inherited=Join-Path $fixture 'inherited-root'
+        $null=New-Item -ItemType Directory -Path $inherited
+        $rejection=$null
+        try{New-CanonicalQualificationRun $inherited @()|Out-Null}catch{$rejection=$_.Exception.Message}
+        if($rejection -cnotin 'Qualification directory is not owner-controlled.','Qualification directory inherits access rules.' -or @(Get-ChildItem -LiteralPath $inherited -Force).Count){throw 'Existing inherited/default-owner root was not safely rejected.'}
+        Write-Host 'Fixture: actual untrusted-write and inherited/default-owner directories rejected.'
+    }
     # Normal entrypoints still explicitly initialize the same lock directory.
     # The common library itself does not create the live state on qualification.
     foreach($name in 'implement.ps1','worker.ps1','register-technical-dependency.ps1'){
@@ -57,27 +92,14 @@ try{
     if(!(Test-Path -LiteralPath $locks -PathType Container)){throw 'Normal dispatcher lock directory was not created.'}
     $parent=Join-Path $fixture 'qualification'
     try{
-        if($env:CODEX_WINDOWS_SANDBOX_PACKAGE_FAMILY){
-            $context=New-CanonicalQualificationRun $parent @($locks)
-            $other=New-CanonicalQualificationRun $parent @($locks)
-        }else{
-            # Scope the creation adapter to these two allocator calls only.
-            # The production allocator still performs its actual unmodified
-            # owner/reparse/write-access checks on every on-disk directory.
-            $contexts=@(& {
-                function New-Item {
-                    [CmdletBinding()]
-                    param([ValidateSet('Directory')][string]$ItemType,[string]$Path)
-                    New-OwnerControlledQualificationFixtureDirectory $Path
-                }
-                New-CanonicalQualificationRun $parent @($locks)
-                New-CanonicalQualificationRun $parent @($locks)
-            })
-            if($contexts.Count -ne 2){throw 'Expected two real qualification runs.'}
-            $context=$contexts[0];$other=$contexts[1]
-            foreach($path in @($parent,$context.run,$context.state,$context.root,$context.locks,$other.run,$other.state,$other.root,$other.locks)){
-                $null=Assert-CanonicalQualificationDirectory $path
-            }
+        # Exercise the real production allocator, including atomic creation of
+        # all owner-only directories; no New-Item creation adapter.
+        $context=New-CanonicalQualificationRun $parent @($locks)
+        $other=New-CanonicalQualificationRun $parent @($locks)
+        foreach($path in @($parent,$context.run,$context.state,$context.root,$context.locks,$other.run,$other.state,$other.root,$other.locks)){
+            $null=Assert-CanonicalQualificationDirectory $path
+            $actual=Get-Acl -LiteralPath $path
+            if(@($actual.GetAccessRules($true,$true,[Security.Principal.SecurityIdentifier])|Where-Object {$_.AccessControlType -eq 'Allow' -and $_.IdentityReference.Value -cne ([Security.Principal.WindowsIdentity]::GetCurrent().User.Value)}).Count){throw 'Production directory grants access beyond its owner.'}
         }
     }catch{
         # MXC itself adds write ACEs for its restricted identities to temporary
