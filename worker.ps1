@@ -460,7 +460,7 @@ For HUMAN_REVIEW, include OWNER_DECISION: followed by one concrete question endi
         try{
             $phaseRoot=Join-Path (Split-Path $locks -Parent) 'knowledge-v1'
             $phaseGoal=Get-KnowledgeHash "$($issue.title)|$($issue.body)"
-            $phasePaths=@((Invoke-GuardedCheckoutGit $local @('diff','--name-only',"$mergeBase..$sha")) -split '\r?\n'|Where-Object {$_})
+            $phasePaths=@((Invoke-GuardedCheckoutGit $local @('diff','--no-renames','--name-only',"$mergeBase..$sha")) -split '\r?\n'|Where-Object {$_})
             $phaseResolve={param($path) Get-PhaseBlob $worktree $sha $path}
             $reviewPhaseTrial=New-PhaseKnowledgeTrial $phaseRoot $cfg $repo $n $sha $reviewBase 'review' $phaseGoal $phasePaths $runDir $phaseResolve $pr.number -RecordOnlyWhenOff -IssueBody $issue.body -ObservedVerification $checks.State
             $reviewPrompt=New-PhaseKnowledgePrompt $text $reviewPhaseTrial
@@ -756,7 +756,11 @@ try {
             $planningHistory=if($priorReview -and $priorReview.PSObject.Properties['reviewHistory']){$priorReview.reviewHistory}
             if(!$planningHistory -and $phasePull -gt 0 -and (Get-Variable -Name handoffsVerified -ValueOnly -ErrorAction SilentlyContinue)){
                 $verifiedCorrection=Get-LocalCorrectionHandoff
-                $planningHistory=Read-PhaseCorrectionHistory $phaseRoot $repo $n $initialRefs.Head $baseSha $phaseGoal $phasePull $verifiedCorrection $initialRefs.Pull
+                $correctionReceipt=Read-PhaseCorrectionReceipt $phaseRoot $repo $n $initialRefs.Head $baseSha $phaseGoal $phasePull $verifiedCorrection $initialRefs.Pull
+                if($correctionReceipt){
+                    if($correctionReceipt.PSObject.Properties['reviewHistory']){$planningHistory=$correctionReceipt.reviewHistory}
+                    if(!$priorFindings.Count){$priorFindings=@(Restore-PhaseOpenFindings $repo $implementationStartHead $correctionReceipt.findings $phaseResolve)}
+                }
             }
             Save-PhaseHandover $phaseRoot $repo $n $implementationStartHead $baseSha 'planning' $phaseGoal $phasePaths @() $phasePull 'planned' $priorFindings -ReviewHistory $planningHistory
             $implementationPhaseTrial=New-PhaseKnowledgeTrial $phaseRoot $cfg $repo $n $implementationStartHead $baseSha 'implementation' $phaseGoal $phasePaths $runDir $phaseResolve $phasePull -RecordOnlyWhenOff -IssueBody $issue.body
@@ -914,6 +918,10 @@ try {
         if($implementationPhaseTrial -and $pr){
             try {
                 $phaseVerification=if($verificationPolicy -and (Test-RepositoryVerificationRecord $verification $verificationPolicy $verifiedHead $baseSha)){$verification.status}else{'clean-candidate'}
+                if(!$phaseFindings.Count -and $implementationPhaseTrial.priorFindings.Count){
+                    $finalResolve={param($path) Get-PhaseBlob $worktree $verifiedHead $path}
+                    $phaseFindings=@(Restore-PhaseOpenFindings $repo $verifiedHead $implementationPhaseTrial.priorFindings $finalResolve)
+                }
                 Save-PhaseHandover $phaseRoot $repo $n $verifiedHead $baseSha 'implementation' $phaseGoal @($diff -split '\r?\n'|Where-Object {$_}) $phaseObservations $pr.number 'published' $phaseFindings $phaseSummary $phaseVerification -ReviewHistory $implementationPhaseTrial.priorReviewHistory -Acceptance $phaseAcceptance
             } catch {Write-Warning 'Optional implementation handover could not be persisted; fresh review still required.'}
         }

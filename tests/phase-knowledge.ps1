@@ -464,6 +464,15 @@ try {
     if(Read-PhaseCorrectionHistory $root $repo $repeatIssue $advancedHead $advancedBase $goal 103 $localCorrection $verifiedPR){throw 'Unpublished head accepted as original review'}
     $tampered=$localCorrection.PSObject.Copy();$tampered.text='Different text.'
     if(Read-PhaseCorrectionHistory $root $repo $repeatIssue $head $advancedBase $goal 103 $tampered $verifiedPR){throw 'Tampered local correction accepted'}
+    $verifiedCorrectionReceipt=Read-PhaseCorrectionReceipt $root $repo $repeatIssue $head $advancedBase $goal 103 $localCorrection $verifiedPR
+    if(!$verifiedCorrectionReceipt -or $verifiedCorrectionReceipt.head -cne $head){throw 'Exact correction receipt lost'}
+    if(Read-PhaseCorrectionReceipt $root $repo $repeatIssue $head $advancedBase $goal 103 $tampered $verifiedPR){throw 'Tampered correction receipt accepted'}
+    $newBlob='d'*40
+    $reopened=@(Restore-PhaseOpenFindings $repo $advancedHead $verifiedCorrectionReceipt.findings {param($path) $newBlob})
+    if($reopened.Count -ne 5 -or @($reopened|Where-Object {$_.head -cne $advancedHead -or $_.blob -cne $newBlob -or $_.state -cne 'open'}).Count){throw 'Old findings were not explicitly rebound as open'}
+    $closed=$verifiedCorrectionReceipt.findings[0].PSObject.Copy();$closed.state='verified-closed'
+    if(@(Restore-PhaseOpenFindings $repo $advancedHead @($closed) {param($path) $newBlob}).Count){throw 'Previously closed finding carried unnecessarily'}
+    if(@(Restore-PhaseOpenFindings $repo $advancedHead $verifiedCorrectionReceipt.findings {param($path) throw 'Missing path'}).Count){throw 'Invalid blob evidence carried'}
     if(Read-PhaseCorrectionHistory $root $repo $repeatIssue $head $advancedBase $goal 103 $localCorrection ([pscustomobject]@{number=103;headRefOid=$head;baseRefOid=$advancedBase})){throw 'Stale local correction accepted'}
     Save-PhaseHandover $root $repo $repeatIssue $advancedHead $advancedBase 'planning' $goal $paths @() 103 'planned' -ReviewHistory $historyFromLocal
     $advancedTrial=New-PhaseKnowledgeTrial $root $config $repo $repeatIssue $advancedHead $advancedBase 'implementation' $goal $paths 'advanced-base-correction' $resolve 103

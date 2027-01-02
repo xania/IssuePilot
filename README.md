@@ -390,6 +390,12 @@ New NU1900 warning issues published from a validated exact-head/base canonical S
 
 The current repository-owned version 2 warning envelope intentionally strips source-specific details. Automatic recovery cannot be soundly scheduled from that envelope alone: a successful hosted check, a generic NU1900 label or a successful network request does not prove that the original audit warning disappeared. A future source-specific diagnostic protocol must provide bounded complete audit evidence with the advisory source identity and same-environment probe, then a fresh strict audited restore bound to the relevant candidate/location before release. Until that evidence is available the diagnostic issue remains unresolved, without automatic paid work or a human approval inferred.
 
+### Deterministic evidence-first review fallback
+
+The ordinary independent review receives the dispatcher-observed exact head/base, a bounded complete changed-path list (never a silently truncated list), and its observed exact-head CI state, even when the optional implementation handover is missing or malformed. An explicit Acceptance, Acceptance criteria, Acceptatiecriteria or Acceptatie criteria heading can supply a complete bounded flat list. Ambiguous, duplicated, nested, overlong and unstructured lists use the full specification instead. Fenced examples are not acceptance headings. If validated model claims are absent, the criteria are navigation only, not proof; the full issue and mandatory independent diff, tests, security and coding rules remain authoritative.
+
+An authenticated exact correction handoff may carry unresolved findings into the current candidate as OPEN advisory findings after resolving their current blobs. Missing/moved evidence is not treated as closed. The implementation's missing private marker is not a reason to discard already verified finding identity or to call an extra model just to generate a brief. Existing approval reuse and all verification/merge gates are unchanged. This does not authorize reviewing only a delta: a future narrow re-review would additionally need an authenticated prior reviewed snapshot, exact old-to-new delta and current base/goal identity, complete nonoverflowed outstanding findings, fresh relevant independent test evidence, and a safe full-review fallback for substantive or security-sensitive changes.
+
 ### Deterministic CI-failure handover
 
 On a confirmed exact-head CI failure, retain independent code approval and
