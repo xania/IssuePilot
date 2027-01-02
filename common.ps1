@@ -1,5 +1,6 @@
 . "$PSScriptRoot/native.ps1"
 . "$PSScriptRoot/handoff.ps1"
+. "$PSScriptRoot/capacity-lease.ps1"
 function Get-ConfiguredWindowsSandbox($Config) {
     if (!$Config.PSObject.Properties['windowsSandbox'] -or $null -eq $Config.windowsSandbox) { return '' }
     if ($Config.windowsSandbox -isnot [string] -or $Config.windowsSandbox -cnotin 'mxc','elevated') {
@@ -328,7 +329,7 @@ function Get-WorkflowPool([string]$Kind) {
 function Get-GlobalWorkflowCapacity([string]$Pool,[int]$MaxAgents,[string]$LockDirectory) {
     # Observation only; the worker atomically holds one shared slot across phases.
     if($Pool -ne 'agent' -or $MaxAgents -notin 1..5){return 0}
-    return @(1..$MaxAgents | Where-Object {!(Test-IssueClaimed "ai-agent-$_" $LockDirectory)}).Count
+    return @(1..$MaxAgents | Where-Object {!(Test-IssueClaimed "ai-agent-$_" $LockDirectory) -and !(Test-ModelLeaseActive (Join-Path $LockDirectory "ai-agent-$_.lease.json"))}).Count
 }
 function Get-GlobalWorkflowDeferral([string]$Kind,[int]$MaxAgents,[string]$LockDirectory) {
     $pool=Get-WorkflowPool $Kind
@@ -338,7 +339,18 @@ function Get-AvailableWorkflowSlot([string]$Kind,[int]$MaxAgents) {
     if(!(Get-WorkflowPool $Kind) -or $MaxAgents -notin 1..5){return}
     foreach($slot in 1..$MaxAgents){
         $handle=Enter-Lock "ai-agent-$slot"
-        if($handle){return $handle}
+        if($handle){
+            $lease=[IO.Path]::ChangeExtension($handle.Name,'lease.json')
+            $guard=Enter-ModelLeaseLock $lease
+            if(!$guard){$handle.Dispose();continue}
+            try{
+                if(Test-ModelLeaseActive $lease){$handle.Dispose();continue}
+                # Revoke a reservation before releasing launch lock: even a
+                # delayed old wrapper cannot start using the abandoned nonce.
+                if(Test-Path -LiteralPath $lease){Remove-Item -LiteralPath $lease -ErrorAction Stop}
+                return $handle
+            }catch{$handle.Dispose();throw}finally{$guard.Dispose()}
+        }
     }
 }
 function Enter-Lock($Key) {

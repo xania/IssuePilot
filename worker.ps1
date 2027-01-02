@@ -168,6 +168,10 @@ function Start-AuthorizedAgentProcess($Info,[string]$Tree,$Config,$Authorization
             Assert-NestedCheckoutIdentities $Tree $Authorization
         } catch {throw (New-SelfMaintenanceIsolationError)}
     }
+    $modelLease=New-ModelLease $workflowSlot $key $selectedProvider
+    $requestData=Get-Content -LiteralPath $request -Raw|ConvertFrom-Json
+    $requestData|Add-Member NotePropertyName modelLease $modelLease
+    $requestData|ConvertTo-Json -Depth 6|Set-Content -LiteralPath $request
     return [Diagnostics.Process]::Start($Info)
 }
 function Write-IssueAgentHeartbeat([string]$Path,$Identity) {
@@ -205,6 +209,10 @@ function Invoke-CodexProcess($Settings,$PromptText,$Sandbox,$OutputFile,$Authori
             while (!$localGate) {
                 Test-Cancellation
                 $localGate = Enter-Lock 'ollama-agent'
+                if ($localGate -and (Test-ModelLeaseBlocked $locks '' -Local -Except ([IO.Path]::ChangeExtension($workflowSlot.Name,'lease.json')))) {
+                    $localGate.Dispose();$localGate=$null
+                    Set-RunStage 'waiting for prior local model termination proof'
+                }
                 if (!$localGate) { Start-Sleep -Milliseconds 250 }
             }
             Test-Cancellation
@@ -494,6 +502,12 @@ Follow with a concise public Markdown review including evidence, file locations 
 
 $issueLock = Enter-Lock $key
 if (!$issueLock) { Write-Host "$repo#$n is already active."; return }
+if(Test-ModelLeaseBlocked $locks $key){
+    $issueLock.Dispose()
+    Write-Host "$repo#$n deferred: prior model process liveness not resolved."
+    Set-Content -LiteralPath (Join-Path $runDir 'pipeline-next') 'rescan'
+    return
+}
 try {
     Test-Cancellation
     if($executionTask){

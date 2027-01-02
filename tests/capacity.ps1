@@ -1,4 +1,5 @@
 $ErrorActionPreference='Stop'
+. (Join-Path $PSScriptRoot '../capacity-lease.ps1')
 $worker=Join-Path $PSScriptRoot '../common.ps1'
 $t=$null;$e=$null
 $ast=[System.Management.Automation.Language.Parser]::ParseFile($worker,[ref]$t,[ref]$e)
@@ -36,8 +37,9 @@ try {
     try {
         foreach($kind in 'implement','repair','merge-conflict','review','triage'){
             $ready=Join-Path $locks "$kind.ready"
-            $jobs+=Start-Job -ArgumentList ($defs -join [Environment]::NewLine),$locks,$kind,$ready -ScriptBlock {
-                param($def,$locks,$kind,$ready)
+            $jobs+=Start-Job -ArgumentList ($defs -join [Environment]::NewLine),$locks,$kind,$ready,(Join-Path $PSScriptRoot '../capacity-lease.ps1') -ScriptBlock {
+                param($def,$locks,$kind,$ready,$leaseHelper)
+                . $leaseHelper
                 . ([scriptblock]::Create($def))
                 $slot=Get-AvailableWorkflowSlot $kind 5
                 if(!$slot){throw "Could not claim $kind"}
@@ -76,6 +78,76 @@ try {
         $jobs|Stop-Job;$jobs|Remove-Job -Force
     }
     if($IsWindows){
+        # Real wrapper + native PowerShell shim + its grandchild. No model
+        # or network; kill only the exact fixture wrapper we started.
+        $shim=Join-Path $locks 'shim.ps1'
+        $ready=Join-Path $locks 'native.ready'
+        $grand=Join-Path $locks 'grand.ps1'
+        'Start-Sleep -Seconds 90'|Set-Content -LiteralPath $grand
+        @"
+param(`$Ready,`$Grand)
+`$proc=Start-Process -FilePath (Get-Process -Id `$PID).Path -ArgumentList ('-NoProfile -File "'+`$Grand+'"') -WindowStyle Hidden -PassThru
+@{pid=`$proc.Id;started=`$proc.StartTime.ToUniversalTime().Ticks}|ConvertTo-Json|Set-Content -LiteralPath `$Ready
+`$proc.WaitForExit()
+"@|Set-Content -LiteralPath $shim
+        $wrapper=Join-Path $PSScriptRoot '../agent.ps1'
+        $slot=Get-AvailableWorkflowSlot 'implement' 1
+        if(!$slot){throw 'Fixture capacity unavailable'}
+        $modelLease=New-ModelLease $slot 'fixture!project!55' 'Ollama'
+        $request=Join-Path $locks 'native-request.json'
+        @{executable=$shim;arguments=@($ready,$grand);prompt='fixture';modelLease=$modelLease}|ConvertTo-Json -Depth 5|Set-Content -LiteralPath $request
+        $hostExe=(Get-Process -Id $PID).Path
+        $child=Start-Process -FilePath $hostExe -ArgumentList ('-NoProfile -File "'+$wrapper+'" "'+$request+'"') -WindowStyle Hidden -PassThru
+        try{
+            $deadline=[datetime]::UtcNow.AddSeconds(20)
+            while(!(Test-Path -LiteralPath $ready)){
+                if($child.HasExited -or [datetime]::UtcNow -gt $deadline){throw 'Contained wrapper did not launch the fixture shim'}
+                Start-Sleep -Milliseconds 100
+            }
+            $grandIdentity=Get-Content -LiteralPath $ready -Raw|ConvertFrom-Json
+            $slot.Dispose();$slot=$null
+            if((Get-AvailableWorkflowSlot 'review' 1) -or !(Test-ModelLeaseBlocked $locks 'fixture!project!55') -or !(Test-ModelLeaseBlocked $locks '' -Local)){throw 'Orphan model released shared, issue or local capacity'}
+            $child.Kill() # intentionally not Kill(tree): test the kernel job itself
+            $child.WaitForExit()
+            $deadline=[datetime]::UtcNow.AddSeconds(15);$reclaimed=$null
+            while(!$reclaimed -and [datetime]::UtcNow -lt $deadline){
+                $reclaimed=Get-AvailableWorkflowSlot 'review' 1
+                if(!$reclaimed){Start-Sleep -Milliseconds 100}
+            }
+            if(!$reclaimed -or !(Test-ModelProcessGone $grandIdentity) -or (Test-ModelLeaseBlocked $locks 'fixture!project!55') -or (Test-ModelLeaseBlocked $locks '' -Local)){throw 'Kernel containment did not safely reclaim after native tree exited'}
+            $reclaimed.Dispose()
+            # Abandoned reservation before spawning: revoke and fence old nonce.
+            $slot=Get-AvailableWorkflowSlot 'implement' 1
+            $abandoned=New-ModelLease $slot 'fixture!project!55' 'Ollama'
+            $slot.Dispose();$slot=$null
+            if(Test-ModelLeaseBlocked $locks 'fixture!project!55'){throw 'Abandoned pre-launch reservation not recovered'}
+            $slot=Get-AvailableWorkflowSlot 'review' 1
+            $fresh=New-ModelLease $slot 'fixture!project!56' 'Codex'
+            if($fresh.nonce -ceq $abandoned.nonce){throw 'Abandoned launch nonce reused'}
+            if((Read-ModelLease $fresh.path).nonce -cne $fresh.nonce){throw 'New reservation not fenced'}
+            $late=Join-Path $locks 'late-request.json'
+            $lateMarker=Join-Path $locks 'late.ready'
+            @{executable=$shim;arguments=@($lateMarker,$grand);prompt='fixture';modelLease=$abandoned}|ConvertTo-Json -Depth 5|Set-Content -LiteralPath $late
+            $lateProcess=Start-Process -FilePath $hostExe -ArgumentList ('-NoProfile -File "'+$wrapper+'" "'+$late+'"') -WindowStyle Hidden -PassThru
+            try{
+                if(!$lateProcess.WaitForExit(20000)){throw 'Revoked wrapper did not exit'}
+                if($lateProcess.ExitCode -eq 0 -or (Test-Path -LiteralPath $lateMarker)){throw 'Old reservation launched native process after revocation'}
+            }finally{if(!$lateProcess.HasExited){$lateProcess.Kill();$lateProcess.WaitForExit()};$lateProcess.Dispose()}
+            # Ordinary successful native invocation publishes terminal receipt.
+            $normalShim=Join-Path $locks 'normal.ps1';'exit 0'|Set-Content -LiteralPath $normalShim
+            $normal=Join-Path $locks 'normal-request.json'
+            @{executable=$normalShim;arguments=@();prompt='fixture';modelLease=$fresh}|ConvertTo-Json -Depth 5|Set-Content -LiteralPath $normal
+            $normalProc=Start-Process -FilePath $hostExe -ArgumentList ('-NoProfile -File "'+$wrapper+'" "'+$normal+'"') -WindowStyle Hidden -PassThru
+            try{
+                if(!$normalProc.WaitForExit(20000) -or $normalProc.ExitCode -ne 0){throw 'Contained normal invocation failed'}
+                if((Read-ModelLease $fresh.path).state -cne 'terminal' -or (Test-ModelLeaseActive $fresh.path)){throw 'Normal terminal receipt did not free capacity'}
+            }finally{if(!$normalProc.HasExited){$normalProc.Kill();$normalProc.WaitForExit()};$normalProc.Dispose()}
+        }finally{
+            if($slot){$slot.Dispose()}
+            if(!$child.HasExited){$child.Kill();$child.WaitForExit()}
+            $child.Dispose()
+        }
+        'PASS: worker orphan retains shared/issue/local capacity, wrapper crash kills native descendant, abandoned launch revocable'
         $destination=Join-Path $locks 'atomic-state'
         $source=Join-Path $locks 'atomic-temp'
         $ready=Join-Path $locks 'reader-ready'

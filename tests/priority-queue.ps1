@@ -1,3 +1,4 @@
+. (Join-Path $PSScriptRoot '../capacity-lease.ps1')
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
 
