@@ -170,7 +170,7 @@ function Start-AuthorizedAgentProcess($Info,[string]$Tree,$Config,$Authorization
     }
     $modelLease=New-ModelLease $workflowSlot $key $selectedProvider
     $requestData=Get-Content -LiteralPath $request -Raw|ConvertFrom-Json
-    $requestData|Add-Member NotePropertyName modelLease $modelLease
+    $requestData|Add-Member -NotePropertyName modelLease -NotePropertyValue $modelLease
     $requestData|ConvertTo-Json -Depth 6|Set-Content -LiteralPath $request
     return [Diagnostics.Process]::Start($Info)
 }
