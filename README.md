@@ -290,3 +290,13 @@ Evidence is local-only in the existing trusted locks directory, keyed by exact c
     Get-RepositoryMeasurementReport "<trusted IssuePilot locks directory>" | ConvertTo-Json -Depth 5
 
 The independent reviewer receives bounded diagnostic evidence only for the exact reviewed scope. Advisory metrics do not create hard violations, escalation, automatic retries or blocked merges. Missing or broken providers report not-measured, never zero. Required CI, independent review and mandatory verification still apply.
+
+### Canonical default-branch provider source (resolver only)
+
+`canonical-provider-source.ps1` offers an additive, non-executing source resolver for a future explicitly enrolled repository-provider mode. Its inputs are a trusted repository identity, a fixed repository-relative PowerShell entrypoint, up to seven explicit helper paths, an exact guarded candidate head and an existing protected materialization root outside mutable checkouts and state. No repository-local manifest or candidate code selects these inputs.
+
+The resolver obtains the live default branch and exact commit from canonical GitHub, walks its Git trees, rejects non-ordinary or oversized blobs and verifies the Git object hash against the decoded raw bytes. SHA-256 is calculated automatically. It creates a fresh, read-only materialized bundle without reading or comparing any candidate verifier file, never runs a candidate copy, and never falls back to a previous bundle when network/default identity or bytes are unavailable. A PR may modify a provider for ordinary review/CI: its modified version stays untrusted until merged; trusted source is still the actual default branch. CRLF normalization in a working copy is not used to establish trusted executable bytes.
+
+`Assert-CanonicalProviderBundle` checks the live default ref, registered paths, expected content identities and absence of unexpected or linked files again. The protected root and in-memory bundle manifest must be owned by the dispatcher, inaccessible to agents for writing. Read-only attributes alone do not constitute an operating-system security boundary. Helpers must be explicit and loaded from the bundle, not from candidate paths; dynamic executable dependency resolution is not authorized by a source hash.
+
+Existing pinned adapter, strict fixture, sandbox, central security, review, provenance and CI policies **remain unchanged**. No production invocation, protected enrollment or automatic migration is added here. A subsequent independently reviewed integration must preserve pre/post-execution checks and existing sandbox authorization, and prove that all executable dependencies originate in the protected bundle. The resolver alone is not an independent verification receipt.
