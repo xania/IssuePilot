@@ -82,6 +82,7 @@ if($IsWindows){
 # Exercise the real dispatcher child-launcher in an isolated native process.
 # The executable is a harmless fixture, never Codex or a sandbox replacement.
 & {
+    . (Join-Path $PSScriptRoot '../sandbox-probe-policy.ps1')
     foreach($name in 'Read-BoundedSandboxOutput','Invoke-SandboxProbeProcess'){
         $definition=$ast.Find({param($node) $node -is [Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -eq $name},$true)
         . ([scriptblock]::Create($definition.Extent.Text.Replace('$PSScriptRoot','$dispatcherRoot')))
@@ -90,6 +91,7 @@ if($IsWindows){
     $null=New-Item -ItemType Directory $fixtureDir
     try{
         $shim=Join-Path $fixtureDir 'probe-fixture.ps1'
+        $candidateDir=(New-Item -ItemType Directory (Join-Path $fixtureDir 'candidate')).FullName
         $marker=Join-Path $fixtureDir 'invoked.txt'
         $markerLiteral="'"+$marker.Replace("'","''")+"'"
         @"
@@ -104,7 +106,7 @@ exit 0
         $dispatcherRoot=(Resolve-Path (Join-Path $PSScriptRoot '..')).Path
 
         $shell=(Get-Process -Id $PID).Path
-        $argsList=@('sandbox','--permission-profile',':read-only','--include-managed-config','-c','windows.sandbox="mxc"','-C',$fixtureDir,'--',$shell,'-NoProfile','-Command','Write-Output "ISSUEPILOT_SANDBOX_OK"')
+        $argsList=@('sandbox','--permission-profile',':read-only','--include-managed-config','-c','windows.sandbox="mxc"','-C',$candidateDir,'--',$shell,'-NoProfile','-Command','Write-Output "ISSUEPILOT_SANDBOX_OK"')
         $request=[pscustomobject]@{head='fixture-outer-request'}
         $script:callbackCount=0
         $result=Invoke-SandboxProbeProcess Codex $argsList -TimeoutSeconds 30 -MaxOutputCharacters 4096 -MaxDiagnosticCharacters 4096 -BeforeStart {
@@ -112,20 +114,64 @@ exit 0
             $script:callbackCount++
         }
         if($result.ExitCode -ne 0 -or $result.Output.Trim() -cne 'ISSUEPILOT_SANDBOX_OK' -or $script:callbackCount -ne 1 -or @(Get-Content -LiteralPath $marker).Count -ne 1){throw ('Real no-model probe transport or callback failed: '+$result.Output+' '+$result.Diagnostic)}
-        $invalid=@(,(@('exec')+$argsList[1..($argsList.Count-1)]),,(@($argsList[0..3])+@('--model','fixture')+@($argsList[4..($argsList.Count-1)])))
+        $invalid=@()
+        $invalid+=,(@('exec')+$argsList[1..($argsList.Count-1)])
+        $invalid+=,(@($argsList[0..3])+@('--model','fixture')+@($argsList[4..($argsList.Count-1)]))
         foreach($bad in $invalid){
-            $r=Invoke-SandboxProbeProcess Codex ([string[]]$bad) -TimeoutSeconds 30
-            if($r.ExitCode -eq 0 -or @(Get-Content -LiteralPath $marker).Count -ne 1){throw 'No-model path accepted model or untrusted override'}
+            $rejected=$false
+            try{$r=Invoke-SandboxProbeProcess Codex ([string[]]$bad) -TimeoutSeconds 30;$rejected=$r.ExitCode -ne 0}catch{$rejected=$true}
+            if(!$rejected -or @(Get-Content -LiteralPath $marker).Count -ne 1){throw 'No-model path accepted model or untrusted override'}
         }
         $modelRequest=Join-Path $fixtureDir 'model-without-lease.json'
         @{kind='sandbox-probe';executable=$shim;arguments=$argsList;prompt=''}|ConvertTo-Json -Depth 5|Set-Content -LiteralPath $modelRequest
         & $shell -NoProfile -File (Join-Path $dispatcherRoot 'agent.ps1') $modelRequest 2>&1|Out-Null
         if($LASTEXITCODE -eq 0 -or @(Get-Content -LiteralPath $marker).Count -ne 1){throw 'Agent wrapper bypassed model lease via probe kind'}
-        'PASS: actual native no-model wrapper, managed flags and callback request identity; model/no-lease and unsafe probe flags rejected'
+        # Child launch consumes only bound pipe bytes, never a reopened JSON path.
+        $hash=(Get-FileHash -LiteralPath $shim -Algorithm SHA256).Hash
+        $payload=@{kind='sandbox-probe';executable=$shim;executableHash=$hash;excludedRoots=@($candidateDir);arguments=$argsList;prompt=''}|ConvertTo-Json -Depth 5 -Compress
+        $digest=[Convert]::ToHexString([Security.Cryptography.SHA256]::HashData([Text.Encoding]::UTF8.GetBytes($payload)))
+        function Invoke-TamperedProbe($body,$expectedDigest,$exe,$exeHash){
+            $si=[Diagnostics.ProcessStartInfo]::new($shell)
+            $si.UseShellExecute=$false;$si.CreateNoWindow=$true
+            $si.RedirectStandardInput=$si.RedirectStandardOutput=$si.RedirectStandardError=$true
+            $si.StandardInputEncoding=[Text.UTF8Encoding]::new($false)
+            foreach($a in '-NoProfile','-File',(Join-Path $dispatcherRoot 'sandbox-probe.ps1'),$expectedDigest,$exe,$exeHash){$si.ArgumentList.Add($a)}
+            $proc=[Diagnostics.Process]::Start($si)
+            try{
+                $proc.StandardInput.Write($body);$proc.StandardInput.Close()
+                $out=$proc.StandardOutput.ReadToEndAsync();$err=$proc.StandardError.ReadToEndAsync()
+                if(!$proc.WaitForExit(15000)){throw 'Rejected probe did not exit'}
+                if(!$out.Wait(5000) -or !$err.Wait(5000)){throw 'Rejected probe output incomplete'}
+                return [pscustomobject]@{code=$proc.ExitCode;diagnostic=$err.Result}
+            }finally{if(!$proc.HasExited){$proc.Kill($true);$proc.WaitForExit()};$proc.Dispose()}
+        }
+        $tampered=Invoke-TamperedProbe ($payload+' ') $digest $shim $hash
+        if($tampered.code -eq 0 -or $tampered.diagnostic -notmatch 'digest did not match'){throw 'Tampered request was not rejected by binding'}
+        $candidateShim=Join-Path $candidateDir 'candidate-cli.ps1'
+        Copy-Item -LiteralPath $shim -Destination $candidateShim
+        $cfg.codex.executable=$candidateShim
+        $denied=$false
+        try{$null=Invoke-SandboxProbeProcess Codex $argsList -TimeoutSeconds 30}catch{$denied=$_.Exception.Message -match 'inside mutable'}
+        if(!$denied){throw 'Dispatcher accepted candidate-controlled executable'}
+        # Even a well-formed digest cannot approve a mutable candidate CLI.
+        $badHash=(Get-FileHash -LiteralPath $candidateShim -Algorithm SHA256).Hash
+        $candidatePayload=@{kind='sandbox-probe';executable=$candidateShim;executableHash=$badHash;excludedRoots=@($candidateDir);arguments=$argsList;prompt=''}|ConvertTo-Json -Depth 5 -Compress
+        $candidateDigest=[Convert]::ToHexString([Security.Cryptography.SHA256]::HashData([Text.Encoding]::UTF8.GetBytes($candidatePayload)))
+        $bad=Invoke-TamperedProbe $candidatePayload $candidateDigest $candidateShim $badHash
+        if($bad.code -eq 0 -or $bad.diagnostic -notmatch 'inside mutable'){throw 'Child accepted candidate-controlled executable'}
+        $cfg.codex.executable=$shim
+        $changed=Invoke-SandboxProbeProcess Codex $argsList -TimeoutSeconds 30 -BeforeStart {Add-Content -LiteralPath $shim '# changed after identity snapshot'}
+        if($changed.ExitCode -eq 0 -or $changed.Diagnostic -notmatch 'CLI changed'){throw 'Executable identity changed after prelaunch validation but was invoked'}
+        if(@(Get-Content -LiteralPath $marker).Count -ne 1){throw 'Rejected probe invoked fixture executable'}
+        'PASS: actual native no-model wrapper, bound stdin, trusted CLI identity and callback request identity; tamper, candidate CLI, model/no-lease and unsafe probe flags rejected'
     }finally {
         foreach($name in 'probe-fixture.ps1','invoked.txt','model-without-lease.json'){
             $file=Join-Path $fixtureDir $name
             if(Test-Path -LiteralPath $file){Remove-Item -LiteralPath $file}
+        }
+        if($candidateDir){
+            $candidateShim=Join-Path $candidateDir 'candidate-cli.ps1';if(Test-Path -LiteralPath $candidateShim){Remove-Item -LiteralPath $candidateShim}
+            Remove-Item -LiteralPath $candidateDir
         }
         Remove-Item -LiteralPath $fixtureDir
     }

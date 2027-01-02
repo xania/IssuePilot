@@ -1,6 +1,7 @@
 . "$PSScriptRoot/native.ps1"
 . "$PSScriptRoot/handoff.ps1"
 . "$PSScriptRoot/capacity-lease.ps1"
+. "$PSScriptRoot/sandbox-probe-policy.ps1"
 function Get-ConfiguredWindowsSandbox($Config) {
     if (!$Config.PSObject.Properties['windowsSandbox'] -or $null -eq $Config.windowsSandbox) { return '' }
     if ($Config.windowsSandbox -isnot [string] -or $Config.windowsSandbox -cnotin 'mxc','elevated') {
@@ -173,20 +174,35 @@ function Read-BoundedSandboxOutput(
 function Invoke-SandboxProbeProcess([string] $ProviderName,[string[]] $Arguments,[int]$TimeoutSeconds=60,[scriptblock]$CheckCancellation,[scriptblock]$BeforeStart,[ValidateRange(0,32768)][int]$MaxOutputCharacters=0,[ValidateRange(0,32768)][int]$MaxDiagnosticCharacters=0) {
     # Use the dedicated validated child wrapper for Codex's
     # no-model sandbox command. Never alter the parent process environment.
-    $probeRequestPath = Join-Path ([IO.Path]::GetTempPath()) ("issuepilot-sandbox-probe-"+[guid]::NewGuid().ToString('N')+'.json')
+    $cwdIndex=[array]::IndexOf($Arguments,'-C')
+    if($cwdIndex -lt 0 -or $cwdIndex+1 -ge $Arguments.Count){throw 'Missing sandbox working directory.'}
+    $excluded=@(
+        foreach($name in 'root','state','locks','worktree'){
+            $value=Get-Variable -Name $name -Scope Script -ValueOnly -ErrorAction SilentlyContinue
+            if($value -is [string] -and $value){$value}
+        }
+        $Arguments[$cwdIndex+1]
+    )
+    $resolved=Get-Command $cfg.codex.executable -ErrorAction Stop
+    if($resolved.CommandType -notin 'Application','ExternalScript'){throw 'Sandbox CLI must be the configured native executable or shim.'}
+    $trustedExecutable=Get-TrustedSandboxProbeExecutable $resolved.Source $excluded
+    $exeHash=(Get-FileHash -LiteralPath $trustedExecutable -Algorithm SHA256).Hash
+    $probePayload=ConvertTo-Json -InputObject @{kind='sandbox-probe';executable=$trustedExecutable;executableHash=$exeHash;excludedRoots=$excluded;arguments=$Arguments;prompt=''} -Depth 5 -Compress
+    $probeDigest=[Convert]::ToHexString([Security.Cryptography.SHA256]::HashData([Text.Encoding]::UTF8.GetBytes($probePayload)))
     $proc = $null
     try {
-        @{kind='sandbox-probe';executable=(Get-Command $cfg.codex.executable -ErrorAction Stop).Source;arguments=$Arguments;prompt=''} |
-            ConvertTo-Json -Depth 5 | Set-Content -LiteralPath $probeRequestPath
         $info = [Diagnostics.ProcessStartInfo]::new((Get-Process -Id $PID).Path)
         $info.UseShellExecute=$false
         $info.CreateNoWindow=$true
         $info.WorkingDirectory=$PSScriptRoot
-        $info.RedirectStandardOutput=$info.RedirectStandardError=$true
+        $info.RedirectStandardOutput=$info.RedirectStandardError=$info.RedirectStandardInput=$true
+        $info.StandardInputEncoding=[Text.UTF8Encoding]::new($false)
         if ($ProviderName -eq 'Ollama') { Set-ProcessEnvironmentOverrides $info (Get-LocalAgentEnvironmentOverrides) }
-        foreach ($arg in @('-NoProfile','-File',"$PSScriptRoot/sandbox-probe.ps1",$probeRequestPath)) { $info.ArgumentList.Add($arg) }
+        foreach ($arg in @('-NoProfile','-File',"$PSScriptRoot/sandbox-probe.ps1",$probeDigest,$trustedExecutable,$exeHash)) { $info.ArgumentList.Add($arg) }
         if ($BeforeStart){& $BeforeStart}
         $proc=[Diagnostics.Process]::Start($info)
+        $proc.StandardInput.Write($probePayload)
+        $proc.StandardInput.Close()
         if($MaxOutputCharacters -or $MaxDiagnosticCharacters){
             if(!$MaxOutputCharacters){throw 'Standard output limit is required.'}
             $diagnosticLimit=if($MaxDiagnosticCharacters){$MaxDiagnosticCharacters}else{$MaxOutputCharacters}
@@ -210,7 +226,6 @@ function Invoke-SandboxProbeProcess([string] $ProviderName,[string[]] $Arguments
                 }
             } finally { $proc.Dispose() }
         }
-        Remove-Item -LiteralPath $probeRequestPath -ErrorAction SilentlyContinue
     }
 }
 function Invoke-WindowsSandboxProbe([string] $ProviderName,[string] $PermissionProfile) {

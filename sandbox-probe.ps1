@@ -1,15 +1,20 @@
 #requires -Version 7.0
-param([Parameter(Mandatory)][string]$Request)
+param([Parameter(Mandatory)][string]$Digest,[Parameter(Mandatory)][string]$ExpectedExecutable,[Parameter(Mandatory)][string]$ExpectedHash)
 $ErrorActionPreference='Stop'
 $PSNativeCommandUseErrorActionPreference=$false
 $OutputEncoding=[System.Text.UTF8Encoding]::new($false)
 [Console]::OutputEncoding=$OutputEncoding
+[Console]::InputEncoding=$OutputEncoding
 # Only the dispatcher-authored deterministic sandbox request is accepted.
 # Model invocations must still use agent.ps1 and a durable execution lease.
-$data=Get-Content -LiteralPath $Request -Raw|ConvertFrom-Json -ErrorAction Stop
+. "$PSScriptRoot/sandbox-probe-policy.ps1"
+$payload=[Console]::In.ReadToEnd()
+$actualDigest=[Convert]::ToHexString([Security.Cryptography.SHA256]::HashData([Text.Encoding]::UTF8.GetBytes($payload)))
+if($Digest -cnotmatch '^[A-F0-9]{64}$' -or $actualDigest -cne $Digest){throw 'Sandbox probe request digest did not match the trusted launcher.'}
+$data=$payload|ConvertFrom-Json -ErrorAction Stop
 if($data.kind -cne 'sandbox-probe' -or $data.prompt -isnot [string] -or $data.prompt -cne '' -or
     $data.PSObject.Properties['modelLease'] -or $data.executable -isnot [string] -or
-    ![IO.Path]::IsPathFullyQualified($data.executable) -or !(Test-Path -LiteralPath $data.executable -PathType Leaf)){
+    $data.executable -cne $ExpectedExecutable -or $data.executableHash -cne $ExpectedHash -or $ExpectedHash -cnotmatch '^[A-F0-9]{64}$'){
     throw 'Invalid no-model sandbox request.'
 }
 $arguments=@($data.arguments)
@@ -43,5 +48,12 @@ if($arguments[$i] -cnotin '-Command','-File' -or $i+1 -ge $arguments.Count){
 if($arguments[$i] -ceq '-Command' -and $i+2 -ne $arguments.Count){throw 'Unexpected sandbox command suffix.'}
 if($arguments[$i] -ceq '-File' -and ![IO.Path]::IsPathFullyQualified($arguments[$i+1])){throw 'Expected absolute trusted sandbox script.'}
 # Identical native shim/argv/stdout handling to the original no-model probe.
-'' | & $data.executable @arguments
-exit $LASTEXITCODE
+$trustedExecutable=Get-TrustedSandboxProbeExecutable $ExpectedExecutable (@($data.excludedRoots)+@($arguments[[array]::IndexOf($arguments,'-C')+1]))
+$handle=[IO.File]::Open($trustedExecutable,'Open','Read','Read')
+try{
+    $actualHash=[Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($handle))
+    if($actualHash -cne $ExpectedHash){throw 'Trusted sandbox CLI changed.'}
+    '' | & $trustedExecutable @arguments
+    $exit=$LASTEXITCODE
+}finally{$handle.Dispose()}
+exit $exit
