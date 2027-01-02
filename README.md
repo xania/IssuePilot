@@ -291,6 +291,65 @@ Evidence is local-only in the existing trusted locks directory, keyed by exact c
 
 The independent reviewer receives bounded diagnostic evidence only for the exact reviewed scope. Advisory metrics do not create hard violations, escalation, automatic retries or blocked merges. Missing or broken providers report not-measured, never zero. Required CI, independent review and mandatory verification still apply.
 
+### Canonical default-branch provider source (resolver only)
+
+`canonical-provider-source.ps1` offers an additive, non-executing source resolver for a future explicitly enrolled repository-provider mode. Its inputs are a trusted repository identity, a fixed repository-relative PowerShell entrypoint, up to seven explicit helper paths, an exact guarded candidate head and an existing protected materialization root outside mutable checkouts and state. No repository-local manifest or candidate code selects these inputs.
+
+The resolver obtains the live default branch and exact commit from canonical GitHub, walks its Git trees, rejects non-ordinary or oversized blobs and verifies the Git object hash against the decoded raw bytes. SHA-256 is calculated automatically. It creates a fresh, read-only materialized bundle without reading or comparing any candidate verifier file, never runs a candidate copy, and never falls back to a previous bundle when network/default identity or bytes are unavailable. A PR may modify a provider for ordinary review/CI: its modified version stays untrusted until merged; trusted source is still the actual default branch. CRLF normalization in a working copy is not used to establish trusted executable bytes.
+
+`Assert-CanonicalProviderBundle` checks the live default ref, registered paths, expected content identities and absence of unexpected or linked files again. The protected root and in-memory bundle manifest must be owned by the dispatcher, inaccessible to agents for writing. Read-only attributes alone do not constitute an operating-system security boundary. Helpers must be explicit and loaded from the bundle, not from candidate paths; dynamic executable dependency resolution is not authorized by a source hash.
+
+Existing pinned adapter, strict fixture, sandbox, central security, review, provenance and CI policies **remain unchanged**. No production invocation, protected enrollment or automatic migration is added here. A subsequent independently reviewed integration must preserve pre/post-execution checks and existing sandbox authorization, and prove that all executable dependencies originate in the protected bundle. The resolver alone is not an independent verification receipt.
+
+### Explicit source contract for the IssuePilot PowerShell metrics provider
+
+The existing pinned invocation remains supported without change. The provider additionally supports `-RepositoryPath <absolute-candidate-root> -GitExecutable <absolute-owner-enrolled-git>` together with `-RequestJson`. Start the PowerShell process with its current directory equal to the protected provider entrypoint directory, not the candidate. The candidate is an explicit data source; the provider issues only built-in Git data-read commands with `-C` and does not import candidate scripts or modules. This provider has no repository helper dependencies. The explicit mode resolves PowerShell modules only from the trusted runtime, rejects linked/relative/candidate-contained tool paths, and removes inherited Git repository/config/tool environment overrides from its Git child process. Missing local Git objects are never lazy-fetched: all Git transport protocols are disabled in explicit mode, so candidate promisor or remote-helper configuration cannot provide measurement data.
+
+This is a compatibility contract for this known provider, not a generic PowerShell dependency-closure guarantee or production opt-in. Enrollment must independently prove the chosen bundle is protected under the actual strict MXC profile, supply an absolute trusted shell/tool installation, and bind the exact candidate and default-branch commit plus complete bundle identity to the existing provider receipt, rechecking before and after execution. A missing, stale or invalid protected source must report not-measured, never silently fall back to candidate code or invent evidence. Existing mandatory CI, independent review, trusted pinned verifiers, safety and provenance gates remain unchanged.
+
+### Narrow canonical-default measurement opt-in (IssuePilot only)
+
+After independent review and deployment, an owner may explicitly enroll the known IssuePilot metric source in trusted configuration. This mode does not discover arbitrary scripts, does not change verification or validation adapters, and is not enabled by default. The fixed repository and path are `xania/IssuePilot`, `adapters/issuepilot-powershell-measurement.ps1`, with no repository helper dependencies. A compatible reviewed source declares the explicit invocation contract and must already exist on the current canonical default branch.
+
+Example shape only (not active configuration):
+
+    "canonicalMeasurementAdapters": {
+      "xania/IssuePilot": {
+        "root": "<pre-existing protected absolute bundle root>",
+        "shellExecutable": "<absolute owner-trusted PowerShell 7 pwsh.exe>",
+        "gitExecutable": "<absolute owner-trusted plain git.exe>"
+      }
+    }
+
+The bundle root must not overlap candidate, clone, installation, state or locks. The dispatcher retrieves the exact current default bytes without reading any candidate verifier, then uses the existing workspace-isolation probe on a disposable file in the actual materialized directory and a read-only MXC probe with the actual protected entrypoint CWD. If either proof fails, no provider is launched. The known provider receives the exact candidate as a data path, with absolute tools and no candidate executable imports; final reads disable lazy Git fetching and all transports. The narrow source compatibility check is not a universal PowerShell dependency-security analyzer. The current default branch is the owner-reviewed trusted source.
+
+Both base and head invocations use one manifest, exact candidate and unchanged tool identities, rechecking canonical default, source bytes, tool bytes and candidate guards immediately before and after each invocation. A version-2 local advisory record carries default commit, blob and automatically calculated SHA-256 identities plus the manifest/tool hashes. A stale default or invalid/missing canonical receipt is not-measured in the reviewer, never replaced by an old pinned record. No manual per-version hash entry is required. Non-enrolled repositories continue to use their existing pinned registration and invocation unchanged.
+
+This remains advisory measurement only. Existing local verifiers, strict fixtures, mandatory CI, independent review, provenance and central security gates are unaffected. Arbitrary canonical verification scripts and helper execution are not enabled by this change.
+
+### Narrow canonical-default verifier opt-in (ServiceHub only)
+
+This independent, owner-enrolled route is limited to `xania/ServiceHub`, canonical `verify.ps1`, with no repository helper dependencies. It retrieves the current default branch's exact raw blob and materializes it outside candidate, clone, installation, state and locks. Candidate verifier files are never read or executed as trusted source, even if a PR modifies them. No manual per-version source hash is required. Legacy pinned verifiers remain unchanged where this opt-in is absent.
+
+Example trusted configuration shape only (not active configuration):
+
+    "canonicalVerificationAdapters": {
+      "xania/ServiceHub": {
+        "root": "<pre-existing protected absolute bundle root>",
+        "shellExecutable": "<absolute owner-trusted PowerShell 7 pwsh.exe>",
+        "gitExecutable": "<absolute owner-trusted plain git.exe>",
+        "dotnetExecutable": "<absolute owner-trusted plain dotnet.exe>",
+        "requiredCheck": "<existing exact required verification CI check>",
+        "checkAppId": 123
+      }
+    }
+
+Both actual strict MXC disposable workspace-outside-write and read-only bundle-CWD probes must pass in the freshly materialized directory before verification. The known canonical source must have the compatible ServiceHub parameter/function shape and no external script imports. In the original strict workspace sandbox, a no-profile trusted launcher fixes PowerShell module and executable search paths, checks Git and dotnet resolve to the owner-enrolled applications, and invokes only the protected absolute source with named CandidateRoot and Head. CWD remains the candidate to permit the existing intentional dotnet build/test/smoke payload, not to select verifier code. The compatibility check is not a generic proof for arbitrary PowerShell or application code. The owner-reviewed default source is trusted; candidate build/test code stays inside the original sandbox.
+
+The source bundle, live default ref, all enrolled tool byte identities, exact candidate and existing authorization/submodule guards are checked before and after execution. The verifier must return its existing structured version-2 audit-pending result for the exact head: no audit weakening, additional suppression, or automatic retry/fallback is introduced. A version-2 local canonical receipt additionally binds the default commit, raw blob and manifest/tool digests; a changed current default or enrolled tool, missing or malformed receipt, or unrelated candidate invalidates it. Existing exact-head required CI check name, GitHub App identity, verification start instant, independent review, provenance and mandatory merge gates remain authoritative. If an updated default source or tool invalidates a previously recorded receipt, the normal fresh-verification path must produce a current receipt before merge.
+
+The configuration remains disabled until separately enrolled and independently verified against the actual strict sandbox. No production deployment, source mutation or arbitrary verifier is authorized by this change.
+
 ### Acceptance-first independent review
 
 For an issue with an explicit Markdown **Acceptance criteria** (or **Acceptatiecriteria**) heading and up to six single-line list items, the existing private implementation handover can include a compact `acceptance` array. The dispatcher assigns AC1, AC2, etc. from the issue, accepts one bounded factual claim per criterion, binds each changed source/test path to its exact candidate blob, and stores the map in the existing implementation phase handover. A missing, malformed, unsafe, incomplete, stale or foreign map falls back to normal independent review. Oversized or unstructured criteria lists also use normal review rather than silently omitting requirements.

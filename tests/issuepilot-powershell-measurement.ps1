@@ -3,17 +3,36 @@ Set-StrictMode -Version Latest
 . "$PSScriptRoot/../repository-providers.ps1"
 $provider=(Get-Item -LiteralPath "$PSScriptRoot/../adapters/issuepilot-powershell-measurement.ps1").FullName
 function Invoke-FixtureGit([string[]]$Arguments){
-    $result=@(& git @Arguments)
+    $result=@(& git --no-replace-objects -c core.hooksPath=/dev/null -c core.fsmonitor=false -c commit.gpgsign=false @Arguments)
     if($LASTEXITCODE){throw 'Fixture git command failed'}
     return ($result -join [Environment]::NewLine)
 }
-function Invoke-Provider($Request,[string]$Tree,[switch]$RawJson){
+function Get-FixtureExplicitGit {
+    # Git for Windows' cmd/git.exe can be an installer hardlink. Use the
+    # plain absolute installation launcher for this fixture, not a candidate path.
+    $found=(Get-Command git -CommandType Application|Select-Object -First 1).Source
+    if($IsWindows -and (Get-Item -LiteralPath $found).LinkType){
+        $plain=Join-Path (Split-Path -Parent (Split-Path -Parent $found)) 'bin/git.exe'
+        if(Test-Path -LiteralPath $plain -PathType Leaf){return $plain}
+    }
+    $found
+}
+function Invoke-Provider($Request,[string]$Tree,[switch]$RawJson,[switch]$Explicit,[string]$GitPath=(Get-FixtureExplicitGit),[switch]$WrongCwd){
     $json=if($RawJson){[string]$Request}else{ConvertTo-Json -InputObject $Request -Compress -Depth 6}
     $psi=[Diagnostics.ProcessStartInfo]::new((Get-Process -Id $PID).Path)
-    $psi.WorkingDirectory=$Tree;$psi.UseShellExecute=$false;$psi.CreateNoWindow=$true
+    $psi.WorkingDirectory=if($Explicit -and !$WrongCwd){Split-Path -Parent $provider}else{$Tree};$psi.UseShellExecute=$false;$psi.CreateNoWindow=$true
     $psi.RedirectStandardOutput=$psi.RedirectStandardError=$true
     $psi.StandardOutputEncoding=[Text.UTF8Encoding]::new($false,$true)
     foreach($arg in '-NoProfile','-NonInteractive','-File',$provider,'-RequestJson',$json){$psi.ArgumentList.Add($arg)}
+    if($Explicit){
+        foreach($arg in '-RepositoryPath',$Tree,'-GitExecutable',$GitPath){$psi.ArgumentList.Add($arg)}
+        $psi.Environment['GIT_DIR']=Join-Path $Tree 'not-the-git-directory'
+        $psi.Environment['GIT_WORK_TREE']=Join-Path $Tree 'not-the-worktree'
+        $psi.Environment['GIT_NO_LAZY_FETCH']='0'
+        $psi.Environment['GIT_ALLOW_PROTOCOL']='file:ext'
+        $psi.Environment['PATH']=$Tree+[IO.Path]::PathSeparator+$psi.Environment['PATH']
+        $psi.Environment['PSModulePath']=$Tree+[IO.Path]::PathSeparator+$psi.Environment['PSModulePath']
+    }
     $process=[Diagnostics.Process]::Start($psi)
     try{
         $stdout=$process.StandardOutput.ReadToEndAsync();$stderr=$process.StandardError.ReadToEndAsync()
@@ -54,6 +73,27 @@ try{
     $old=ConvertFrom-RepositoryProviderResult (Invoke-Provider $before $root) $before
     $new=ConvertFrom-RepositoryProviderResult (Invoke-Provider $after $root) $after
     if($old.status -cne 'measured' -or $new.status -cne 'measured'){throw "Unexpected unknown: base=$($old.reason), head=$($new.reason)"}
+    $candidateModule=Join-Path $root 'Microsoft.PowerShell.Management'
+    $null=New-Item -ItemType Directory -Path $candidateModule
+    [IO.File]::WriteAllText((Join-Path $candidateModule 'Microsoft.PowerShell.Management.psm1'),'throw "Candidate module imported"')
+    $explicitOld=ConvertFrom-RepositoryProviderResult (Invoke-Provider $before $root -Explicit) $before
+    $explicitNew=ConvertFrom-RepositoryProviderResult (Invoke-Provider $after $root -Explicit) $after
+    if((ConvertTo-Json -InputObject $explicitOld -Compress -Depth 8) -cne (ConvertTo-Json -InputObject $old -Compress -Depth 8) -or
+        (ConvertTo-Json -InputObject $explicitNew -Compress -Depth 8) -cne (ConvertTo-Json -InputObject $new -Compress -Depth 8)){
+        throw "Explicit source protocol changed the deterministic result: $($explicitOld.reason), $($explicitNew.reason)"
+    }
+    $candidateTool=Join-Path $root 'git.exe'
+    [IO.File]::WriteAllText($candidateTool,'not a trusted executable')
+    try{
+        $untrusted=ConvertFrom-RepositoryProviderResult (Invoke-Provider $after $root -Explicit -GitPath $candidateTool) $after
+        if($untrusted.status -cne 'not-measured' -or $untrusted.reason -cne 'explicit-source-boundary-mismatch'){throw 'Candidate Git executable was not rejected'}
+        $relative=ConvertFrom-RepositoryProviderResult (Invoke-Provider $after $root -Explicit -GitPath 'git') $after
+        if($relative.status -cne 'not-measured' -or $relative.reason -cne 'unqualified-explicit-source-path'){throw 'Relative Git executable was not rejected'}
+        $wrongCwd=ConvertFrom-RepositoryProviderResult (Invoke-Provider $after $root -Explicit -WrongCwd) $after
+        if($wrongCwd.status -cne 'not-measured' -or $wrongCwd.reason -cne 'explicit-source-boundary-mismatch'){throw 'Candidate CWD was not rejected'}
+    }finally{Remove-Item -LiteralPath $candidateTool -Force}
+    Remove-Item -LiteralPath (Join-Path $candidateModule 'Microsoft.PowerShell.Management.psm1') -Force
+    Remove-Item -LiteralPath $candidateModule -Force
     $delta=@(Compare-RepositoryMeasurements $old $new)
     Assert-Metric $delta 'ps-cyclomatic-complexity' 'a.ps1#fn/existing' 3 5 2 'compared' $false
     Assert-Metric $delta 'ps-cyclomatic-complexity' 'a.ps1#fn/removed' 2 $null $null 'deleted' $false
@@ -74,6 +114,8 @@ try{
     $text.Replace('foreach($v in $z){"loop"}','foreach($v in $z){while($true){break}}')|Set-Content -LiteralPath "$root/a.ps1" -Encoding utf8
     $workingDelta=@(Compare-RepositoryMeasurements (ConvertFrom-RepositoryProviderResult (Invoke-Provider $workingBefore $root) $workingBefore) (ConvertFrom-RepositoryProviderResult (Invoke-Provider $workingAfter $root) $workingAfter))
     Assert-Metric $workingDelta 'ps-cyclomatic-complexity' 'a.ps1#fn/existing' 3 6 3 'compared' $false
+    $explicitWorking=@(Compare-RepositoryMeasurements (ConvertFrom-RepositoryProviderResult (Invoke-Provider $workingBefore $root -Explicit) $workingBefore) (ConvertFrom-RepositoryProviderResult (Invoke-Provider $workingAfter $root -Explicit) $workingAfter))
+    if((ConvertTo-Json -InputObject $explicitWorking -Depth 8 -Compress) -cne (ConvertTo-Json -InputObject $workingDelta -Depth 8 -Compress)){throw 'Explicit source working metrics changed'}
     if((Invoke-Provider $after $root).Output -cne $first.Output){throw 'Final provider consumed working candidate'}
     if((Invoke-FixtureGit @('-C',$root,'rev-parse','HEAD')) -cne $head){throw 'Provider modified fixture head'}
     $none=New-RepositoryProviderRequest 'xania/IssuePilot' $base $head $head @('readme.md') 'measure' 'final'
@@ -123,6 +165,30 @@ try{
     $allBig=New-RepositoryProviderRequest 'xania/IssuePilot' $base $head 'working' $manyPaths 'measure' 'working'
     $snapshotBound=ConvertFrom-RepositoryProviderResult (Invoke-Provider $allBig $root) $allBig
     if($snapshotBound.status -cne 'not-measured' -or $snapshotBound.reason -cne 'source-size-bound' -or $snapshotBound.metrics.Count){throw 'Remaining working snapshot byte budget ignored'}
+    # Actual incomplete promisor repository. The same blob exists in the
+    # disposable local origin; without the no-fetch policy Git could lazily
+    # obtain it, or invoke the candidate-configured ext remote helper.
+    $promisor=Join-Path $root 'promisor-fixture'
+    $null=New-Item -ItemType Directory -Path $promisor
+    Copy-Item -LiteralPath (Join-Path $root '.git') -Destination (Join-Path $promisor '.git') -Recurse
+    $missingBlob=Invoke-FixtureGit @('-C',$promisor,'rev-parse',($head+':a.ps1'))
+    if($missingBlob -cnotmatch '\A[a-f0-9]{40}\z'){throw 'Fixture blob identity invalid'}
+    $object=Join-Path $promisor ('.git/objects/'+$missingBlob.Substring(0,2)+'/'+$missingBlob.Substring(2))
+    $object=[IO.Path]::GetFullPath($object)
+    if(!$object.StartsWith(([IO.Path]::GetFullPath($promisor).TrimEnd([IO.Path]::DirectorySeparatorChar)+[IO.Path]::DirectorySeparatorChar),[StringComparison]::OrdinalIgnoreCase) -or !(Test-Path -LiteralPath $object -PathType Leaf)){throw 'Missing loose fixture blob'}
+    Remove-Item -LiteralPath $object -Force
+    foreach($setting in @(@('core.repositoryformatversion','1'),@('extensions.partialClone','origin'),@('remote.origin.promisor','true'),@('remote.origin.url',$root),@('protocol.file.allow','always'),@('protocol.ext.allow','always'))){
+        $null=Invoke-FixtureGit (@('-C',$promisor,'config')+$setting)
+    }
+    $incomplete=ConvertFrom-RepositoryProviderResult (Invoke-Provider $after $promisor -Explicit) $after
+    if($incomplete.status -cne 'not-measured' -or $incomplete.metrics.Count -or (Test-Path -LiteralPath $object)){throw 'Explicit provider lazily fetched a missing blob'}
+    if($IsWindows){
+        $marker=Join-Path $promisor 'unexpected-remote-helper.txt'
+        $url='ext::cmd.exe /c echo PROBE>'+($marker.Replace(' ','% '))
+        $null=Invoke-FixtureGit @('-C',$promisor,'config','remote.origin.url',$url)
+        $incomplete=ConvertFrom-RepositoryProviderResult (Invoke-Provider $after $promisor -Explicit) $after
+        if($incomplete.status -cne 'not-measured' -or $incomplete.metrics.Count -or (Test-Path -LiteralPath $marker) -or (Test-Path -LiteralPath $object)){throw 'Explicit provider invoked a remote helper'}
+    }
     'PASS: real IssuePilot PowerShell AST provider; exact Git revisions, complexity, static import fanout/edges/cycle, affected modules, working changes, unsupported/invalid scope and deterministic output.'
 }finally{
     $resolved=[IO.Path]::GetFullPath($root)

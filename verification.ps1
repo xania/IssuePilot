@@ -1,4 +1,7 @@
+. "$PSScriptRoot/canonical-servicehub-verification.ps1"
 function Get-RepositoryVerification($Config,[string]$Repository) {
+    $canonical=Get-CanonicalServiceHubVerificationPolicy $Config $Repository
+    if($canonical){return $canonical}
     if (!$Config.PSObject.Properties['verificationAdapters'] -or !$Config.verificationAdapters) { return }
     $entry=$Config.verificationAdapters.PSObject.Properties[$Repository]
     if (!$entry) { return }
@@ -193,6 +196,7 @@ function Enable-ReviewFollowup([string]$Repository,[int]$Number,[int]$Parent,[st
 }
 
 function Invoke-RepositoryVerification($Policy,[string]$Tree,[string]$Head,[string]$BaseSha) {
+    if(Test-CanonicalServiceHubPolicy $Policy){return Invoke-CanonicalServiceHubVerification $Policy $Tree $Head $BaseSha $cfg $selectedProvider @($state,$root,$locks,$PSScriptRoot)}
     if (!$IsWindows -or (Get-ConfiguredWindowsSandbox $cfg) -cne 'mxc') {
         throw 'Repository verification requires strict Windows MXC.'
     }
@@ -220,6 +224,7 @@ function Invoke-RepositoryVerification($Policy,[string]$Tree,[string]$Head,[stri
 }
 
 function Test-RepositoryVerificationRecord($Record,$Policy,[string]$Head,[string]$BaseSha) {
+    if(Test-CanonicalServiceHubPolicy $Policy){return (Test-CanonicalServiceHubVerificationRecord $Record $Policy $Head $BaseSha)}
     return ($Record -and @('version','head','base','status','adapterHash','check','appId','startedAt' |
         Where-Object {!$Record.PSObject.Properties[$_]}).Count -eq 0 -and
         $Record.version -eq 1 -and $Record.head -ceq $Head -and $Record.base -ceq $BaseSha -and
