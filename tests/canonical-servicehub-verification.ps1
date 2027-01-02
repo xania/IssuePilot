@@ -66,6 +66,15 @@ function Invoke-SandboxProbeProcess($ProviderName,$Arguments,[int]$TimeoutSecond
         $launcher -match '-AllowLocalNuGetAuditUnavailable' -or $launcher.Contains((Join-Path $tree 'verify.ps1'))){throw 'Unsafe trusted launcher shape'}
     if($script:mode -ceq 'stale-post'){$script:defaultHead='e'*40}
     if($script:mode -ceq 'tool-changed'){[IO.File]::WriteAllText($policy.dotnetExecutable,'changed fixture tool')}
+    if($script:mode -ceq 'failed-diagnostic'){
+        return [pscustomobject]@{ExitCode=17;Diagnostic='MSB4166 error NU1905 private-secret-token xCS9999 CS12345 NETSDK1045 MSB4166';Output='forged receipt CS1002 MSB1234x private-stdout-secret'}
+    }
+    if($script:mode -ceq 'failed-many-codes'){
+        return [pscustomobject]@{ExitCode=1;Diagnostic=(('CS1000','CS1001','CS1002','CS1003','CS1004','CS1005','CS1006','CS1007','CS1008','CS1009') -join ' ');Output=''}
+    }
+    if($script:mode -ceq 'failed-no-codes'){return [pscustomobject]@{ExitCode=-1;Diagnostic='arbitrary private-secret-token';Output=''}}
+    if($script:mode -ceq 'diagnostic-only'){return [pscustomobject]@{ExitCode=0;Diagnostic='unexpected stderr MSB1001 private-secret-token';Output=(ConvertTo-Json -InputObject @{version=2;head=$head;status='audit-pending';warnings=@();warningsDropped=0} -Compress)}}
+    if($script:mode -ceq 'malformed-output'){return [pscustomobject]@{ExitCode=0;Diagnostic='';Output='private-stdout-secret MSB1001'}}
     $status=if($script:mode -ceq 'wrong-audit'){'passed'}else{'audit-pending'}
     $result=@{version=2;head=$head;status=$status;warnings=@();warningsDropped=0}
     [pscustomobject]@{ExitCode=0;Diagnostic='';Output=(ConvertTo-Json -InputObject $result -Compress)}
@@ -119,6 +128,23 @@ try{
         Assert-Rejected {Invoke-RepositoryVerification $policy $tree $head $base}
         if($failure -cin 'offline','incompatible','workspace-failed','readonly-failed' -and $script:verifierCount -ne $count){throw 'Verifier executed despite preflight failure'}
         [IO.File]::WriteAllText($dotnet,'fixture tool')
+    }
+    foreach($case in @(
+        @{mode='failed-diagnostic';category='process-failed';exit=17;count=4;codes=@('CS1002','MSB4166','NETSDK1045','NU1905')},
+        @{mode='failed-many-codes';category='process-failed';exit=1;count=10;codes=@('CS1000','CS1001','CS1002','CS1003','CS1004','CS1005','CS1006','CS1007')},
+        @{mode='failed-no-codes';category='process-failed';exit=-1;count=0;codes=@()},
+        @{mode='diagnostic-only';category='unexpected-diagnostic';exit=0;count=1;codes=@('MSB1001')},
+        @{mode='malformed-output';category='invalid-envelope';exit=0;count=0;codes=@()}
+    )){
+        $script:mode=$case.mode;$script:defaultHead='d'*40
+        $failure=$null;$returned=$null;$count=$script:verifierCount
+        try{$returned=Invoke-RepositoryVerification $policy $tree $head $base}catch{$failure=$_.Exception}
+        if(!$failure -or $null -ne $returned -or $script:verifierCount -ne ($count+1)){throw 'Rejected canonical execution produced a receipt or did not run'}
+        $data=$failure.Data['IssuePilotCanonicalVerificationDiagnostic']
+        if($data -isnot [string] -or $failure.Message -cne ('Canonical ServiceHub verification failed: '+$data) -or $failure.Message -match 'private-|forged|xCS9999|CS12345|MSB1234x'){throw 'Raw child output escaped diagnostic boundary'}
+        $summary=ConvertFrom-Json $data
+        if($summary.version -ne 1 -or $summary.category -cne $case.category -or $summary.exitCode -ne $case.exit -or $summary.phase -cne 'unknown' -or
+            $summary.observedCodeCount -ne $case.count -or $summary.observedCodes -isnot [array] -or ($summary.observedCodes -join ',') -cne ($case.codes -join ',')){throw 'Unexpected bounded canonical diagnostic'}
     }
     $legacy=[pscustomobject]@{verificationAdapters=[pscustomobject]@{'fixture/project'=[pscustomobject]@{script=(Join-Path $fixtureRoot 'pinned.ps1');sha256='a'*64;requiredCheck='strict-audit';checkAppId=123}}}
     $pinned=Get-RepositoryVerification $legacy 'fixture/project'
