@@ -20,37 +20,55 @@ foreach($kind in 'implement','recover','repair','repair-recover','merge-conflict
 }
 if(!(Test-JobCapacity 'ci-gate' $five 'Codex' 5 3) -or !(Test-JobCapacity 'implement' @('ci-gate') 'Codex' 1 3) -or (Test-JobCapacity 'ci-gate' @('ci-gate') 'Codex' 1 3)){throw 'Status-only gate consumes a model slot or duplicates itself'}
 $locks=(New-Item -ItemType Directory -Path (Join-Path ([IO.Path]::GetTempPath()) ('issuepilot-capacity-'+[guid]::NewGuid().ToString('N')))).FullName
-$one=$null;$two=$null
+$one=$null;$two=$null;$cleanupSafe=$true
 try {
     if ((Test-IssueClaimed 'fixture!project!1' $locks) -or (Test-Path "$locks/fixture!project!1.lock")) { throw 'Claim check modified a missing lock' }
     $issueClaim=Enter-Lock 'fixture!project!1'
     try {
-        if (!(Test-IssueClaimed 'fixture!project!1' $locks) -or (Enter-Lock 'fixture!project!1')) { throw 'Duplicate issue claim was not denied' }
+        $duplicate=Enter-Lock 'fixture!project!1'
+        if($duplicate){$duplicate.Dispose();throw 'Duplicate issue claim was not denied'}
+        if(!(Test-IssueClaimed 'fixture!project!1' $locks)){throw 'Active issue claim was not observed'}
     } finally { $issueClaim.Dispose() }
     if (Test-IssueClaimed 'fixture!project!1' $locks) { throw 'Stale lock file counted as an active claim' }
     $local=Enter-Lock 'ollama-agent'
-    try{if(!$local -or (Enter-Lock 'ollama-agent')){throw 'Local model execution lock lost exclusivity'}}finally{if($local){$local.Dispose()}}
+    try{
+        if(!$local){throw 'Local model execution lock unavailable'}
+        $duplicate=Enter-Lock 'ollama-agent'
+        if($duplicate){$duplicate.Dispose();throw 'Local model execution lock lost exclusivity'}
+    }finally{if($local){$local.Dispose()}}
     $defs=@('Enter-Lock','Get-WorkflowPool','Get-AvailableWorkflowSlot'|ForEach-Object {
         $name=$_;$ast.Find({param($x) $x -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $x.Name -eq $name},$true).Extent.Text
     })
     $jobs=@()
+    $workerKinds=@('implement','repair','merge-conflict','review','triage')
+    $fixtureFailure=$null
     try {
-        foreach($kind in 'implement','repair','merge-conflict','review','triage'){
+        foreach($kind in $workerKinds){
             $ready=Join-Path $locks "$kind.ready"
             $jobs+=Start-Job -ArgumentList ($defs -join [Environment]::NewLine),$locks,$kind,$ready,(Join-Path $PSScriptRoot '../capacity-lease.ps1') -ScriptBlock {
                 param($def,$locks,$kind,$ready,$leaseHelper)
                 . $leaseHelper
                 . ([scriptblock]::Create($def))
+                $self=[Diagnostics.Process]::GetCurrentProcess()
+                try{$owner=Get-ModelProcessIdentity $self}finally{$self.Dispose()}
+                $ownerPath=Join-Path $locks "$kind.owner.json"
+                [IO.File]::WriteAllText("$ownerPath.tmp",($owner|ConvertTo-Json -Compress))
+                [IO.File]::Move("$ownerPath.tmp",$ownerPath)
                 $slot=Get-AvailableWorkflowSlot $kind 5
                 if(!$slot){throw "Could not claim $kind"}
                 try{
-                    [IO.File]::WriteAllText($ready,$slot.Name)
+                    [IO.File]::WriteAllText("$ready.tmp",$slot.Name)
+                    [IO.File]::Move("$ready.tmp",$ready)
                     $deadline=[datetime]::UtcNow.AddSeconds(60)
                     while([datetime]::UtcNow -lt $deadline){
                         if(Test-Path -LiteralPath (Join-Path $locks "$kind.crash")){[Environment]::Exit(0)}
+                        if(Test-Path -LiteralPath (Join-Path $locks "$kind.release")){
+                            # Deliberately delayed file-handle release proves cleanup waits.
+                            Start-Sleep -Milliseconds 250;break
+                        }
                         Start-Sleep -Milliseconds 100
                     }
-                }finally{$slot.Dispose()}
+                }finally{$slot.Dispose();[IO.File]::WriteAllText((Join-Path $locks "$kind.released"),'released')}
             }
         }
         $deadline=[datetime]::UtcNow.AddSeconds(30)
@@ -61,9 +79,11 @@ try {
         $paths=@(Get-ChildItem -LiteralPath $locks -Filter '*.ready'|Get-Content)
         if(@($paths|Sort-Object -Unique).Count -ne 5 -or (Get-GlobalWorkflowCapacity 'agent' 5 $locks) -ne 0){throw 'Shared slots not unique'}
         foreach($kind in 'implement','recover','repair','repair-recover','merge-conflict','review','cloud-review','triage'){
-            if(Get-AvailableWorkflowSlot $kind 5){throw "Sixth $kind acquired capacity"}
+            $unexpected=Get-AvailableWorkflowSlot $kind 5
+            if($unexpected){$unexpected.Dispose();throw "Sixth $kind acquired capacity"}
         }
-        if(Get-AvailableWorkflowSlot 'ci-gate' 5){throw 'Model-free gate reserved slot'}
+        $unexpected=Get-AvailableWorkflowSlot 'ci-gate' 5
+        if($unexpected){$unexpected.Dispose();throw 'Model-free gate reserved slot'}
         [IO.File]::WriteAllText((Join-Path $locks 'implement.crash'),'exit without finally')
         # Start-Job's remoting state can lag abrupt process exit. Observe
         # the operating-system handle directly, not the job transport.
@@ -73,9 +93,45 @@ try {
             if(!$one){Start-Sleep -Milliseconds 100}
         }
         if(!$one){throw 'Abruptly exited worker did not release slot'}
-    }finally{
+        if($one.Name -cne (Get-Content -LiteralPath (Join-Path $locks 'implement.ready') -Raw)){throw 'Reclaimed a different worker slot instead of the abrupt exit'}
+    }catch{$fixtureFailure=$_;throw}finally{
         if($one){$one.Dispose();$one=$null}
-        $jobs|Stop-Job;$jobs|Remove-Job -Force
+        try{
+            # Give only our fixture children a graceful exit and wait for their
+            # finally blocks. A remoting Job state alone is not OS exit proof.
+            foreach($kind in $workerKinds){[IO.File]::WriteAllText((Join-Path $locks "$kind.release"),'release')}
+            if($jobs.Count){
+                $jobs|Wait-Job -Timeout 15|Out-Null
+                $unfinished=@($jobs|Where-Object State -notin 'Completed','Failed','Stopped')
+                if($unfinished.Count){$unfinished|Stop-Job}
+                $jobs|Remove-Job -Force
+            }
+            $owners=@(Get-ChildItem -LiteralPath $locks -Filter '*.owner.json' -File|ForEach-Object {Get-Content -LiteralPath $_.FullName -Raw|ConvertFrom-Json})
+            $deadline=[datetime]::UtcNow.AddSeconds(15)
+            do{
+                $remaining=@($owners|Where-Object {!(Test-ModelProcessGone $_)})
+                if($remaining.Count){Start-Sleep -Milliseconds 100}
+            }while($remaining.Count -and [datetime]::UtcNow -lt $deadline)
+            if($remaining.Count){throw 'Exact fixture child process did not exit; retained its lock directory.'}
+            if(!$fixtureFailure){
+                if($owners.Count -ne 5){throw 'Missing fixture process identity'}
+                foreach($kind in $workerKinds|Where-Object {$_ -ne 'implement'}){
+                    if(!(Test-Path -LiteralPath (Join-Path $locks "$kind.released"))){throw "Fixture $kind did not release its slot normally"}
+                }
+            }
+            # After our exact children exit, reacquire every existing pool lock
+            # to prove there is no lingering parent/child handle. No retry or
+            # blanket cleanup suppression: unexpected ownership is a failure.
+            foreach($file in Get-ChildItem -LiteralPath $locks -Filter 'ai-agent-*.lock' -File){
+                $probe=[IO.File]::Open($file.FullName,'Open','ReadWrite','None')
+                $probe.Dispose()
+            }
+            if(!$fixtureFailure){'PASS: own fixture workers released, exact process identities gone, every pool lock re-acquired before cleanup'}
+        }catch{
+            $cleanupSafe=$false
+            if($fixtureFailure){Write-Warning "Fixture cleanup also failed; preserving original assertion and fixture directory. $_"}
+            else{throw}
+        }
     }
     if($IsWindows){
         # Real wrapper + native PowerShell shim + its grandchild. No model
@@ -106,7 +162,9 @@ param(`$Ready,`$Grand)
             }
             $grandIdentity=Get-Content -LiteralPath $ready -Raw|ConvertFrom-Json
             $slot.Dispose();$slot=$null
-            if((Get-AvailableWorkflowSlot 'review' 1) -or !(Test-ModelLeaseBlocked $locks 'fixture!project!55') -or !(Test-ModelLeaseBlocked $locks '' -Local)){throw 'Orphan model released shared, issue or local capacity'}
+            $unexpected=Get-AvailableWorkflowSlot 'review' 1
+            if($unexpected){$unexpected.Dispose();throw 'Orphan model released shared capacity'}
+            if(!(Test-ModelLeaseBlocked $locks 'fixture!project!55') -or !(Test-ModelLeaseBlocked $locks '' -Local)){throw 'Orphan model released issue or local capacity'}
             $child.Kill() # intentionally not Kill(tree): test the kernel job itself
             $child.WaitForExit()
             $deadline=[datetime]::UtcNow.AddSeconds(15);$reclaimed=$null
@@ -115,7 +173,7 @@ param(`$Ready,`$Grand)
                 if(!$reclaimed){Start-Sleep -Milliseconds 100}
             }
             if(!$reclaimed -or !(Test-ModelProcessGone $grandIdentity) -or (Test-ModelLeaseBlocked $locks 'fixture!project!55') -or (Test-ModelLeaseBlocked $locks '' -Local)){throw 'Kernel containment did not safely reclaim after native tree exited'}
-            $reclaimed.Dispose()
+            $reclaimed.Dispose();$reclaimed=$null
             # Abandoned reservation before spawning: revoke and fence old nonce.
             $slot=Get-AvailableWorkflowSlot 'implement' 1
             $abandoned=New-ModelLease $slot 'fixture!project!55' 'Ollama'
@@ -143,7 +201,7 @@ param(`$Ready,`$Grand)
                 if((Read-ModelLease $fresh.path).state -cne 'terminal' -or (Test-ModelLeaseActive $fresh.path)){throw 'Normal terminal receipt did not free capacity'}
             }finally{if(!$normalProc.HasExited){$normalProc.Kill();$normalProc.WaitForExit()};$normalProc.Dispose()}
         }finally{
-            if($slot){$slot.Dispose()}
+            if($slot){$slot.Dispose()};if(Get-Variable -Name reclaimed -ValueOnly -ErrorAction SilentlyContinue){$reclaimed.Dispose()}
             if(!$child.HasExited){$child.Kill();$child.WaitForExit()}
             $child.Dispose()
         }
@@ -195,5 +253,5 @@ param(`$Ready,`$Grand)
     if($one){$one.Dispose()};if($two){$two.Dispose()}
     $temp=[IO.Path]::GetFullPath([IO.Path]::GetTempPath()).TrimEnd([IO.Path]::DirectorySeparatorChar)+[IO.Path]::DirectorySeparatorChar
     $resolved=[IO.Path]::GetFullPath($locks)
-    if($resolved.StartsWith($temp,[StringComparison]::OrdinalIgnoreCase) -and ([IO.Path]::GetFileName($resolved) -match '^issuepilot-capacity-[a-f0-9]{32}$')){Remove-Item -LiteralPath $resolved -Recurse -Force}
+    if($cleanupSafe -and $resolved.StartsWith($temp,[StringComparison]::OrdinalIgnoreCase) -and ([IO.Path]::GetFileName($resolved) -match '^issuepilot-capacity-[a-f0-9]{32}$')){Remove-Item -LiteralPath $resolved -Recurse -Force}
 }
