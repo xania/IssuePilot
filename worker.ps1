@@ -4,6 +4,7 @@ param($ConfigPath,$repo,[int]$n,$checkout,$runDir,$cancel,$Provider,[ValidateSet
 # Validate/snapshot before any issue is claimed or model invoked.
 $codingStandards = Get-CodingStandards
 . "$PSScriptRoot/common.ps1"
+Initialize-DispatcherLockDirectory
 . "$PSScriptRoot/workspace.ps1"
 . "$PSScriptRoot/cloud-fallback.ps1"
 . "$PSScriptRoot/hybrid-review.ps1"
@@ -45,9 +46,7 @@ if($ExecutionTaskJson){
 }
 $script:latestImplementationReceipt=$null
 
-function Test-Cancellation {
-    if (Test-Path -LiteralPath $cancel) { throw 'Cancellation requested.' }
-}
+. "$PSScriptRoot/cancellation.ps1"
 function Invoke-Codex($Settings,$PromptText,$Sandbox,$OutputFile) {
     $selectedTask=Get-Variable -Name executionTask -ValueOnly -ErrorAction SilentlyContinue
     if($selectedTask){

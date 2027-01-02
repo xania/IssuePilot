@@ -54,7 +54,9 @@ if ($selectedProvider -eq 'Ollama') {
     if ($localModel -notmatch '^[A-Za-z0-9][A-Za-z0-9_.:/-]*$' -or $localModel -match '(?i)(:cloud$|-cloud$)') { throw 'Configure an installed local Ollama model, not a cloud model.' }
 }
 $locks = Join-Path ([Environment]::GetFolderPath('LocalApplicationData')) 'IssuePilot/locks'
-$null = New-Item -ItemType Directory -Path $locks -Force
+function Initialize-DispatcherLockDirectory {
+    $null = New-Item -ItemType Directory -Path $locks -Force
+}
 
 function Assert-LocalModelReady([string]$Model) {
     try { $tags = Invoke-RestMethod -Uri 'http://127.0.0.1:11434/api/tags' -TimeoutSec 5 }
