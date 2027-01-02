@@ -171,20 +171,20 @@ function Read-BoundedSandboxOutput(
     }
 }
 function Invoke-SandboxProbeProcess([string] $ProviderName,[string[]] $Arguments,[int]$TimeoutSeconds=60,[scriptblock]$CheckCancellation,[scriptblock]$BeforeStart,[ValidateRange(0,32768)][int]$MaxOutputCharacters=0,[ValidateRange(0,32768)][int]$MaxDiagnosticCharacters=0) {
-    # Reuse the same narrow child wrapper as real agents, but only run Codex's
+    # Use the dedicated validated child wrapper for Codex's
     # no-model sandbox command. Never alter the parent process environment.
-    $request = Join-Path ([IO.Path]::GetTempPath()) ("issuepilot-sandbox-probe-"+[guid]::NewGuid().ToString('N')+'.json')
+    $probeRequestPath = Join-Path ([IO.Path]::GetTempPath()) ("issuepilot-sandbox-probe-"+[guid]::NewGuid().ToString('N')+'.json')
     $proc = $null
     try {
-        @{executable=(Get-Command $cfg.codex.executable -ErrorAction Stop).Source;arguments=$Arguments;prompt=''} |
-            ConvertTo-Json -Depth 5 | Set-Content -LiteralPath $request
+        @{kind='sandbox-probe';executable=(Get-Command $cfg.codex.executable -ErrorAction Stop).Source;arguments=$Arguments;prompt=''} |
+            ConvertTo-Json -Depth 5 | Set-Content -LiteralPath $probeRequestPath
         $info = [Diagnostics.ProcessStartInfo]::new((Get-Process -Id $PID).Path)
         $info.UseShellExecute=$false
         $info.CreateNoWindow=$true
         $info.WorkingDirectory=$PSScriptRoot
         $info.RedirectStandardOutput=$info.RedirectStandardError=$true
         if ($ProviderName -eq 'Ollama') { Set-ProcessEnvironmentOverrides $info (Get-LocalAgentEnvironmentOverrides) }
-        foreach ($arg in @('-NoProfile','-File',"$PSScriptRoot/agent.ps1",$request)) { $info.ArgumentList.Add($arg) }
+        foreach ($arg in @('-NoProfile','-File',"$PSScriptRoot/sandbox-probe.ps1",$probeRequestPath)) { $info.ArgumentList.Add($arg) }
         if ($BeforeStart){& $BeforeStart}
         $proc=[Diagnostics.Process]::Start($info)
         if($MaxOutputCharacters -or $MaxDiagnosticCharacters){
@@ -210,7 +210,7 @@ function Invoke-SandboxProbeProcess([string] $ProviderName,[string[]] $Arguments
                 }
             } finally { $proc.Dispose() }
         }
-        Remove-Item -LiteralPath $request -ErrorAction SilentlyContinue
+        Remove-Item -LiteralPath $probeRequestPath -ErrorAction SilentlyContinue
     }
 }
 function Invoke-WindowsSandboxProbe([string] $ProviderName,[string] $PermissionProfile) {

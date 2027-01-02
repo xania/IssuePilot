@@ -79,3 +79,54 @@ if($IsWindows){
     if($calls.Count -ne 1 -or $message -notmatch 'No issues claimed. No legacy fallback attempted.'){throw 'Failed MXC probe proceeded or silently fell back'}
 }
 'PASS: explicit native backend config, both provider/profile flags, isolated child auth, fail-closed strict preflight'
+# Exercise the real dispatcher child-launcher in an isolated native process.
+# The executable is a harmless fixture, never Codex or a sandbox replacement.
+& {
+    foreach($name in 'Read-BoundedSandboxOutput','Invoke-SandboxProbeProcess'){
+        $definition=$ast.Find({param($node) $node -is [Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -eq $name},$true)
+        . ([scriptblock]::Create($definition.Extent.Text.Replace('$PSScriptRoot','$dispatcherRoot')))
+    }
+    $fixtureDir=Join-Path ([IO.Path]::GetTempPath()) ('issuepilot-no-model-probe-'+[guid]::NewGuid().ToString('N'))
+    $null=New-Item -ItemType Directory $fixtureDir
+    try{
+        $shim=Join-Path $fixtureDir 'probe-fixture.ps1'
+        $marker=Join-Path $fixtureDir 'invoked.txt'
+        $markerLiteral="'"+$marker.Replace("'","''")+"'"
+        @"
+[IO.File]::AppendAllText($markerLiteral,'invoked'+[Environment]::NewLine)
+if(`$args[0] -cne 'sandbox'){throw 'Unexpected fixture command'}
+if(`$args[2] -cnotin ':read-only',':workspace'){throw 'Missing fixture profile'}
+if(`$args -cnotcontains '--include-managed-config' -or `$args -cnotcontains 'windows.sandbox="mxc"'){throw 'Missing fixture strict flags'}
+'ISSUEPILOT_SANDBOX_OK'
+exit 0
+"@|Set-Content -LiteralPath $shim
+        $cfg=[pscustomobject]@{codex=[pscustomobject]@{executable=$shim;profile=$null}}
+        $dispatcherRoot=(Resolve-Path (Join-Path $PSScriptRoot '..')).Path
+
+        $shell=(Get-Process -Id $PID).Path
+        $argsList=@('sandbox','--permission-profile',':read-only','--include-managed-config','-c','windows.sandbox="mxc"','-C',$fixtureDir,'--',$shell,'-NoProfile','-Command','Write-Output "ISSUEPILOT_SANDBOX_OK"')
+        $request=[pscustomobject]@{head='fixture-outer-request'}
+        $script:callbackCount=0
+        $result=Invoke-SandboxProbeProcess Codex $argsList -TimeoutSeconds 30 -MaxOutputCharacters 4096 -MaxDiagnosticCharacters 4096 -BeforeStart {
+            if($request.head -cne 'fixture-outer-request'){throw 'Caller Request was shadowed by temporary path'}
+            $script:callbackCount++
+        }
+        if($result.ExitCode -ne 0 -or $result.Output.Trim() -cne 'ISSUEPILOT_SANDBOX_OK' -or $script:callbackCount -ne 1 -or @(Get-Content -LiteralPath $marker).Count -ne 1){throw ('Real no-model probe transport or callback failed: '+$result.Output+' '+$result.Diagnostic)}
+        $invalid=@(,(@('exec')+$argsList[1..($argsList.Count-1)]),,(@($argsList[0..3])+@('--model','fixture')+@($argsList[4..($argsList.Count-1)])))
+        foreach($bad in $invalid){
+            $r=Invoke-SandboxProbeProcess Codex ([string[]]$bad) -TimeoutSeconds 30
+            if($r.ExitCode -eq 0 -or @(Get-Content -LiteralPath $marker).Count -ne 1){throw 'No-model path accepted model or untrusted override'}
+        }
+        $modelRequest=Join-Path $fixtureDir 'model-without-lease.json'
+        @{kind='sandbox-probe';executable=$shim;arguments=$argsList;prompt=''}|ConvertTo-Json -Depth 5|Set-Content -LiteralPath $modelRequest
+        & $shell -NoProfile -File (Join-Path $dispatcherRoot 'agent.ps1') $modelRequest 2>&1|Out-Null
+        if($LASTEXITCODE -eq 0 -or @(Get-Content -LiteralPath $marker).Count -ne 1){throw 'Agent wrapper bypassed model lease via probe kind'}
+        'PASS: actual native no-model wrapper, managed flags and callback request identity; model/no-lease and unsafe probe flags rejected'
+    }finally {
+        foreach($name in 'probe-fixture.ps1','invoked.txt','model-without-lease.json'){
+            $file=Join-Path $fixtureDir $name
+            if(Test-Path -LiteralPath $file){Remove-Item -LiteralPath $file}
+        }
+        Remove-Item -LiteralPath $fixtureDir
+    }
+}
