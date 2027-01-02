@@ -3,20 +3,35 @@ $ErrorActionPreference='Stop'
 Set-StrictMode -Version Latest
 if(!$IsWindows){Write-Host 'Canonical qualification fixture requires Windows.';exit 0}
 $fixture=Join-Path ([IO.Path]::GetTempPath()) ('issuepilot-qualification-test-'+[guid]::NewGuid().ToString('N'))
-$null=New-Item -ItemType Directory -Path $fixture
+function New-OwnerControlledQualificationFixtureDirectory([string]$Path){
+    # The hosted runner may have Administrators as its token default owner.
+    # Inheriting the parent's DACL does not inherit its owner SID. Supply the
+    # exact owner and protected DACL atomically for each disposable test dir.
+    $full=[IO.Path]::GetFullPath($Path)
+    $fixtureFull=[IO.Path]::GetFullPath($fixture)
+    if($full -ine $fixtureFull -and !$full.StartsWith($fixtureFull+[IO.Path]::DirectorySeparatorChar,[StringComparison]::OrdinalIgnoreCase)){throw 'Fixture directory escaped its disposable root.'}
+    if(Test-Path -LiteralPath $full){throw 'Fixture directory unexpectedly exists.'}
+    $owner=[Security.Principal.WindowsIdentity]::GetCurrent().User
+    $acl=[Security.AccessControl.DirectorySecurity]::new()
+    $acl.SetOwner($owner);$acl.SetAccessRuleProtection($true,$false)
+    $inherit=[Security.AccessControl.InheritanceFlags]::ContainerInherit -bor [Security.AccessControl.InheritanceFlags]::ObjectInherit
+    $acl.AddAccessRule([Security.AccessControl.FileSystemAccessRule]::new($owner,[Security.AccessControl.FileSystemRights]::FullControl,$inherit,[Security.AccessControl.PropagationFlags]::None,[Security.AccessControl.AccessControlType]::Allow))
+    $directory=[IO.DirectoryInfo]::new($full)
+    [IO.FileSystemAclExtensions]::Create($directory,$acl)
+    # Check the actual on-disk owner and ACL; never substitute an identity
+    # or relax the production verifier to accommodate the hosted runner.
+    $actual=Get-Acl -LiteralPath $full -ErrorAction Stop
+    if($actual.GetOwner([Security.Principal.SecurityIdentifier]).Value -cne $owner.Value -or !$actual.AreAccessRulesProtected -or
+        @($actual.GetAccessRules($true,$true,[Security.Principal.SecurityIdentifier])|Where-Object {$_.AccessControlType -eq 'Allow' -and $_.IdentityReference.Value -cne $owner.Value}).Count){throw 'Fixture owner-only directory creation did not establish the expected identity.'}
+    return $directory
+}
 function Assert-Rejected([scriptblock]$Work,[string]$Message){$caught=$null;try{& $Work|Out-Null}catch{$caught=$_.Exception.Message};if(!$caught -or ($Message -and $caught -cne $Message)){throw 'Expected qualification rejection.'}}
 try{
-    if(!$env:CODEX_WINDOWS_SANDBOX_PACKAGE_FAMILY){
-        # Ordinary Windows CI prepares a real owner-only disposable parent.
-        # Do not edit ACLs in the strict sandbox; its denial is tested below.
-        $owner=[Security.Principal.WindowsIdentity]::GetCurrent().User
-        $acl=[Security.AccessControl.DirectorySecurity]::new()
-        $acl.SetOwner($owner);$acl.SetAccessRuleProtection($true,$false)
-        $inherit=[Security.AccessControl.InheritanceFlags]::ContainerInherit -bor [Security.AccessControl.InheritanceFlags]::ObjectInherit
-        foreach($sid in @($owner,[Security.Principal.SecurityIdentifier]::new('S-1-5-18'),[Security.Principal.SecurityIdentifier]::new('S-1-5-32-544'))){
-            $acl.AddAccessRule([Security.AccessControl.FileSystemAccessRule]::new($sid,[Security.AccessControl.FileSystemRights]::FullControl,$inherit,[Security.AccessControl.PropagationFlags]::None,[Security.AccessControl.AccessControlType]::Allow))
-        }
-        Set-Acl -LiteralPath $fixture -AclObject $acl -ErrorAction Stop
+    if($env:CODEX_WINDOWS_SANDBOX_PACKAGE_FAMILY){
+        # Preserve strict MXC's actual inherited ACL and its denial test.
+        $null=New-Item -ItemType Directory -Path $fixture
+    }else{
+        $null=New-OwnerControlledQualificationFixtureDirectory $fixture
     }
     $ConfigPath=Join-Path $fixture 'config.json'
     $testConfig=Get-Content "$PSScriptRoot/../implement.example.json" -Raw|ConvertFrom-Json
@@ -42,8 +57,28 @@ try{
     if(!(Test-Path -LiteralPath $locks -PathType Container)){throw 'Normal dispatcher lock directory was not created.'}
     $parent=Join-Path $fixture 'qualification'
     try{
-        $context=New-CanonicalQualificationRun $parent @($locks)
-        $other=New-CanonicalQualificationRun $parent @($locks)
+        if($env:CODEX_WINDOWS_SANDBOX_PACKAGE_FAMILY){
+            $context=New-CanonicalQualificationRun $parent @($locks)
+            $other=New-CanonicalQualificationRun $parent @($locks)
+        }else{
+            # Scope the creation adapter to these two allocator calls only.
+            # The production allocator still performs its actual unmodified
+            # owner/reparse/write-access checks on every on-disk directory.
+            $contexts=@(& {
+                function New-Item {
+                    [CmdletBinding()]
+                    param([ValidateSet('Directory')][string]$ItemType,[string]$Path)
+                    New-OwnerControlledQualificationFixtureDirectory $Path
+                }
+                New-CanonicalQualificationRun $parent @($locks)
+                New-CanonicalQualificationRun $parent @($locks)
+            })
+            if($contexts.Count -ne 2){throw 'Expected two real qualification runs.'}
+            $context=$contexts[0];$other=$contexts[1]
+            foreach($path in @($parent,$context.run,$context.state,$context.root,$context.locks,$other.run,$other.state,$other.root,$other.locks)){
+                $null=Assert-CanonicalQualificationDirectory $path
+            }
+        }
     }catch{
         # MXC itself adds write ACEs for its restricted identities to temporary
         # paths. The production owner-only allocator must reject them; normal
