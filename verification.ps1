@@ -81,7 +81,27 @@ function Get-VerificationWarningFingerprint([string]$Repository,$Warning) {
     return [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData([Text.Encoding]::UTF8.GetBytes($value))).ToLowerInvariant()
 }
 
-function Publish-RepositoryDiagnostics([string]$Repository,$Record,[string]$LockDirectory,[string]$ImplementationLabel='implement',[ValidateSet('verification-warning','review-followup')][string]$Category='verification-warning',[scriptblock]$ConfirmCurrent) {
+# Classify unresolved diagnosis, not the cause of NU1900. The enrolled
+# canonical verifier's validated receipt is evidence; issue metadata is not.
+function Get-VerificationWarningDiagnosticFingerprints([string]$Repository,$Record,$Policy,[string]$ExpectedHead,[string]$BaseSha) {
+    if (!(Test-CanonicalServiceHubPolicy $Policy)) { return }
+    if (!$Policy.PSObject.Properties['repository'] -or
+        $Repository -ine 'xania/ServiceHub' -or $Policy.repository -ine $Repository -or !$Record -or
+        !$Record.PSObject.Properties['repository'] -or $Record.repository -ine $Repository -or $Record.status -cne 'audit-pending' -or
+        !$Record.PSObject.Properties['warnings'] -or $Record.warnings -isnot [array] -or
+        !(Test-RepositoryVerificationRecord $Record $Policy $ExpectedHead $BaseSha)) {
+        throw 'Canonical warning receipt could not be verified.'
+    }
+    # One validated snapshot, not a revalidation per warning. If validation
+    # fails, reporting is deferred instead of downgrading to an agent queue.
+    if ($Record.PSObject.Properties['warnings']) {
+        foreach($warning in $Record.warnings){
+            if($warning.code -ceq 'NU1900'){Get-VerificationWarningFingerprint $Repository $warning}
+        }
+    }
+}
+
+function Publish-RepositoryDiagnostics([string]$Repository,$Record,[string]$LockDirectory,[string]$ImplementationLabel='implement',[ValidateSet('verification-warning','review-followup')][string]$Category='verification-warning',[scriptblock]$ConfirmCurrent,$ReceiptPolicy,[string]$ReceiptHead,[string]$ReceiptBase) {
     if (!$Record -or !$Record.PSObject.Properties['warnings'] -or !$Record.warnings.Count) { return $true }
     Assert-Repository $Repository
     if ($Record.head -cnotmatch '^[0-9a-f]{40}\z') { return $false }
@@ -99,6 +119,11 @@ function Publish-RepositoryDiagnostics([string]$Repository,$Record,[string]$Lock
         $names=$raw -split '\r?\n'
         $definitions=@(@{name=$Category;color='FBCA04'},@{name='priority-low';color='D4C5F9'},@{name=$ImplementationLabel;color='1D76DB'})
         if($review){$definitions+=@{name='review-followup-pending';color='FBCA04'}}
+        $pendingFingerprints=@()
+        if (!$review -and $ReceiptPolicy -and (Test-CanonicalServiceHubPolicy $ReceiptPolicy)) {
+            $pendingFingerprints=@(Get-VerificationWarningDiagnosticFingerprints $Repository $Record $ReceiptPolicy $ReceiptHead $ReceiptBase)
+            if($pendingFingerprints.Count){$definitions+=@{name='verification-diagnostic-pending';color='D4C5F9'}}
+        }
         foreach ($label in $definitions) {
             if ($label.name -notin $names) {
                 $null=Invoke-Checked gh @('label','create','--repo',$Repository,'--color',$label.color,'--',$label.name)
@@ -157,8 +182,14 @@ function Publish-RepositoryDiagnostics([string]$Repository,$Record,[string]$Lock
                 if(!$m.Success){throw 'Review follow-up creation identity not verified.'}
                 Enable-ReviewFollowup $Repository ([int]$m.Groups[1].Value) ([int]$Record.issue) $ImplementationLabel $Record $ConfirmCurrent
             }else{
+                $initialLabel=$ImplementationLabel
+                if($fingerprint -cin $pendingFingerprints){
+                    $initialLabel='verification-diagnostic-pending'
+                    $body+=[Environment]::NewLine+
+                        'Diagnostic pending: a validated local verifier receipt reported NU1900. Its bounded warning envelope does not establish the failing advisory source or a repository defect. Keep this warning unresolved until independently verified diagnosis is available. No automatic implementation or paid triage is scheduled. Mandatory security, build, test, review and CI gates are unchanged.'
+                }
                 $null=Invoke-Checked gh @('issue','create','-R',$Repository,'--title',$title,'--body',$body,
-                    '--label',$Category,'--label','priority-low','--label',$ImplementationLabel)
+                    '--label',$Category,'--label','priority-low','--label',$initialLabel)
             }
         }
         if ($Record.PSObject.Properties['warningsDropped'] -and $Record.warningsDropped -gt 0) {
@@ -174,8 +205,8 @@ function Publish-RepositoryDiagnostics([string]$Repository,$Record,[string]$Lock
 }
 
 
-function Publish-RepositoryVerificationWarnings([string]$Repository,$Record,[string]$LockDirectory,[string]$ImplementationLabel='implement') {
-    return (Publish-RepositoryDiagnostics $Repository $Record $LockDirectory $ImplementationLabel)
+function Publish-RepositoryVerificationWarnings([string]$Repository,$Record,[string]$LockDirectory,[string]$ImplementationLabel='implement',$ReceiptPolicy,[string]$ReceiptHead,[string]$ReceiptBase) {
+    return (Publish-RepositoryDiagnostics $Repository $Record $LockDirectory $ImplementationLabel -ReceiptPolicy $ReceiptPolicy -ReceiptHead $ReceiptHead -ReceiptBase $ReceiptBase)
 }
 
 function Enable-ReviewFollowup([string]$Repository,[int]$Number,[int]$Parent,[string]$ImplementationLabel,$Record,[scriptblock]$ConfirmCurrent) {
@@ -285,9 +316,27 @@ function Get-RepositoryCiWarnings([string]$Repository,$Evidence,[string]$Head) {
     }
 }
 
-function Publish-RepositoryCiWarnings([string]$Repository,$Evidence,[string]$Head,[string]$LockDirectory,[string]$ImplementationLabel) {
+function Publish-RepositoryCiWarnings([string]$Repository,$Evidence,[string]$Head,[string]$LockDirectory,[string]$ImplementationLabel,$ReceiptPolicy,$ReceiptRecord,[string]$ReceiptBase) {
     try {
         $warnings=@(Get-RepositoryCiWarnings $Repository $Evidence $Head | Sort-Object -Property code,location -Unique)
+        if (!$warnings.Count) {return}
+        # A matching NU1900 observation belongs to the persisted publisher,
+        # even if that publisher hit a transient failure. Only NU1900 depends
+        # on canonical correlation; other findings, including vulnerabilities,
+        # must still be reported when that evidence is uncertain.
+        if (Test-CanonicalServiceHubPolicy $ReceiptPolicy) {
+            if (@($warnings | Where-Object code -ceq 'NU1900').Count) {
+                try {
+                    $overlapping=@(Get-VerificationWarningDiagnosticFingerprints $Repository $ReceiptRecord $ReceiptPolicy $Head $ReceiptBase)
+                    $warnings=@($warnings | Where-Object {
+                        $_.code -cne 'NU1900' -or (Get-VerificationWarningFingerprint $Repository $_) -cnotin $overlapping
+                    })
+                } catch {
+                    Write-Warning "NU1900 CI warning correlation deferred in $Repository."
+                    $warnings=@($warnings | Where-Object code -cne 'NU1900')
+                }
+            }
+        }
         if (!$warnings.Count) {return}
         $record=[pscustomobject]@{head=$Head;warnings=@($warnings | Select-Object -First 20);warningsDropped=[Math]::Max(0,$warnings.Count-20)}
         $null=Publish-RepositoryVerificationWarnings $Repository $record $LockDirectory $ImplementationLabel
@@ -305,7 +354,7 @@ function Publish-PersistedVerificationWarnings($Policy,[string]$Repository,[stri
         $fingerprints=@($record.warnings | ForEach-Object { Get-VerificationWarningFingerprint $Repository $_ } | Sort-Object -Unique)
         $receiptKey=([string]$record.adapterHash)+':'+$BaseSha+':'+($fingerprints -join ',')
         if ($receipt -and $receipt.PSObject.Properties['receiptKey'] -and $receipt.receiptKey -ceq $receiptKey) { return }
-        if (Publish-RepositoryVerificationWarnings $Repository $record $LockDirectory $ImplementationLabel) {
+        if (Publish-RepositoryVerificationWarnings $Repository $record $LockDirectory $ImplementationLabel -ReceiptPolicy $Policy -ReceiptHead $Head -ReceiptBase $BaseSha) {
             Write-HybridRecord "warnings-reported-$Head" @{head=$Head;reported=$true;receiptKey=$receiptKey}
         }
     } catch {

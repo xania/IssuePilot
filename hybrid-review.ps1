@@ -269,7 +269,7 @@ function Get-ExactReviewChecks([string]$Sha,[string]$BaseSha,[switch]$ReadOnly,[
     if ($state -ceq 'passed' -and $repo -ceq 'xania/IssuePilot' -and 'Plan CI' -cin $all.Names) {
         if (!$current.PSObject.Properties['labels']) {$state='unverified'} else {$state=Get-CiSelectionFreshness $repo $current.number $Sha @($current.labels | ForEach-Object {$_.name}) $all.Names}
     }
-    if (!$ReadOnly -and $state -ceq 'passed' -and $ciEvidence -and @($ciEvidence.runs | Where-Object { $_.PSObject.Properties['annotationCount'] -and $_.annotationCount -gt 0 }).Count) { Publish-RepositoryCiWarnings $repo $ciEvidence $Sha $locks $labels.implement }
+    if (!$ReadOnly -and $state -ceq 'passed' -and $ciEvidence -and @($ciEvidence.runs | Where-Object { $_.PSObject.Properties['annotationCount'] -and $_.annotationCount -gt 0 }).Count) { Publish-RepositoryCiWarnings $repo $ciEvidence $Sha $locks $labels.implement -ReceiptPolicy $policy -ReceiptRecord $verification -ReceiptBase $BaseSha }
     return [pscustomobject]@{Current=$current;State=$state;Required=$required.State;All=$all.State;Runs=$runs}
 }
 function Requeue-StaleReview($Current,[string]$Sha,[string]$BaseSha) {
