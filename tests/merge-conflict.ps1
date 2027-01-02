@@ -280,7 +280,7 @@ try {
     Assert-True ((Get-PhaseRank 'triage') -lt (Get-PhaseRank 'repair')) 'Triage phase preference'
     Assert-True ((Get-PhaseRank 'repair') -lt (Get-PhaseRank 'merge-conflict')) 'Repair phase preference'
     Assert-True ((Get-PhaseRank 'merge-conflict') -lt (Get-PhaseRank 'implement')) 'Conflict phase preference'
-    Assert-True (!(Test-JobCapacity 'merge-conflict' @('implement') 'Codex' 5 3)) 'Second implementation allowed'
+    Assert-True (!(Test-JobCapacity 'merge-conflict' @('implement','review','triage','repair','cloud-review') 'Codex' 5 3)) 'Sixth worker allowed'
     Assert-True (!(Test-JobMode 'merge-conflict' 'Review')) 'Review-only writes code'
     $prFixture.mergeable='UNKNOWN';Assert-True ((Get-JobKind $issue $repo) -eq 'merge-conflict') 'UNKNOWN behind branch bypassed priority'
     $prFixture.mergeable='CONFLICTING';$prFixture.isCrossRepository=$true;Assert-True (!(Test-ManagedIntegrationCandidate $prFixture 1 $repo)) 'Cross-repository conflict'

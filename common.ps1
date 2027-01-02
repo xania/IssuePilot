@@ -37,6 +37,7 @@ $labels = $cfg.labels
 $statusLabels = @($labels.implement,$labels.inProgress,$labels.review,$labels.approved,$labels.changes,$labels.human,$labels.error)
 if (@($statusLabels | Sort-Object -Unique).Count -ne 7 -or
     @($statusLabels | Where-Object { $_ -notmatch '^[\w-]+$' }).Count) { throw 'Configure seven distinct workflow label names (letters, digits, underscores or hyphens).' }
+if (!$cfg.PSObject.Properties['maxAgents']) { $cfg | Add-Member -NotePropertyName maxAgents -NotePropertyValue 5 }
 if ([int]$cfg.maxAgents -notin 1..5 -or [int]$cfg.pollSeconds -lt 1 -or [int]$cfg.codex.maxFallbackAttempts -notin 0..5) { throw 'Invalid concurrency, polling interval or fallback count.' }
 # Legacy configurations remain compatible; new/local configs choose the default.
 $requestedProvider = Get-Variable -Name Provider -ValueOnly -ErrorAction SilentlyContinue
@@ -45,8 +46,6 @@ if ($selectedProvider -notin 'Codex','Ollama') { throw 'Provider must be Codex o
 $localModel = if ($cfg.PSObject.Properties['ollamaModel']) { [string]$cfg.ollamaModel } else { 'issuepilot-qwen3:4b' }
 if ($selectedProvider -eq 'Ollama') {
     if ($localModel -notmatch '^[A-Za-z0-9][A-Za-z0-9_.:/-]*$' -or $localModel -match '(?i)(:cloud$|-cloud$)') { throw 'Configure an installed local Ollama model, not a cloud model.' }
-    # The laptop has one small GPU; do not compete for VRAM.
-    $cfg.maxAgents = 1
 }
 $locks = Join-Path ([Environment]::GetFolderPath('LocalApplicationData')) 'IssuePilot/locks'
 $null = New-Item -ItemType Directory -Path $locks -Force
@@ -301,13 +300,15 @@ function Test-ImplementationKind([string]$Kind) {
 }
 function Test-CloudTriageKind([string]$Kind) { return $Kind -in 'triage','cloud-review' }
 function Test-JobCapacity([string]$Kind,[string[]]$ActiveKinds,[string]$Provider,[int]$MaxAgents,[int]$MaxTriageAgents) {
-    if($Kind -eq 'ci-gate'){return 'ci-gate' -notin $ActiveKinds}
-    if (Test-CloudTriageKind $Kind) { return @($ActiveKinds|Where-Object {Test-CloudTriageKind $_}).Count -lt $MaxTriageAgents }
-    # Any implementation, local or paid fallback, is exclusive; triage has a separate pool.
-    if ((Test-ImplementationKind $Kind) -and @($ActiveKinds|Where-Object {Test-ImplementationKind $_}).Count) { return $false }
-    $nonTriage=@($ActiveKinds|Where-Object {$_ -ne 'ci-gate' -and !(Test-CloudTriageKind $_)}).Count
-    if ($Provider -eq 'Ollama') { return $nonTriage -lt 1 }
-    return $nonTriage -lt $MaxAgents
+    if($Kind -in 'ci-gate','closed'){return $Kind -notin $ActiveKinds}
+    $activeAI=@($ActiveKinds|Where-Object {$_ -notin 'ci-gate','closed'})
+    if ($MaxAgents -notin 1..5 -or $activeAI.Count -ge $MaxAgents) {return $false}
+    if (Test-CloudTriageKind $Kind) {return @($activeAI|Where-Object {Test-CloudTriageKind $_}).Count -lt $MaxTriageAgents}
+    # The local executor remains serialized; paid reviews/triage share the total.
+    if ($Provider -eq 'Ollama' -and (Test-ImplementationKind $Kind)) {
+        return @($activeAI|Where-Object {Test-ImplementationKind $_}).Count -eq 0
+    }
+    return $true
 }
 function Test-IssueClaimed([string]$Key,[string]$LockDirectory) {
     try {
@@ -322,28 +323,23 @@ function Test-IssueClaimed([string]$Key,[string]$LockDirectory) {
     }
 }
 function Get-WorkflowPool([string]$Kind) {
-    if(Test-ImplementationKind $Kind){return 'implementation'}
-    if(Test-CloudTriageKind $Kind){return 'triage'}
+    if($Kind -notin 'ci-gate','closed'){return 'agent'}
 }
-function Get-GlobalWorkflowCapacity([string]$Pool,[int]$MaxTriageAgents,[string]$LockDirectory) {
-    # Read-only observation; workers still acquire the actual lock atomically.
-    if($Pool -eq 'implementation'){return [int](!(Test-IssueClaimed 'implementation-agent' $LockDirectory))}
-    if($Pool -eq 'triage' -and $MaxTriageAgents -gt 0){
-        return @(1..$MaxTriageAgents | Where-Object {!(Test-IssueClaimed "triage-agent-$_" $LockDirectory)}).Count
-    }
-    return 0
+function Get-GlobalWorkflowCapacity([string]$Pool,[int]$MaxAgents,[string]$LockDirectory) {
+    # Observation only; the worker atomically holds one shared slot across phases.
+    if($Pool -ne 'agent' -or $MaxAgents -notin 1..5){return 0}
+    return @(1..$MaxAgents | Where-Object {!(Test-IssueClaimed "ai-agent-$_" $LockDirectory)}).Count
 }
-function Get-GlobalWorkflowDeferral([string]$Kind,[int]$MaxTriageAgents,[string]$LockDirectory) {
+function Get-GlobalWorkflowDeferral([string]$Kind,[int]$MaxAgents,[string]$LockDirectory) {
     $pool=Get-WorkflowPool $Kind
-    if($pool -and (Get-GlobalWorkflowCapacity $pool $MaxTriageAgents $LockDirectory) -le 0){return "machine-wide $pool capacity occupied"}
+    if($pool -and (Get-GlobalWorkflowCapacity $pool $MaxAgents $LockDirectory) -le 0){return 'machine-wide agent capacity occupied'}
 }
-function Get-AvailableWorkflowSlot([string]$Kind,[int]$MaxTriageAgents) {
-    if(Test-CloudTriageKind $Kind){
-        foreach($slot in 1..$MaxTriageAgents){
-            $handle=Enter-Lock "triage-agent-$slot"
-            if($handle){return $handle}
-        }
-    }elseif(Test-ImplementationKind $Kind){return (Enter-Lock 'implementation-agent')}
+function Get-AvailableWorkflowSlot([string]$Kind,[int]$MaxAgents) {
+    if(!(Get-WorkflowPool $Kind) -or $MaxAgents -notin 1..5){return}
+    foreach($slot in 1..$MaxAgents){
+        $handle=Enter-Lock "ai-agent-$slot"
+        if($handle){return $handle}
+    }
 }
 function Enter-Lock($Key) {
     try { return [IO.File]::Open((Join-Path $locks "$Key.lock"),'OpenOrCreate','ReadWrite','None') }
@@ -693,9 +689,8 @@ function Get-StartDeferral($Candidate,$ActiveItems,[string]$Provider,[int]$MaxAg
         return 'same-priority diagnosis active'
     }
     # Reserve the slot for an earlier implementation waiting on diagnosis.
-    $nonTriageCount = @($activeKinds | Where-Object {$_ -ne 'ci-gate' -and !(Test-CloudTriageKind $_)}).Count
-    $capacity = if ($Provider -eq 'Ollama') {1} else {$MaxAgents}
-    $usesReservedSlot = (Test-ImplementationKind $Candidate.Kind) -or ($Candidate.Kind -eq 'review' -and $nonTriageCount -ge ($capacity-1))
+    $activeCount = @($activeKinds | Where-Object {$_ -notin 'ci-gate','closed'}).Count
+    $usesReservedSlot = (Test-ImplementationKind $Candidate.Kind) -or ((Get-WorkflowPool $Candidate.Kind) -and $activeCount -ge ($MaxAgents-1))
     if ($usesReservedSlot -and $DiagnosisWaitingPriority -and
         (Get-IssuePriorityRank $Candidate.Priority) -gt (Get-IssuePriorityRank $DiagnosisWaitingPriority)) {
         return 'higher-priority implementation waiting for diagnosis'

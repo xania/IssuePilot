@@ -97,7 +97,7 @@ $high = $ordered | Where-Object Number -eq 8
 $normal = $ordered | Where-Object Number -eq 10
 $low = $ordered | Where-Object Number -eq 3
 $working = @([pscustomobject]@{Kind='implement';Priority='normal'})
-if ((Get-StartDeferral $high $working Codex 2 1 $false $false) -ne 'capacity occupied' -or
+if ((Get-StartDeferral $high $working Codex 1 1 $false $false) -ne 'capacity occupied' -or
     (Get-StartDeferral $normal $working Codex 2 1 $false $true) -or
     (Get-StartDeferral $low $working Codex 2 1 $false $true) -ne 'higher-priority work waiting for capacity' -or
     (Get-StartDeferral $high @() Codex 2 1 $false $false)) {
@@ -113,8 +113,8 @@ $normalImplementation = $ordered | Where-Object Number -eq 4
 $highDeferral = Get-StartDeferral $high $highTriage Codex 2 1 $false $false
 if ($highDeferral -ne 'same-priority diagnosis active' -or
     (Get-StartDeferral $normalImplementation $highTriage Codex 2 1 $false $true $false $high.Priority) -ne 'higher-priority implementation waiting for diagnosis' -or
-    (Get-StartDeferral $normal $highTriage Codex 2 1 $false $true $false $high.Priority) -or
-    (Get-StartDeferral $normal $highTriage Ollama 1 1 $false $true $false $high.Priority) -ne 'higher-priority implementation waiting for diagnosis' -or
+    (Get-StartDeferral $normal $highTriage Codex 3 1 $false $true $false $high.Priority) -or
+    (Get-StartDeferral $normal $highTriage Ollama 2 1 $false $true $false $high.Priority) -ne 'higher-priority implementation waiting for diagnosis' -or
     (Get-StartDeferral $normalImplementation $highTriage Codex 2 1 $false $false) -or
     (Get-StartDeferral $high @() Codex 2 1 $false $false)) {
     throw 'Diagnosis must reserve the implementation slot for eligible higher-priority work while leaving independent slots usable'
@@ -146,9 +146,9 @@ if (($duringPause.Number -join ',') -ne '4' -or ($afterPause.Number -join ',') -
     throw 'Paid review must yield to local work while paused and regain priority after recovery without preempting active work'
 }
 # Reserve the shared slot only when a lower-priority review would consume the last one.
-if ((Get-StartDeferral $normal $highTriage Codex 1 1 $false $true $false 'high') -ne 'higher-priority implementation waiting for diagnosis' -or
-    (Get-StartDeferral $normal @($highTriage + @([pscustomobject]@{Kind='review';Priority='normal'})) Codex 2 1 $false $true $false 'high') -ne 'higher-priority implementation waiting for diagnosis' -or
-    (Get-StartDeferral $normal @($highTriage + @([pscustomobject]@{Kind='review';Priority='normal'})) Codex 3 1 $false $true $false 'high')) {
+if ((Get-StartDeferral $normal $highTriage Codex 2 1 $false $true $false 'high') -ne 'higher-priority implementation waiting for diagnosis' -or
+    (Get-StartDeferral $normal @($highTriage + @([pscustomobject]@{Kind='review';Priority='normal'})) Codex 3 1 $false $true $false 'high') -ne 'higher-priority implementation waiting for diagnosis' -or
+    (Get-StartDeferral $normal @($highTriage + @([pscustomobject]@{Kind='review';Priority='normal'})) Codex 4 1 $false $true $false 'high')) {
     throw 'Shared review capacity consumed the final slot reserved for high-priority implementation'
 }
 $fixtureDir=Join-Path ([IO.Path]::GetTempPath()) ('issuepilot-priority-recovery-'+[guid]::NewGuid().ToString('N'))
@@ -158,7 +158,7 @@ try {
     # The worker must immediately return unstarted; newly discovered high
     # priority work wins the next selection, not the previous waiting worker.
     $locks=$fixtureDir
-    $held=[IO.File]::Open((Join-Path $locks 'implementation-agent.lock'),'OpenOrCreate','ReadWrite','None')
+    $held=[IO.File]::Open((Join-Path $locks 'ai-agent-1.lock'),'OpenOrCreate','ReadWrite','None')
     try {
         $watch=[Diagnostics.Stopwatch]::StartNew()
         if(Get-AvailableWorkflowSlot 'implement' 1){throw 'Capacity-busy work acquired a slot'}
@@ -167,7 +167,7 @@ try {
         $ast=[Management.Automation.Language.Parser]::ParseFile("$PSScriptRoot/../common.ps1",[ref]$null,[ref]$null)
         $definition=$ast.Find({param($node)$node -is [Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -eq 'Test-IssueClaimed'},$true)
         . ([scriptblock]::Create($definition.Extent.Text))
-        if((Get-GlobalWorkflowDeferral 'implement' 1 $locks) -cne 'machine-wide implementation capacity occupied'){throw 'External capacity was not observed'}
+        if((Get-GlobalWorkflowDeferral 'implement' 1 $locks) -cne 'machine-wide agent capacity occupied'){throw 'External capacity was not observed'}
         $newHigh=New-Issue 'fixture/beta' 99 'implement' @('priority-high')
         $newCandidate=[pscustomobject]@{Key='fixture!beta!99';Repo='fixture/beta';Number=99;Kind='implement';Priority='high';Created=$newHigh.created_at}
         $pendingLow=[pscustomobject]@{Key='fixture!alpha!4';Repo='fixture/alpha';Number=4;Kind='implement';Priority='low';Created=[datetime]::new(2026,1,1)}
@@ -177,13 +177,13 @@ try {
     $chosen=Get-AvailableWorkflowSlot $next[0].Kind 1
     if(!$chosen){throw 'Free capacity was not available to new high-priority work'}
     $chosen.Dispose()
-    $triage1=Enter-Lock 'triage-agent-1'
-    $triage2=Enter-Lock 'triage-agent-2'
+    $triage1=Enter-Lock 'ai-agent-1'
+    $triage2=Enter-Lock 'ai-agent-2'
     try {
-        if((Get-GlobalWorkflowCapacity 'triage' 3 $locks) -ne 1){throw 'Partial external occupancy ignored'}
+        if((Get-GlobalWorkflowCapacity 'agent' 3 $locks) -ne 1){throw 'Partial external occupancy ignored'}
         $slot=Get-AvailableWorkflowSlot 'cloud-review' 3
         if(!$slot){throw 'Last shared slot not available'}
-        try {if((Get-GlobalWorkflowCapacity 'triage' 3 $locks) -ne 0){throw 'Last shared slot double counted'}}finally{$slot.Dispose()}
+        try {if((Get-GlobalWorkflowCapacity 'agent' 3 $locks) -ne 0){throw 'Last shared slot double counted'}}finally{$slot.Dispose()}
     }finally{$triage1.Dispose();$triage2.Dispose()}
     $recoveryKey='fixture!alpha!1'
     'pending'|Set-Content (Join-Path $fixtureDir "$recoveryKey.cloud-fallback")
@@ -197,7 +197,7 @@ try {
     }
     '{"state":"pending"}'|Set-Content (Join-Path $fixtureDir "$recoveryKey.correction.json")
     if (Test-PendingPaidRecovery 'recover' 'Ollama' $true $fixtureDir $recoveryKey) {throw 'Local correction was misclassified as paid recovery'}
-} finally { Remove-Item -LiteralPath (Join-Path $fixtureDir "$recoveryKey.cloud-fallback"),(Join-Path $fixtureDir "$recoveryKey.correction.json") -ErrorAction SilentlyContinue; Remove-Item -LiteralPath (Join-Path $fixtureDir 'implementation-agent.lock'),(Join-Path $fixtureDir 'triage-agent-1.lock'),(Join-Path $fixtureDir 'triage-agent-2.lock'),(Join-Path $fixtureDir 'triage-agent-3.lock') -ErrorAction SilentlyContinue; Remove-Item -LiteralPath $fixtureDir -ErrorAction SilentlyContinue }
+} finally { Remove-Item -LiteralPath (Join-Path $fixtureDir "$recoveryKey.cloud-fallback"),(Join-Path $fixtureDir "$recoveryKey.correction.json") -ErrorAction SilentlyContinue; Remove-Item -LiteralPath (Join-Path $fixtureDir 'ai-agent-1.lock'),(Join-Path $fixtureDir 'ai-agent-1.lock'),(Join-Path $fixtureDir 'ai-agent-2.lock'),(Join-Path $fixtureDir 'ai-agent-3.lock') -ErrorAction SilentlyContinue; Remove-Item -LiteralPath $fixtureDir -ErrorAction SilentlyContinue }
 'PASS: issue priority across scopes and phases, scheduler gates, capacity and quota deferrals'
 
 # Real dispatcher loop with only external issue/model boundaries replaced.
@@ -317,7 +317,7 @@ try {
     if($Number -in 4,5,7){
         if($Number -eq 4){Start-Sleep -Milliseconds 700}
         $slotNumber=if($Number -eq 7){1}else{3}
-        $slot=[IO.File]::Open((Join-Path $dir "appdata/IssuePilot/locks/triage-agent-$slotNumber.lock"),'OpenOrCreate','ReadWrite','None')
+        $slot=[IO.File]::Open((Join-Path $dir "appdata/IssuePilot/locks/ai-agent-$slotNumber.lock"),'OpenOrCreate','ReadWrite','None')
         'acquired'|Set-Content -LiteralPath (Join-Path $RunDir 'workflow-slot-acquired')
     }
     $Number|Add-Content -LiteralPath (Join-Path $dir 'started-order')
@@ -330,21 +330,22 @@ try {
 }finally{if($slot){$slot.Dispose()}}
 '@ | Set-Content -LiteralPath "$fixtureScripts/worker.ps1"
     $config=Get-Content "$PSScriptRoot/../implement.example.json" -Raw|ConvertFrom-Json
-    $config.provider='Codex';$config.cloneRoot="$fixtureRoot/clones";$config.stateDirectory="$fixtureRoot/state";$config.owners=@('fixture');$config.maxAgents=1;$config.maxTriageAgents=3
+    $config.provider='Codex';$config.cloneRoot="$fixtureRoot/clones";$config.stateDirectory="$fixtureRoot/state";$config.owners=@('fixture');$config.maxAgents=3;$config.maxTriageAgents=3
     $config.hybridReview=$true;$config.errorTriage=$true;$config.autoMerge=$false
     $config|ConvertTo-Json -Depth 8|Set-Content -LiteralPath "$fixtureRoot/config.json"
     $fixtureLocks=Join-Path $fixtureRoot 'appdata/IssuePilot/locks'
     $null=New-Item -ItemType Directory $fixtureLocks -Force
-    $slot1=[IO.File]::Open((Join-Path $fixtureLocks 'triage-agent-1.lock'),'OpenOrCreate','ReadWrite','None')
-    $slot2=[IO.File]::Open((Join-Path $fixtureLocks 'triage-agent-2.lock'),'OpenOrCreate','ReadWrite','None')
+    $slot1=[IO.File]::Open((Join-Path $fixtureLocks 'ai-agent-1.lock'),'OpenOrCreate','ReadWrite','None')
+    $slot2=[IO.File]::Open((Join-Path $fixtureLocks 'ai-agent-2.lock'),'OpenOrCreate','ReadWrite','None')
     try {
         'yes'|Set-Content -LiteralPath "$fixtureRoot/dryrun"
         $preview=(& "$fixtureScripts/implement.ps1" -Repo fixture/project -ConfigPath "$fixtureRoot/config.json" -Mode Pipeline -DryRun 6>&1|Out-String)
-        if($preview -notmatch '(?m)^cloud-review fixture/project#4\b' -or $preview -notmatch 'Deferred fixture/project#5\b.*machine-wide triage capacity occupied' -or $preview -match '(?m)^cloud-review fixture/project#5\b'){throw "Partial shared capacity dry run failed: $preview"}
+        if($preview -notmatch '(?m)^cloud-review fixture/project#4\b' -or $preview -notmatch 'Deferred fixture/project#5\b.*machine-wide agent capacity occupied' -or $preview -match '(?m)^cloud-review fixture/project#5\b'){throw "Partial shared capacity dry run failed: $preview"}
         & "$fixtureScripts/implement.ps1" -Repo fixture/project -ConfigPath "$fixtureRoot/config.json" -Mode Pipeline
         if(((Get-Content -LiteralPath "$fixtureRoot/started-order") -join ',') -cne '4,5'){throw 'Lower priority review raced for the final shared slot'}
         Remove-Item -LiteralPath "$fixtureRoot/started-order"
     }finally{$slot1.Dispose();$slot2.Dispose();Remove-Item -LiteralPath "$fixtureRoot/dryrun"}
+    $config.maxAgents=1;$config|ConvertTo-Json -Depth 8|Set-Content -LiteralPath "$fixtureRoot/config.json"
     & "$fixtureScripts/implement.ps1" -Repo fixture/project -ConfigPath "$fixtureRoot/config.json" -Mode Implement
     if(((Get-Content -LiteralPath "$fixtureRoot/started-order") -join ',') -cne '1,3,2'){throw 'Dispatcher did not refresh and prioritize newly promoted waiting issue'}
     Remove-Item -LiteralPath "$fixtureRoot/started-order","$fixtureRoot/promoted","$fixtureRoot/done-1","$fixtureRoot/done-2","$fixtureRoot/done-3"

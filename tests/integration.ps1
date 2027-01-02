@@ -189,7 +189,7 @@ try {
     # agents. A known quota pause interrupts the other agent and preserves edits.
     'implement' | Set-Content "$dir/12"
     'implement' | Set-Content "$dir/13"
-    # Prepare issue 13's PR first. A cloud review and one implementation can now overlap; two implementations cannot.
+    # Prepare issue 13's PR first. A cloud review and an implementation can overlap within the shared total.
     & $dispatcher -Mode Implement -ConfigPath "$dir/config.json" -Repo fixture/project -IssueNumber 13
     if ((Get-Content "$dir/13") -ne 'agent-review') { throw 'Parallel review fixture was not prepared' }
     $scriptPath = (Resolve-Path $dispatcher).Path

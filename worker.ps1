@@ -541,10 +541,10 @@ try {
     }
     $pendingPaidRecovery = Test-PendingPaidRecovery $kind $selectedProvider $AllowCloudFallback $locks $key
     if ((Test-JobUsesPaidModel $kind $selectedProvider $pendingPaidRecovery) -and (Get-BlockingUsagePause)) { throw (New-UsagePauseError) }
-    if ((Test-ImplementationKind $kind) -or (Test-CloudTriageKind $kind)) {
+    if (Get-WorkflowPool $kind) {
         if ((Test-CloudTriageKind $kind) -and ($MaxTriageAgents -notin 1..5)) { throw 'Invalid triage capacity.' }
         Test-Cancellation
-        $workflowSlot=Get-AvailableWorkflowSlot $kind $MaxTriageAgents
+        $workflowSlot=Get-AvailableWorkflowSlot $kind $cfg.maxAgents
         if(!$workflowSlot){
             # Do not keep a stale priority selection while another dispatcher
             # owns the machine-wide slot; return to the freshly sorted queue.

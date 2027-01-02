@@ -3,37 +3,78 @@ $worker=Join-Path $PSScriptRoot '../common.ps1'
 $t=$null;$e=$null
 $ast=[System.Management.Automation.Language.Parser]::ParseFile($worker,[ref]$t,[ref]$e)
 if($e.Count){throw ($e|Out-String)}
-foreach($name in 'Test-ImplementationKind','Test-CloudTriageKind','Test-JobCapacity','Test-IssueClaimed','Enter-Lock','Move-StateFileWithRetry'){
+foreach($name in 'Test-ImplementationKind','Test-CloudTriageKind','Test-JobCapacity','Test-IssueClaimed','Enter-Lock','Move-StateFileWithRetry','Get-WorkflowPool','Get-AvailableWorkflowSlot','Get-GlobalWorkflowCapacity'){
     $def=$ast.Find({param($x) $x -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $x.Name -eq $name},$true)
     if(!$def){throw "Missing function $name"}
     . ([scriptblock]::Create($def.Extent.Text))
 }
-if (!(Test-JobCapacity 'triage' @('implement','triage','cloud-review') 'Ollama' 1 3)) {throw 'Cloud triage cannot use third slot'}
-if (Test-JobCapacity 'cloud-review' @('implement','triage','cloud-review','triage') 'Ollama' 1 3) {throw 'Exceeded cloud pool'}
-if (Test-JobCapacity 'repair' @('implement','triage') 'Ollama' 1 3) {throw 'Concurrent local implementation allowed'}
-if (!(Test-JobCapacity 'repair' @('triage','cloud-review','triage') 'Ollama' 1 3)) {throw 'Cloud work blocked local repair'}
-if (Test-JobCapacity 'implement' @('repair') 'Codex' 5 3) {throw 'Provider override allowed a second implementation'}
-if (!(Test-JobCapacity 'review' @('implement') 'Codex' 5 3)) {throw 'Independent cloud review blocked'}
-if(!(Test-JobCapacity 'ci-gate' @('implement') 'Codex' 1 3) -or !(Test-JobCapacity 'implement' @('ci-gate') 'Codex' 1 3) -or (Test-JobCapacity 'ci-gate' @('ci-gate') 'Codex' 1 3)){throw 'Status-only gate consumes a model slot or duplicates itself'}
+if (!(Test-JobCapacity 'triage' @('implement','triage','cloud-review') 'Ollama' 5 3)) {throw 'Third cloud triage slot unavailable'}
+if (Test-JobCapacity 'cloud-review' @('implement','triage','cloud-review','triage') 'Ollama' 5 3) {throw 'Exceeded dispatcher cloud subset'}
+if (Test-JobCapacity 'repair' @('implement','triage') 'Ollama' 5 3) {throw 'Concurrent local implementation allowed'}
+if (!(Test-JobCapacity 'repair' @('triage','cloud-review','triage') 'Ollama' 5 3)) {throw 'Cloud work blocked local repair'}
+if (!(Test-JobCapacity 'implement' @('repair') 'Codex' 5 3)) {throw 'Cloud implementation concurrency unavailable'}
+$five=@('implement','recover','repair','triage','review')
+foreach($kind in 'implement','recover','repair','repair-recover','merge-conflict','review','cloud-review','triage'){
+    if(Test-JobCapacity $kind $five 'Codex' 5 3){throw "Sixth $kind allowed"}
+}
+if(!(Test-JobCapacity 'ci-gate' $five 'Codex' 5 3) -or !(Test-JobCapacity 'implement' @('ci-gate') 'Codex' 1 3) -or (Test-JobCapacity 'ci-gate' @('ci-gate') 'Codex' 1 3)){throw 'Status-only gate consumes a model slot or duplicates itself'}
 $locks=(New-Item -ItemType Directory -Path (Join-Path ([IO.Path]::GetTempPath()) ('issuepilot-capacity-'+[guid]::NewGuid().ToString('N')))).FullName
 $one=$null;$two=$null
 try {
     if ((Test-IssueClaimed 'fixture!project!1' $locks) -or (Test-Path "$locks/fixture!project!1.lock")) { throw 'Claim check modified a missing lock' }
     $issueClaim=Enter-Lock 'fixture!project!1'
     try {
-        if (!(Test-IssueClaimed 'fixture!project!1' $locks)) { throw 'Queue missed an existing issue claim' }
+        if (!(Test-IssueClaimed 'fixture!project!1' $locks) -or (Enter-Lock 'fixture!project!1')) { throw 'Duplicate issue claim was not denied' }
     } finally { $issueClaim.Dispose() }
     if (Test-IssueClaimed 'fixture!project!1' $locks) { throw 'Stale lock file counted as an active claim' }
-    $one=Enter-Lock 'implementation-agent'
-    $two=Enter-Lock 'implementation-agent'
-    if (!$one -or $two) {throw 'Cross-worker implementation lock not exclusive'}
-    $three=Enter-Lock 'triage-agent-1'
-    if(!$three){throw 'Separate triage lock unavailable'}
-    $three.Dispose()
-    $one.Dispose();$one=$null
-    $two=Enter-Lock 'implementation-agent'
-    if(!$two){throw 'Implementation slot not released'}
-
+    $local=Enter-Lock 'ollama-agent'
+    try{if(!$local -or (Enter-Lock 'ollama-agent')){throw 'Local model execution lock lost exclusivity'}}finally{if($local){$local.Dispose()}}
+    $defs=@('Enter-Lock','Get-WorkflowPool','Get-AvailableWorkflowSlot'|ForEach-Object {
+        $name=$_;$ast.Find({param($x) $x -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $x.Name -eq $name},$true).Extent.Text
+    })
+    $jobs=@()
+    try {
+        foreach($kind in 'implement','repair','merge-conflict','review','triage'){
+            $ready=Join-Path $locks "$kind.ready"
+            $jobs+=Start-Job -ArgumentList ($defs -join [Environment]::NewLine),$locks,$kind,$ready -ScriptBlock {
+                param($def,$locks,$kind,$ready)
+                . ([scriptblock]::Create($def))
+                $slot=Get-AvailableWorkflowSlot $kind 5
+                if(!$slot){throw "Could not claim $kind"}
+                try{
+                    [IO.File]::WriteAllText($ready,$slot.Name)
+                    $deadline=[datetime]::UtcNow.AddSeconds(60)
+                    while([datetime]::UtcNow -lt $deadline){
+                        if(Test-Path -LiteralPath (Join-Path $locks "$kind.crash")){[Environment]::Exit(0)}
+                        Start-Sleep -Milliseconds 100
+                    }
+                }finally{$slot.Dispose()}
+            }
+        }
+        $deadline=[datetime]::UtcNow.AddSeconds(30)
+        while(@(Get-ChildItem -LiteralPath $locks -Filter '*.ready').Count -ne 5){
+            if([datetime]::UtcNow -gt $deadline){$jobs|Receive-Job;throw 'Five worker slots not acquired'}
+            Start-Sleep -Milliseconds 100
+        }
+        $paths=@(Get-ChildItem -LiteralPath $locks -Filter '*.ready'|Get-Content)
+        if(@($paths|Sort-Object -Unique).Count -ne 5 -or (Get-GlobalWorkflowCapacity 'agent' 5 $locks) -ne 0){throw 'Shared slots not unique'}
+        foreach($kind in 'implement','recover','repair','repair-recover','merge-conflict','review','cloud-review','triage'){
+            if(Get-AvailableWorkflowSlot $kind 5){throw "Sixth $kind acquired capacity"}
+        }
+        if(Get-AvailableWorkflowSlot 'ci-gate' 5){throw 'Model-free gate reserved slot'}
+        [IO.File]::WriteAllText((Join-Path $locks 'implement.crash'),'exit without finally')
+        # Start-Job's remoting state can lag abrupt process exit. Observe
+        # the operating-system handle directly, not the job transport.
+        $deadline=[datetime]::UtcNow.AddSeconds(20)
+        while(!$one -and [datetime]::UtcNow -lt $deadline){
+            $one=Get-AvailableWorkflowSlot 'cloud-review' 5
+            if(!$one){Start-Sleep -Milliseconds 100}
+        }
+        if(!$one){throw 'Abruptly exited worker did not release slot'}
+    }finally{
+        if($one){$one.Dispose();$one=$null}
+        $jobs|Stop-Job;$jobs|Remove-Job -Force
+    }
     if($IsWindows){
         $destination=Join-Path $locks 'atomic-state'
         $source=Join-Path $locks 'atomic-temp'
@@ -77,7 +118,7 @@ try {
         if([IO.File]::ReadAllText($destination) -cne 'third state'){throw 'State retry after release failed'}
         'PASS: actual Windows file sharing denial retries atomically; persistent denial preserves both states'
     }
-    'PASS: one global implementation slot; separate three-way cloud pool'
+    'PASS: five distinct shared AI slots across workers; sixth denied in every phase; abrupt exit releases slot'
 } finally {
     if($one){$one.Dispose()};if($two){$two.Dispose()}
     $temp=[IO.Path]::GetFullPath([IO.Path]::GetTempPath()).TrimEnd([IO.Path]::DirectorySeparatorChar)+[IO.Path]::DirectorySeparatorChar

@@ -40,8 +40,8 @@ $allowCloudFallback = $selectedProvider -eq 'Ollama' -and !$NoCloudFallback -and
 $maxTriageAgents=if($cfg.PSObject.Properties['maxTriageAgents']){[int]$cfg.maxTriageAgents}else{3}
 if($maxTriageAgents -notin 1..5){throw 'maxTriageAgents must be 1 through 5.'}
 if((!$allowErrorTriage -or $Mode -eq 'Review') -and (!$allowHybridReview -or $Mode -eq 'Implement')){$maxTriageAgents=0}
-$maxSlots=[int]$cfg.maxAgents+$maxTriageAgents
-if($maxTriageAgents){Write-Host "Concurrency: one implementation agent, up to $maxTriageAgents independent cloud triage agents."}
+$maxSlots=[int]$cfg.maxAgents
+Write-Host "Concurrency: up to $maxSlots AI agents across all phases; up to $maxTriageAgents cloud triage/final-review workers per dispatcher."
 # Explicit comma-separated scope is compatible with native pwsh -File.
 $allowedRepos=@()
 if($PSBoundParameters.ContainsKey('Repos')){
@@ -427,7 +427,7 @@ try {
                         if(!$previewReason){
                            $pool=Get-WorkflowPool $item.Kind
                             if($pool){
-                                if(!$previewGlobalCapacity.ContainsKey($pool)){$previewGlobalCapacity[$pool]=Get-GlobalWorkflowCapacity $pool $maxTriageAgents $locks}
+                                if(!$previewGlobalCapacity.ContainsKey($pool)){$previewGlobalCapacity[$pool]=Get-GlobalWorkflowCapacity $pool $cfg.maxAgents $locks}
                                 if($previewGlobalCapacity[$pool] -le 0){$previewReason="machine-wide $pool capacity occupied"}
                                 else{$previewGlobalCapacity[$pool]--}
                             }
@@ -504,7 +504,7 @@ try {
                         # Admit workers in sorted order. Do not start a later
                         # candidate until the earlier worker owns its slot or returns.
                         $starting=@($active.Values|Where-Object {(Get-WorkflowPool $_.Item.Kind) -eq $pool -and !(Test-Path -LiteralPath (Join-Path $_.Dir 'workflow-slot-acquired'))}).Count
-                        $globalCapacity[$pool]=if($starting){0}else{Get-GlobalWorkflowCapacity $pool $maxTriageAgents $locks}
+                        $globalCapacity[$pool]=if($starting){0}else{Get-GlobalWorkflowCapacity $pool $cfg.maxAgents $locks}
                     }
                     if($globalCapacity[$pool] -le 0){$reason="machine-wide $pool capacity occupied"}
                     else{$globalCapacity[$pool]=0}
@@ -571,12 +571,12 @@ try {
             Write-Host "Started $($item.Repo)#$($item.Number) | $dir"
         }
         if ([datetime]::UtcNow -ge $refresh) {
-            $rows = @(foreach ($entry in $active.Values) {
+            $rows = @(foreach ($entry in ($active.Values|Where-Object {Get-WorkflowPool $_.Item.Kind})) {
                 $stageFile = Join-Path $entry.Dir 'stage'
                 $phase = if (Test-Path $stageFile) { Get-Content $stageFile -ErrorAction SilentlyContinue } else { 'Starting' }
                 "$($entry.Item.Repo)#$($entry.Item.Number) $phase $(([datetime]::UtcNow-$entry.Start).ToString('hh\:mm\:ss'))"
             })
-            Write-Progress -Id 0 -Activity "IssuePilot | $($active.Count)/$maxSlots active" -Status "$($queue.Count) queued | $completed completed | $failed errors"
+            Write-Progress -Id 0 -Activity "IssuePilot | $($rows.Count)/$maxSlots AI workers" -Status "$($active.Count-$rows.Count) model-free | $($queue.Count) queued | $completed completed | $failed errors"
             for ($i=1; $i -le $maxSlots; $i++) {
                 if ($i -le $rows.Count) {
                     Write-Progress -Id $i -ParentId 0 -Activity "Agent $i" -Status $rows[$i-1]
