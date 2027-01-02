@@ -404,7 +404,7 @@ try {
         if((Get-Content (Join-Path $run 'conflict-hold') -Raw) -notmatch 'Candidate isolation could not be verified'){throw 'Self-maintenance conflict route did not defer'}
         & {
             $kind='merge-conflict';$selfMaintenance=$true;$selfMaintenanceRoot=$null;$worktree=$null
-            $AllowErrorTriage=$true;$Mode='Pipeline';$claimed=$true
+            $AllowErrorTriage=$true;$Mode='Pipeline';$claimed=$true;$repo='xania/IssuePilot';$n=11;$runDir=$run
             $labels=@{inProgress='in-progress';human='human-review';technical='technical-hold';error='error'};$stage='branch integration';$executionTask=$null
             . ([scriptblock]::Create($requestHuman.Extent.Text))
             function Complete-AgentHandoffs($State) {}
