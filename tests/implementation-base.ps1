@@ -79,7 +79,7 @@ try {
         $null=G @('-C',"$dir/remote",'merge-base','--is-ancestor',$main,$head)
         Assert-True ((@(Get-Content "$dir/codex28")).Count -eq 1) 'Unexpected conflict agent or repeated implementation'
         Run 29
-        Assert-True ((Get-Content "$dir/29") -ceq 'human-review') 'Failed final verification did not hold'
+        Assert-True ((Get-Content "$dir/29") -ceq 'technical-hold') 'Failed final verification did not hold'
         Assert-True (!(G @('-C',"$dir/remote",'branch','--list','readypilot/issue-29'))) 'Unverified candidate was published'
         Assert-True (Test-Path "$dir/state/worktrees/fixture_project/issue-29/task-29.txt") 'Failed verification lost candidate'
         # Retained dirty edits must survive a newer base without a model call.
@@ -88,11 +88,11 @@ try {
         G @('-C',$checkout,'worktree','add','--detach',$tree,$initial)
         'pending original work'|Set-Content "$tree/dirty.txt"
         Run 30
-        Assert-True ((Get-Content "$dir/30") -ceq 'human-review') 'Dirty retained candidate was not held'
+        Assert-True ((Get-Content "$dir/30") -ceq 'technical-hold') 'Dirty retained candidate was not held'
         Assert-True ((Get-Content "$tree/dirty.txt") -ceq 'pending original work') 'Dirty retained work lost'
         Assert-True ((G @('-C',$tree,'rev-parse','HEAD')) -ceq $initial) 'Dirty retained HEAD moved'
         Run 31
-        Assert-True ((Get-Content "$dir/31") -ceq 'human-review') 'Remote branch race did not hold'
+        Assert-True ((Get-Content "$dir/31") -ceq 'technical-hold') 'Remote branch race did not hold'
         Assert-True (!(Test-Path "$dir/pr31")) 'PR opened after unexpected remote head change'
         Assert-True (Test-Path "$dir/state/worktrees/fixture_project/issue-31/task-31.txt") 'Branch-race candidate lost'
         # Actual conflict before coding: same configured agent resolves only
@@ -147,7 +147,7 @@ function Get-ImplementationRefs([string]$Checkout,[string]$Repository,[int]$Numb
         $original.Replace('function Get-ImplementationRefs(','function Get-FixtureImplementationRefs(')+[Environment]::NewLine+$wrapper|Set-Content -LiteralPath $mergedFixture
         Run 34
         Assert-True (Test-Path "$dir/ref34-mutated") 'Final reference refresh did not inject the branch replacement'
-        Assert-True ((Get-Content "$dir/34") -ceq 'human-review') 'Final reference refresh adopted the replacement checkout'
+        Assert-True ((Get-Content "$dir/34") -ceq 'technical-hold') 'Final reference refresh adopted the replacement checkout'
         Assert-True (!(Test-Path "$dir/codex34")) 'Agent launched on replacement checkout'
         Assert-True (Test-Path "$dir/state/worktrees/fixture_project/issue-34/.git") 'Replacement candidate was not retained'
     } finally {Pop-Location}

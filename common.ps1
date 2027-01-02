@@ -1,5 +1,6 @@
 . "$PSScriptRoot/native.ps1"
 . "$PSScriptRoot/handoff.ps1"
+. "$PSScriptRoot/technical-hold.ps1"
 . "$PSScriptRoot/capacity-lease.ps1"
 . "$PSScriptRoot/sandbox-probe-policy.ps1"
 . "$PSScriptRoot/quota-guard.ps1"
@@ -38,9 +39,10 @@ $state = [IO.Path]::GetFullPath($cfg.stateDirectory,$configDir)
 $root = [IO.Path]::GetFullPath($cfg.cloneRoot,$configDir)
 $windowsSandbox = Get-ConfiguredWindowsSandbox $cfg
 $labels = $cfg.labels
-$statusLabels = @($labels.implement,$labels.inProgress,$labels.review,$labels.approved,$labels.changes,$labels.human,$labels.error)
-if (@($statusLabels | Sort-Object -Unique).Count -ne 7 -or
-    @($statusLabels | Where-Object { $_ -notmatch '^[\w-]+$' }).Count) { throw 'Configure seven distinct workflow label names (letters, digits, underscores or hyphens).' }
+if(!$labels.PSObject.Properties['technical']){$labels|Add-Member NoteProperty technical 'technical-hold'}
+$statusLabels = @($labels.implement,$labels.inProgress,$labels.review,$labels.approved,$labels.changes,$labels.human,$labels.error,$labels.technical)
+if (@($statusLabels | Sort-Object -Unique).Count -ne 8 -or
+    @($statusLabels | Where-Object { $_ -notmatch '^[\w-]+$' }).Count) { throw 'Configure eight distinct workflow label names (letters, digits, underscores or hyphens).' }
 if (!$cfg.PSObject.Properties['maxAgents']) { $cfg | Add-Member -NotePropertyName maxAgents -NotePropertyValue 5 }
 if ([int]$cfg.maxAgents -notin 1..5 -or [int]$cfg.pollSeconds -lt 1 -or [int]$cfg.codex.maxFallbackAttempts -notin 0..5) { throw 'Invalid concurrency, polling interval or fallback count.' }
 # Legacy configurations remain compatible; new/local configs choose the default.
@@ -639,7 +641,7 @@ function Test-CiReviewApproval($Record,$Pull) {
 function Test-OnlyApprovedIssue($Item,$Labels) {
     if(!$Item -or $Item.state -ine 'open'){return $false}
     $names=@($Item.labels | ForEach-Object {$_.name})
-    $workflow=@($Labels.implement,$Labels.inProgress,$Labels.review,$Labels.approved,$Labels.changes,$Labels.human,$Labels.error)
+    $workflow=@($Labels.implement,$Labels.inProgress,$Labels.review,$Labels.approved,$Labels.changes,$Labels.human,$Labels.error,$(if($Labels.PSObject.Properties['technical']){$Labels.technical}else{'technical-hold'}))
     $actual=@($names|Where-Object {$_ -in $workflow})
     return ($actual.Count -eq 1 -and $actual[0] -ceq $Labels.approved)
 }
@@ -786,6 +788,7 @@ function Get-JobKind($Item,$Name) {
     $names = @($Item.labels | ForEach-Object { $_.name })
     $key = Get-Key $Name $Item.number
     if ($Item.state -ne 'open') { return }
+    if($names -contains (Get-TechnicalHoldLabel $labels) -or (Test-Path -LiteralPath (Get-IssueTechnicalHoldPath $locks $Name $Item.number))){return}
     # A terminal local safety hold takes priority over stale remote labels.
     if ((Test-Path -LiteralPath (Join-Path $locks "$key.isolation-hold")) -or (Test-Path -LiteralPath (Join-Path $locks "$key.handoff-hold")) -or (Test-Path -LiteralPath (Join-Path $locks "$key.integration-hold"))) { return }
     if (Test-RecordedProcess (Join-Path $locks "$key.agent")) { return }

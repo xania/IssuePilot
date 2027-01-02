@@ -1,3 +1,4 @@
+. (Join-Path $PSScriptRoot '../technical-hold.ps1')
 . (Join-Path $PSScriptRoot '../capacity-lease.ps1')
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
@@ -58,6 +59,7 @@ $AllowErrorTriage = $true
 $Repo = ''
 $allowedRepos=@()
 $cfg = @{owners=@('fixture')}
+$labels=@{technical='technical-hold'}
 $locks = 'unused'
 $active = @{}
 $script:invalidMarkerIssue=0

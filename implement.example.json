@@ -23,6 +23,7 @@
     "review": "agent-review",
     "error": "error",
     "human": "human-review",
+    "technical": "technical-hold",
     "changes": "changes-requested",
     "approved": "agent-approved"
   },

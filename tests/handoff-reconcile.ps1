@@ -1,3 +1,4 @@
+. (Join-Path $PSScriptRoot '../technical-hold.ps1')
 $ErrorActionPreference='Stop'
 Set-StrictMode -Version Latest
 . (Join-Path $PSScriptRoot '../handoff.ps1')
