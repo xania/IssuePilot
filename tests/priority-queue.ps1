@@ -8,6 +8,7 @@ $sources = @{
     'common.ps1' = @('Assert-Repository','Get-Key','Get-IssuePriority','Get-PhaseRank','Get-IssuePriorityRank','Sort-IssueQueue',
         'Test-JobMode','Test-ImplementationKind','Test-CloudTriageKind','Test-JobCapacity',
         'Test-JobUsesPaidModel','Test-PendingPaidRecovery','Get-StartDeferral','Get-WorkflowPool','Get-GlobalWorkflowCapacity','Get-GlobalWorkflowDeferral','Get-AvailableWorkflowSlot','Enter-Lock')
+    'issue-execution.ps1' = @('Get-DispatcherGoalHash')
     'implement.ps1' = @('Find-FollowOnIssues','Get-Queue','Get-PostMergeRescanPlan','Select-DispatchableCandidates')
 }
 foreach ($source in $sources.Keys) {
@@ -20,7 +21,7 @@ foreach ($source in $sources.Keys) {
 
 function New-Issue([string]$Repository,[int]$Number,[string]$Kind,[string[]]$Labels=@(),[int]$Day=1) {
     [pscustomobject]@{
-        repository_url="https://api.github.com/repos/$Repository"; number=$Number; title="Fixture $Number"
+        repository_url="https://api.github.com/repos/$Repository"; number=$Number; title="Fixture $Number"; body="Goal $Number"
         labels=@($Labels | ForEach-Object { [pscustomobject]@{name=$_} })
         created_at=[datetime]::new(2026,1,$Day); fixtureKind=$Kind
     }
