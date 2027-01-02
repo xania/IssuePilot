@@ -276,9 +276,19 @@ function Requeue-StaleReview($Current,[string]$Sha,[string]$BaseSha) {
     if($Current -and $Current.state -in 'CLOSED','MERGED'){Set-ClosedPRStatus $Current;return}
     if($Current -and $Current.state -ceq 'OPEN' -and $Current.number -eq $pr.number -and $Current.url -ceq $pr.url -and
         $Current.isCrossRepository -is [bool] -and !$Current.isCrossRepository -and $Current.headRefName -ceq $branch -and $Current.baseRefName -ceq $pr.baseRefName){
-        if((Get-LiveBranchCommit $repo $Current.baseRefName) -ceq $BaseSha -and
-            (Get-LiveBranchCommit $repo $Current.headRefName) -ceq $Sha){
+        $liveBase=Get-LiveBranchCommit $repo $Current.baseRefName
+        $liveHead=Get-LiveBranchCommit $repo $Current.headRefName
+        if($liveBase -ceq $BaseSha -and $liveHead -ceq $Sha){
             Request-Human 'PR metadata disagrees with the named refs; no repeated review or merge.'
+            return
+        }
+        if($liveHead -ceq $Sha -and $liveBase -cne $BaseSha -and
+            $Current.headRefOid -ceq $Sha -and $Current.baseRefOid -cin $BaseSha,$liveBase -and
+            (Get-RetainableReviewApproval $key $Current (Get-Issue $n) $labels $Sha $BaseSha)){
+            # The old record is not approval of the new base. Leave it intact
+            # for the exact, conflict-free integration proof; no merge yet.
+            Set-Content -LiteralPath (Join-Path $runDir 'pipeline-next') 'rescan'
+            Write-Host 'Approved head unchanged; base integration must prove review retention before fresh CI.'
             return
         }
         Set-IssueStatus $labels.review '5319E7'
@@ -383,6 +393,12 @@ function Invoke-HybridAutoMerge([string]$Sha,[string]$BaseSha,[switch]$Wait) {
                     $merged=Get-HybridPR
                     if($merged.state -ne 'MERGED'){Request-Human "Merge was not confirmed for $($pr.url). Check GitHub before retrying.";return}
                     Write-Host "Merged $($pr.url) at independently reviewed head $Sha."
+                    # A confirmed merge can advance the base of other PRs even
+                    # when this dispatcher's current queue is empty.
+                    if($merged.number -eq $pr.number -and $merged.url -ceq $pr.url -and $merged.headRefOid -ceq $Sha){
+                        try{Set-Content -LiteralPath (Join-Path $runDir 'pipeline-next') 'post-merge-rescan' -ErrorAction Stop}
+                        catch{Write-Warning 'Merge confirmed; immediate dispatcher rescan marker could not be saved.'}
+                    }
                     return
                 }
             } catch {
