@@ -105,6 +105,24 @@ function Assert-CanonicalServiceHubRunInputs($Bundle,$Tools,$Policy,[string]$Tre
     $null=Assert-CanonicalMeasurementTool $Tools.dotnet 'dotnet.exe' $toolRoots $Tools.dotnetHash
     Assert-CanonicalMeasurementCandidate $Tree $Config $Authorization $Head
 }
+function New-CanonicalServiceHubFailure($Capture,[ValidateSet('process-failed','unexpected-diagnostic','invalid-envelope')][string]$Category) {
+    # Child output may contain candidate-controlled text. Retain only bounded,
+    # observed compiler/package code tokens, never output text or inferred phase.
+    $codes=[string[]]@()
+    if($Category -cne 'invalid-envelope'){
+        $codes=@(@(foreach($stream in @($Capture.Output,$Capture.Diagnostic)){
+            if($stream -is [string] -and $stream.Length -le 16384){
+                foreach($match in [regex]::Matches($stream,'(?<![A-Za-z0-9_])(?:MSB|NU|CS|NETSDK)[0-9]{4}(?![A-Za-z0-9_])')){$match.Value}
+            }
+        }) | Sort-Object -CaseSensitive -Unique)
+    }
+    $exitCode=if($Capture.ExitCode -is [int]){$Capture.ExitCode}else{$null}
+    $summary=[ordered]@{version=1;category=$Category;exitCode=$exitCode;phase='unknown';observedCodeCount=@($codes).Count;observedCodes=@($codes|Select-Object -First 8)}
+    $json=ConvertTo-Json -InputObject $summary -Compress
+    $failure=[InvalidOperationException]::new("Canonical ServiceHub verification failed: $json")
+    $failure.Data['IssuePilotCanonicalVerificationDiagnostic']=$json
+    return $failure
+}
 function Invoke-CanonicalServiceHubVerification($Policy,[string]$Tree,[string]$Head,[string]$BaseSha,$Config,[string]$ProviderName,[string[]]$ExcludedRoots) {
     if(!$IsWindows -or (Get-ConfiguredWindowsSandbox $Config) -cne 'mxc' -or $BaseSha -cnotmatch '\A[a-f0-9]{40}\z'){throw 'Canonical ServiceHub verification requires strict Windows MXC and exact base.'}
     $excluded=@($Tree)+@($ExcludedRoots)
@@ -130,9 +148,15 @@ function Invoke-CanonicalServiceHubVerification($Policy,[string]$Tree,[string]$H
             Assert-CanonicalServiceHubRunInputs $bundle $tools $Policy $Tree $Config $authorization $Head $excluded
         }
         Test-Cancellation
-        $result=ConvertFrom-RepositoryVerificationEnvelope $capture $Head
-        $raw=ConvertFrom-UniquePhaseJson $capture.Output
-        if($raw.version -ne 2 -or $result.status -cne 'audit-pending'){throw 'Unexpected canonical ServiceHub verification envelope.'}
+        # Preserve the envelope's original mandatory nonzero/stderr rejection.
+        # The exception is diagnostic evidence, never a verification receipt.
+        if($capture.ExitCode -ne 0){throw (New-CanonicalServiceHubFailure $capture 'process-failed')}
+        if($capture.Diagnostic.Trim()){throw (New-CanonicalServiceHubFailure $capture 'unexpected-diagnostic')}
+        try{
+            $result=ConvertFrom-RepositoryVerificationEnvelope $capture $Head
+            $raw=ConvertFrom-UniquePhaseJson $capture.Output
+            if($raw.version -ne 2 -or $result.status -cne 'audit-pending'){throw 'Unexpected canonical ServiceHub verification envelope.'}
+        }catch{throw (New-CanonicalServiceHubFailure $capture 'invalid-envelope')}
     }finally{
         # Preserve original candidate/submodule guard, source and tool
         # integrity even after a failed child; no valid receipt on drift.
