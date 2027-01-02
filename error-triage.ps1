@@ -172,9 +172,10 @@ For HUMAN_REVIEW explain the blocker. Include OWNER_DECISION: followed by one sp
         $worktree=$null
     }
 }
-function Get-ErrorRepairPrompt {
+function Get-ErrorRepairPrompt([string]$ExpectedIdentity) {
     $record=Read-HybridRecord 'error-repair'
     if(!$record -or $record.state -ne 'pending'){throw 'No pending error recovery handoff.'}
+    if($ExpectedIdentity -and (Get-RepairAdmissionIdentity $record) -cne $ExpectedIdentity){throw 'Repair handoff identity changed before claim.'}
     $current=Get-OpenPR $repo $n
     if($record.pr -ne 0 -and (!$current -or $current.number -ne $record.pr -or $current.headRefOid -cne $record.sha)){throw 'Repair handoff PR head changed.'}
     if($record.pr -eq 0) {
@@ -187,6 +188,7 @@ function Get-ErrorRepairPrompt {
         $default=if($cfg.baseBranch){$cfg.baseBranch}else{Invoke-Checked gh @('repo','view',$repo,'--json','defaultBranchRef','--jq','.defaultBranchRef.name')}
         $currentBase=if($current){$current.baseRefOid}else{Get-LiveBranchCommit $repo $default}
         if($currentBase -cne $record.base){throw 'Local repair base changed.'}
+        if ((Get-CiRepairAdmission $record $current $ExpectedIdentity) -cnotin 'ordinary','current'){throw 'CI repair evidence changed immediately before handoff claim.'}
         $plan=Claim-LocalErrorRepair $record $current -Resume:$resume
     }else{
         $plan=Claim-AgentHandoffs 'error-repair' $record.sha $record.pr $record.commentId -Resume:$resume

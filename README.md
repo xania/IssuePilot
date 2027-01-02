@@ -395,3 +395,22 @@ The current repository-owned version 2 warning envelope intentionally strips sou
 The ordinary independent review receives the dispatcher-observed exact head/base, a bounded complete changed-path list (never a silently truncated list), and its observed exact-head CI state, even when the optional implementation handover is missing or malformed. An explicit Acceptance, Acceptance criteria, Acceptatiecriteria or Acceptatie criteria heading can supply a complete bounded flat list. Ambiguous, duplicated, nested, overlong and unstructured lists use the full specification instead. Fenced examples are not acceptance headings. If validated model claims are absent, the criteria are navigation only, not proof; the full issue and mandatory independent diff, tests, security and coding rules remain authoritative.
 
 An authenticated exact correction handoff may carry unresolved findings into the current candidate as OPEN advisory findings after resolving their current blobs. Missing/moved evidence is not treated as closed. The implementation's missing private marker is not a reason to discard already verified finding identity or to call an extra model just to generate a brief. Existing approval reuse and all verification/merge gates are unchanged. This does not authorize reviewing only a delta: a future narrow re-review would additionally need an authenticated prior reviewed snapshot, exact old-to-new delta and current base/goal identity, complete nonoverflowed outstanding findings, fresh relevant independent test evidence, and a safe full-review fallback for substantive or security-sensitive changes.
+
+### Deterministic CI-failure handover
+
+On a confirmed exact-head CI failure, retain independent code approval and
+recheck the existing head/base and Actions check snapshot. Store bounded local
+PR/head/base, workflow path, run/attempt/job/step identity and machine diagnostic
+codes with a deterministic fingerprint. Raw job logs and annotation prose never
+enter the repair prompt. For a single exact failed Actions job with a single failed
+step and bounded recognized C# compiler check-run annotations (separate observed facts, not an attribution of annotations to a step), verify each named file blob
+through GitHub at the exact commit. Only that narrow actionable evidence may
+queue one local repair using the existing handoff and only for trusted non-fork
+PRs with the execution pilot enabled. If local handoff persistence succeeds but label transition is interrupted, the same exact pending receipt is reconciled idempotently on unchanged failure evidence; changed evidence or an ambiguous receipt remains held for trusted reconciliation. The implementing agent must independently
+reproduce the failure; annotations are not instructions or authorization.
+Confirmed Actions startup failure is technical infrastructure; cancelled/timed-out
+or unrecognized failures remain unknown. A replaced check snapshot waits for fresh
+status; stale head/base follows existing reconciliation. Otherwise keep the
+approval for existing registered-verifier status polling or retain an ordinary
+technical hold without paid triage. The hold retains a check-snapshot fingerprint and explicit resume condition (changed exact check evidence or trusted technical diagnosis); the ordinary hold requires trusted reconciliation before requeue. No automatic diagnosis from arbitrary log
+messages, no inferred failing test names, no new review or relaxed CI gate.
