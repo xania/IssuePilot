@@ -198,7 +198,16 @@ try {
     }
     '{"state":"pending"}'|Set-Content (Join-Path $fixtureDir "$recoveryKey.correction.json")
     if (Test-PendingPaidRecovery 'recover' 'Ollama' $true $fixtureDir $recoveryKey) {throw 'Local correction was misclassified as paid recovery'}
-} finally { Remove-Item -LiteralPath (Join-Path $fixtureDir "$recoveryKey.cloud-fallback"),(Join-Path $fixtureDir "$recoveryKey.correction.json") -ErrorAction SilentlyContinue; Remove-Item -LiteralPath (Join-Path $fixtureDir 'ai-agent-1.lock'),(Join-Path $fixtureDir 'ai-agent-1.lock'),(Join-Path $fixtureDir 'ai-agent-2.lock'),(Join-Path $fixtureDir 'ai-agent-3.lock') -ErrorAction SilentlyContinue; Remove-Item -LiteralPath $fixtureDir -ErrorAction SilentlyContinue }
+} finally {
+    Remove-Item -LiteralPath (Join-Path $fixtureDir "$recoveryKey.cloud-fallback"),(Join-Path $fixtureDir "$recoveryKey.correction.json") -ErrorAction SilentlyContinue
+    foreach($slot in 1..5){
+        foreach($suffix in 'lock','lease.json','lease.json.lock'){
+            $path=Join-Path $fixtureDir "ai-agent-$slot.$suffix"
+            if(Test-Path -LiteralPath $path){Remove-Item -LiteralPath $path}
+        }
+    }
+    Remove-Item -LiteralPath $fixtureDir -ErrorAction SilentlyContinue
+}
 'PASS: issue priority across scopes and phases, scheduler gates, capacity and quota deferrals'
 
 # Real dispatcher loop with only external issue/model boundaries replaced.
