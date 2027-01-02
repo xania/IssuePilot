@@ -617,8 +617,12 @@ try {
             return
         }
     }
+    $repairAdmissionIdentity=$null
     if ($kind -in 'repair','repair-recover') {
-        if (!(Confirm-CiRepairAdmission (Read-HybridRecord 'error-repair') $null)) { return }
+        $initialRepair=$null
+        try {$initialRepair=Read-HybridRecord 'error-repair'}catch{}
+        $repairAdmissionIdentity=Get-RepairAdmissionIdentity $initialRepair
+        if (!(Confirm-CiRepairAdmission $initialRepair $null $repairAdmissionIdentity)) { return }
     }
     # Determine provider readiness before claiming issue, recovery markers or handoffs.
     # Only the recover path can retain a previously queued cloud fallback. Corrections
@@ -706,10 +710,11 @@ try {
         }
         $errorRepairPrompt = ''
         if ($kind -in 'repair','repair-recover') {
-            try { $errorRepairPrompt = Get-ErrorRepairPrompt } catch {
+            try { $errorRepairPrompt = Get-ErrorRepairPrompt -ExpectedIdentity $repairAdmissionIdentity } catch {
                 Add-Content -LiteralPath $script:LogFile -Value "Error handoff could not be verified: $_"
-                $record=Read-HybridRecord 'error-repair'
-                if($record){$record.state='blocked';$record|Add-Member NoteProperty reconciledState 'claim-failed' -Force;Write-HybridRecord 'error-repair' $record}
+                $record=$null
+                try {$record=Read-HybridRecord 'error-repair'}catch{}
+                if($repairAdmissionIdentity -and (Get-RepairAdmissionIdentity $record) -ceq $repairAdmissionIdentity){$record.state='blocked';$record|Add-Member NoteProperty reconciledState 'claim-failed' -Force;Write-HybridRecord 'error-repair' $record}
                 'Repair claim failed; manual reconciliation required.'|Set-Content -LiteralPath (Join-Path $locks "$key.handoff-hold") -ErrorAction Stop
                 $worktree=$null
                 try {Complete-AgentHandoffs 'blocked'} catch {Write-LocalCleanupWarning 'Could not flag failed repair handoff.'}
@@ -757,7 +762,9 @@ try {
             $implementationPhaseTrial=New-PhaseKnowledgeTrial $phaseRoot $cfg $repo $n $implementationStartHead $baseSha 'implementation' $phaseGoal $phasePaths $runDir $phaseResolve $phasePull -RecordOnlyWhenOff -IssueBody $issue.body
         } catch {Write-Warning 'Optional phase knowledge unavailable; ordinary implementation continues.'}
         if ($kind -in 'repair','repair-recover') {
-            if (!(Confirm-CiRepairAdmission (Read-HybridRecord 'error-repair') $null)) {
+            $admissionReceipt=$null
+            try {$admissionReceipt=Read-HybridRecord 'error-repair'}catch{}
+            if (!(Confirm-CiRepairAdmission $admissionReceipt $null $repairAdmissionIdentity -Claimed)) {
                 $worktree=$null
                 return
             }

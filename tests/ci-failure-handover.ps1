@@ -53,7 +53,7 @@ function Test-ReviewCheckSnapshot($Current,$Sha,$BaseSha,[switch]$ReadOnly){if($
 function Requeue-StaleReview($Current,$Sha,$BaseSha){$script:stale++}
 function Set-RunStage($Stage){}
 function Write-HybridRecord($Suffix,$Record){if($Suffix -ceq 'ci-failure'){$script:record=$Record}elseif($Suffix -ceq 'error-repair'){$script:prior=$Record}}
-function Read-HybridRecord($Suffix){if($Suffix -ceq 'error-repair'){$script:prior}}
+function Read-HybridRecord($Suffix){if($Suffix -ceq 'error-repair'){if($script:case -ceq 'corrupt-json'){throw 'Synthetic malformed JSON'};$script:prior}}
 function Get-Issue($Number){[pscustomobject]@{state='open';labels=@([pscustomobject]@{name=$script:issueLabel})}}
 function Test-OnlyApprovedIssue($Item,$Labels){$Item.state -ieq 'open' -and @($Item.labels.name).Count -eq 1 -and $Item.labels[0].name -ceq $Labels.approved}
 function Publish-LocalErrorRepair($Sha,$Base,$Pull,$Text){
@@ -89,14 +89,16 @@ try{
     Set-ReviewCiFailure $sha $base
     if($script:queued -ne 1 -or $script:held -ne 3 -or $script:prior.id -cne $pendingId){throw 'Changed evidence requeued or lost pending handoff'}
     $saved=$script:prior.PSObject.Copy()
+    $bound=Get-RepairAdmissionIdentity $saved
+    if($bound -cne "local-ci/$pendingId"){throw "CI origin not bound to immutable receipt identity"}
     $script:case='code'
     $script:prior=$saved.PSObject.Copy()
-    if(!(Confirm-CiRepairAdmission $script:prior $null) -or $script:prior.state -cne 'pending'){throw 'Exact unchanged evidence did not admit the repair'}
+    if(!(Confirm-CiRepairAdmission $script:prior $null $bound) -or $script:prior.state -cne 'pending'){throw 'Exact unchanged evidence did not admit the repair'}
     foreach($admissionCase in 'passed','changed-evidence','rerun','missing-run','network','unknown'){
         $script:case=$admissionCase
         $script:prior=$saved.PSObject.Copy()
         $heldBefore=$script:held
-        if(Confirm-CiRepairAdmission $script:prior $null){throw "Obsolete $admissionCase repair admitted"}
+        if(Confirm-CiRepairAdmission $script:prior $null $bound){throw "Obsolete $admissionCase repair admitted"}
         if($script:prior.state -cne 'blocked' -or $script:prior.id -cne $pendingId -or $script:held -ne ($heldBefore+1)){throw "Obsolete $admissionCase receipt lost or not held"}
     }
     # Exercise real prompt path, not just the classifier. A new CI result
@@ -104,18 +106,55 @@ try{
     $script:case='passed'
     $script:prior=$saved.PSObject.Copy()
     $denied=$false
-    try{Get-ErrorRepairPrompt|Out-Null}catch{if($_.Exception.Message -notmatch 'CI repair evidence changed'){throw};$denied=$true}
+    try{Get-ErrorRepairPrompt -ExpectedIdentity $bound|Out-Null}catch{if($_.Exception.Message -notmatch 'CI repair evidence changed'){throw};$denied=$true}
     if(!$denied -or $script:claimCalls){throw 'Obsolete prompt reached claim'}
     $script:case='code'
     $script:prior=$saved.PSObject.Copy()
-    if((Get-ErrorRepairPrompt) -notmatch 'CS1002 src/Example.cs:3' -or $script:claimCalls -ne 1){throw 'Current prompt did not claim exact repair'}
+    if((Get-ErrorRepairPrompt -ExpectedIdentity $bound) -notmatch 'CS1002 src/Example.cs:3' -or $script:claimCalls -ne 1){throw 'Current prompt did not claim exact repair'}
     $script:case='code'
     $script:prior=$saved.PSObject.Copy()
     $script:prior.state='claimed'
-    if(!(Confirm-CiRepairAdmission $script:prior $null)){throw 'Current claimed receipt rejected before model admission'}
+    if(!(Confirm-CiRepairAdmission $script:prior $null $bound -Claimed)){throw 'Current claimed receipt rejected before model admission'}
     $script:case='passed'
-    if(Confirm-CiRepairAdmission $script:prior $null){throw 'CI success after claim did not stop model admission'}
-    if((Get-CiRepairAdmission ([pscustomobject]@{text='Ordinary local repair'}) $null) -cne 'ordinary'){throw 'Ordinary repair changed'}
+    if(Confirm-CiRepairAdmission $script:prior $null $bound -Claimed){throw 'CI success after claim did not stop model admission'}
+    $script:case='code'
+    $ordinary=$saved.PSObject.Copy()
+    $ordinary.text='Ordinary local repair'
+    $ordinary.id=Get-LocalErrorRepairId $repo $n $ordinary.pr $ordinary.sha $ordinary.base 1 $ordinary.text
+    $ordinaryId=Get-RepairAdmissionIdentity $ordinary
+    if((Get-CiRepairAdmission $ordinary $null $ordinaryId) -cne 'ordinary'){throw 'Verified ordinary repair changed'}
+    $legacy=[pscustomobject]@{state='pending';sha=$sha;pr=$pr.number;round=1;commentId=812}
+    $legacyId=Get-RepairAdmissionIdentity $legacy
+    if((Get-CiRepairAdmission $legacy $null $legacyId) -cne 'ordinary' -or (Get-CiRepairAdmission $legacy $null) -cne 'unverified'){throw 'Legacy origin must be previously bound'}
+    foreach($replacement in 'missing','corrupt','missing-text','changed-local','changed-legacy','replaced-state'){
+        $script:prior=switch($replacement){
+            'missing' {$null}
+            'corrupt' {[pscustomobject]@{state='claimed';transport='local-error-v1'}}
+            'missing-text' {$broken=$saved.PSObject.Copy();$broken.PSObject.Properties.Remove('text');$broken}
+            'changed-local' {$ordinary.PSObject.Copy()}
+            'changed-legacy' {$legacy.PSObject.Copy()}
+            'replaced-state' {$saved.PSObject.Copy()}
+        }
+        $heldBefore=$script:held
+        $before=if($script:prior){ConvertTo-Json $script:prior -Depth 8 -Compress}
+        if(Confirm-CiRepairAdmission $script:prior $null $bound -Claimed){throw "Changed or missing receipt $replacement admitted after claim"}
+        if($script:held -ne ($heldBefore+1)){throw "Missing technical hold $replacement"}
+        if($replacement -cne 'replaced-state' -and $script:prior -and (ConvertTo-Json $script:prior -Depth 8 -Compress) -cne $before){throw "Replacement receipt overwritten $replacement"}
+    }
+    # A second read after current CI validation also has to match the bound
+    # receipt. An unreadable JSON file is not a normal remote handoff.
+    $snapshot=$saved.PSObject.Copy();$snapshot.state='claimed'
+    $script:prior=$ordinary.PSObject.Copy()
+    if(Confirm-CiRepairAdmission $snapshot $null $bound -Claimed){throw 'Receipt replaced during final check admitted'}
+    $script:case='corrupt-json'
+    $script:prior=$snapshot
+    if(Confirm-CiRepairAdmission $snapshot $null $bound -Claimed){throw 'Malformed final receipt read admitted'}
+    $script:case='code'
+    $script:prior=$ordinary.PSObject.Copy()
+    $denied=$false
+    try{Get-ErrorRepairPrompt -ExpectedIdentity $bound|Out-Null}catch{if($_.Exception.Message -notmatch 'identity changed'){throw};$denied=$true}
+    if(!$denied -or $script:claimCalls -ne 1){throw 'Replacement receipt reached handoff claim'}
+    if((Get-CiRepairAdmission $null $null $bound) -cne 'unverified'){throw 'Missing receipt degraded to ordinary'}
     $script:prior=$null
     foreach($case in 'unknown','malicious','missing-file','rerun'){
         $script:case=$case;Set-ReviewCiFailure $sha $base

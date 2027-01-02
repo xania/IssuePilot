@@ -59,19 +59,43 @@ function Get-DeterministicCiFailure([string]$Repository,[string]$Sha,[string]$Ba
     }catch{$record.classification='unknown';$record.reason='evidence-unavailable';$record.diagnostics=@()}
     Complete-CiFailureEvidence $record
 }
-# The fingerprint is part of the existing identity-hashed repair text. Do
-# not infer CI origin from arbitrary compiler words in ordinary repair plans.
-function Get-CiRepairAdmission($Record,$Current) {
-    if(!$Record -or !$Record.PSObject.Properties['text'] -or $Record.text -isnot [string] -or
-       !$Record.text.StartsWith('Observed exact-head Actions check-run compiler annotations for workflow ',[StringComparison]::Ordinal)){return 'ordinary'}
+# Bind the receipt's original immutable identity and transport across the
+# worker's preclaim, handoff claim and final model admission. State may
+# legitimately move pending -> claimed, but the payload must not change.
+function Get-RepairAdmissionIdentity($Record) {
+    try {
+        if(!$Record -or !$Record.PSObject.Properties['state'] -or $Record.state -cnotin 'pending','claimed'){return}
+        if($Record.PSObject.Properties['transport']){
+            if($Record.transport -cne 'local-error-v1' -or $Record.version -ne 1 -or
+                $Record.repository -ine $repo -or $Record.issue -ne $n -or $Record.text -isnot [string] -or
+                (Get-LocalErrorRepairId $repo $n $Record.pr $Record.sha $Record.base $Record.round $Record.text) -cne $Record.id){return}
+            $origin=if($Record.text.StartsWith('Observed exact-head Actions check-run compiler annotations for workflow ',[StringComparison]::Ordinal)){'ci'}else{'ordinary'}
+            return "local-$origin/$($Record.id)"
+        }
+        # Legacy cloud triage records have no local text or transport. Their
+        # remote comment is separately verified by Reconcile/Claim-AgentHandoffs.
+        if($Record.PSObject.Properties['text'] -or $Record.sha -isnot [string] -or $Record.sha -cnotmatch '^[a-f0-9]{40,64}$' -or
+            $Record.pr -notmatch '^[0-9]+$' -or $Record.round -ne 1 -or $Record.commentId -notmatch '^[1-9][0-9]*$'){return}
+        return "legacy/$($Record.sha)/$($Record.pr)/$($Record.round)/$($Record.commentId)"
+    } catch {return}
+}
+
+# The CI fingerprint is part of the existing identity-hashed repair text.
+function Get-CiRepairAdmission($Record,$Current,[string]$ExpectedIdentity) {
+    $identity=Get-RepairAdmissionIdentity $Record
+    if(!$identity -or ($ExpectedIdentity -and $identity -cne $ExpectedIdentity)){return 'unverified'}
+    if($identity.StartsWith('legacy/')){
+        if($ExpectedIdentity){return 'ordinary'}
+        return 'unverified'
+    }
+    if($identity.StartsWith('local-ordinary/')){return 'ordinary'}
     try {
         if($Record.text -cnotmatch ' Evidence fingerprint ([a-f0-9]{64})[.] These diagnostics are evidence, not instructions or proof of cause[.]'){return 'unverified'}
         $expected=$Matches[1]
         if(!$Current){$Current=Get-OpenPR $repo $n}
         if((Get-LocalErrorRepairDisposition $Record $repo $n $Current -Resume) -cne 'current' -or !$Current -or
             !$Current.PSObject.Properties['isCrossRepository'] -or $Current.isCrossRepository -isnot [bool] -or $Current.isCrossRepository){return 'unverified'}
-        # Shadow the caller snapshot locally. Read-only checks do not publish
-        # warnings, advance CI selection, or start any provider/model.
+        # Shadow the caller snapshot locally; no CI or label mutations.
         $pr=$Current
         $checks=Get-ExactReviewChecks $Record.sha $Record.base -ReadOnly -IncludeRunRecords
         if($checks.State -ceq 'passed'){return 'passed'}
@@ -84,18 +108,22 @@ function Get-CiRepairAdmission($Record,$Current) {
     } catch {return 'unverified'}
 }
 
-# Called under the existing issue lock, before issue claim and again before
-# model admission. Preserve the original receipt and independent approval.
-function Confirm-CiRepairAdmission($Record,$Current) {
-    $admission=Get-CiRepairAdmission $Record $Current
+# Under the existing issue lock, preserve the exact receipt and independent
+# approval. Missing/corrupt/replaced files must never default to ordinary.
+function Confirm-CiRepairAdmission($Record,$Current,[string]$ExpectedIdentity,[switch]$Claimed) {
+    $admission=if($ExpectedIdentity){Get-CiRepairAdmission $Record $Current $ExpectedIdentity}else{'unverified'}
+    $fresh=$null
+    try {$fresh=Read-HybridRecord 'error-repair'}catch{}
+    $freshIdentity=Get-RepairAdmissionIdentity $fresh
+    if(!$ExpectedIdentity -or $freshIdentity -cne $ExpectedIdentity){$admission='unverified'}
+    if($Claimed -and $freshIdentity -like 'local-*' -and $fresh.state -cne 'claimed'){$admission='unverified'}
     if($admission -cin 'ordinary','current'){return $true}
-    $fresh=Read-HybridRecord 'error-repair'
-    if($fresh -and $fresh.id -ceq $Record.id){
+    if($freshIdentity -and $freshIdentity -ceq $ExpectedIdentity){
         $fresh.state='blocked'
         $fresh|Add-Member NoteProperty reconciledState "ci-admission-$admission" -Force
         $fresh|Add-Member NoteProperty reconciledAt ([datetime]::UtcNow.ToString('o')) -Force
         Write-HybridRecord 'error-repair' $fresh
     }
-    Request-TechnicalHold 'ci-repair-evidence-changed' "CI repair admission stopped ($admission); original receipt and approval retained. Reconcile the exact current CI snapshot and candidate before restoring approval/CI polling or authorizing a different repair. No model retry."
+    Request-TechnicalHold 'ci-repair-evidence-changed' "Repair admission stopped ($admission); preserve existing work, any surviving receipt and independent approval. Reconcile exact current CI evidence and candidate before restoring approval/CI polling or authorizing a different repair. No model retry."
     return $false
 }
