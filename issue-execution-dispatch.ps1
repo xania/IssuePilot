@@ -1,3 +1,4 @@
+. "$PSScriptRoot/technical-hold.ps1"
 # Dispatcher orchestration: execution persistence is separate from GitHub
 # discovery/verification and model invocation. This pilot records actual
 # dispatch attempts without replacing the existing mandatory worker gates.
@@ -76,7 +77,12 @@ function Repair-IssueExecutionOwnedClaim([string]$Root,$State,[string]$Actor) {
     if($replayed.revision -ne $State.revision){Write-IssueExecutionState $Root $replayed $State.revision $Actor}
     $state=$replayed
     foreach($old in @(Get-IssueExecutionOpenTasks $state|Where-Object status -ceq 'claimed')){
-        $state=Publish-InterruptedIssueTask $Root $state $old $Actor
+        $held=Read-IssueTechnicalHold (Join-Path $Root 'locks') $state.repository $state.issue
+        $context=Get-IssueExecutionTask $state $old.id
+        if(Test-IssueTechnicalHoldTask $held $context){
+            $event=New-IssueTaskEvent ([guid]::NewGuid().ToString('N')) $old.id $old.phase deferred $old.priority $old.head $old.base 'Durable technical hold retained after interrupted dispatcher.'
+            $state=Publish-IssueExecutionEvent $Root $state $event $Actor
+        }else{$state=Publish-InterruptedIssueTask $Root $state $old $Actor}
     }
     $released=Release-IssueExecutionState $state $Actor $state.fence
     Write-IssueExecutionState $Root $released $state.revision $Actor
@@ -142,7 +148,12 @@ function Open-IssueExecutionAttempt([string]$Root,[string]$Repository,[int]$Issu
         if($replayed.revision -ne $state.revision){Write-IssueExecutionState $Root $replayed $state.revision $Actor}
         $state=$replayed
         foreach($old in @(Get-IssueExecutionOpenTasks $state|Where-Object status -ceq 'claimed')){
-            $state=Publish-InterruptedIssueTask $Root $state $old $Actor
+            $held=Read-IssueTechnicalHold (Join-Path $Root 'locks') $state.repository $state.issue
+        $context=Get-IssueExecutionTask $state $old.id
+        if(Test-IssueTechnicalHoldTask $held $context){
+            $event=New-IssueTaskEvent ([guid]::NewGuid().ToString('N')) $old.id $old.phase deferred $old.priority $old.head $old.base 'Durable technical hold retained after interrupted dispatcher.'
+            $state=Publish-IssueExecutionEvent $Root $state $event $Actor
+        }else{$state=Publish-InterruptedIssueTask $Root $state $old $Actor}
         }
     }else{
         $state=Claim-IssueExecutionState $initial $Actor
@@ -191,7 +202,7 @@ function Get-IssueExecutionMilestone($Issue,$WorkflowLabels) {
     if($Issue.state -ieq 'closed'){return 'closed'}
     if($Issue.state -ine 'open'){return 'unknown'}
     $actual=@($Issue.labels|ForEach-Object name)
-    $names=@('implement','inProgress','review','approved','changes','error','human')
+    $names=@('implement','inProgress','review','approved','changes','error','human','technical')
     $matched=@(foreach($name in $names){
         $value=if($WorkflowLabels -is [Collections.IDictionary]){$WorkflowLabels[$name]}
             elseif($WorkflowLabels.PSObject.Properties[$name]){$WorkflowLabels.$name}
@@ -203,7 +214,7 @@ function Get-IssueExecutionMilestone($Issue,$WorkflowLabels) {
 }
 function Close-IssueExecutionAttempt([string]$Root,$Attempt,[string]$Outcome,[string]$Milestone='unknown') {
     if($Outcome -cnotin 'completed','failed','deferred','cancelled','interrupted'){throw 'Invalid attempt outcome.'}
-    if($Milestone -cnotin 'closed','implement','inProgress','review','approved','changes','error','human','unlabelled','ambiguous','unknown'){throw 'Invalid observed milestone.'}
+    if($Milestone -cnotin 'closed','implement','inProgress','review','approved','changes','error','human','technical','unlabelled','ambiguous','unknown'){throw 'Invalid observed milestone.'}
     $scope=$Attempt.context
     $state=Read-IssueExecutionState $Root $scope.repository $scope.issue
     if(!$state.claim){

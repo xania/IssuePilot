@@ -22,6 +22,7 @@ $commonSource = Get-Content -LiteralPath $fixtureCommon -Raw
 $appData = '([Environment]::GetFolderPath(''LocalApplicationData''))'
 if (!$commonSource.Contains($appData)) { throw 'Dispatcher fixture could not isolate application data.' }
 $commonSource.Replace($appData, '(Join-Path $env:FIXTURE appdata)') | Set-Content -LiteralPath $fixtureCommon
+Get-Content -LiteralPath "$PSScriptRoot/fixtures/quota-source.ps1" | Add-Content -LiteralPath $fixtureCommon
 @'
 function Invoke-RestMethod {
     if (Test-Path -LiteralPath (Join-Path $env:FIXTURE 'ollama-unavailable')) {
@@ -43,7 +44,7 @@ Push-Location $dir
 try {
     & $dispatcher -Mode All -ConfigPath "$dir/config.json"
     $actual = (1..7 | ForEach-Object {Get-Content "$dir/$_"}) -join ','
-    if ($actual -ne 'closed,human-review,agent-approved,changes-requested,agent-approved,human-review,implement') {throw $actual}
+    if ($actual -ne 'closed,human-review,agent-approved,changes-requested,agent-approved,technical-hold,implement') {throw $actual}
     if (@(& $env:REAL_GIT -C "$dir/clones/fixture/project" worktree list).Count -ne 1) {throw 'Leaked worktree'}
     if (& $env:REAL_GIT -C "$dir/clones/fixture/project" branch --list 'readypilot/*') {throw 'Unexpected branch'}
     function Invoke-Scan([int]$Number, [switch]$Preview) {
@@ -75,7 +76,7 @@ try {
     'agent-review' | Set-Content "$dir/5"
     Invoke-Scan 5
     Invoke-Scan 5
-    if ((Get-Content "$dir/5") -ne 'human-review' -or @(Get-Content "$dir/comments5").Count -ne 1) { throw 'Unverified link was not escalated once' }
+    if ((Get-Content "$dir/5") -ne 'technical-hold' -or @(Get-Content "$dir/comments5").Count -ne 1) { throw 'Unverified link was not escalated once' }
     if ((Get-Content "$dir/pr5" -Raw | ConvertFrom-Json).body -cne $pull.body) { throw 'Duplicated closing reference' }
     'implement' | Set-Content "$dir/8"
     & $dispatcher -Mode All -ConfigPath "$dir/config.json" -Repo fixture/project -IssueNumber 8
@@ -339,7 +340,7 @@ try {
         }
         $order=@(Get-Content "$dir/error-order")
         if($order.Count -ne 4 -or 'triage-18' -notin $order -or 'triage-19' -notin $order -or $order[-1] -ne 'implement-20' -or [array]::IndexOf($order,'implement-18') -gt [array]::IndexOf($order,'implement-20')){throw "Incorrect priority order: $order"}
-        if((Get-Content "$dir/18") -ne 'agent-review' -or (Get-Content "$dir/19") -ne 'human-review' -or (Get-Content "$dir/20") -ne 'agent-review'){throw 'Wrong recovery/human status'}
+        if((Get-Content "$dir/18") -ne 'agent-review' -or (Get-Content "$dir/19") -ne 'technical-hold' -or (Get-Content "$dir/20") -ne 'agent-review'){throw 'Wrong recovery/human status'}
         $handoff=@(Get-ChildItem -LiteralPath $dir -File -Filter 'handoff-*.json'|ForEach-Object {Get-Content $_.FullName -Raw|ConvertFrom-Json}|Where-Object issue -eq 18)
         $repairText="Implement the fixture correction and verify the requested file. " + [char]0x2014 + " caf" + [char]0x00e9 + ", na" + [char]0x00ef + "ve."
         if($handoff.Count -ne 1 -or $handoff[0].body -notmatch 'state=done' -or !$handoff[0].body.EndsWith($repairText,[StringComparison]::Ordinal)){throw 'Repair did not produce exactly one completed Unicode comment'}

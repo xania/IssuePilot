@@ -101,7 +101,7 @@ function Find-Issues {
             "$($ownerTypes[$owner]):$owner"
         }
     }
-    $searchLabels = @($labels.review,$labels.implement,$labels.approved,$labels.inProgress,$labels.changes,$labels.human)
+    $searchLabels = @($labels.review,$labels.implement,$labels.approved,$labels.inProgress,$labels.changes,$labels.human,(Get-TechnicalHoldLabel $labels))
     if ($allowErrorTriage -and $Mode -ne 'Review') { $searchLabels += $labels.error }
     $filter = $searchLabels -join ','
     foreach ($scope in $scopes) {
@@ -178,6 +178,10 @@ function Get-Queue($FinishedItems) {
         try {
             $priority = Get-IssuePriority @($item.labels | ForEach-Object name)
             $claimed = $active.ContainsKey($key) -or (Test-IssueClaimed $key $locks)
+            if(!$DryRun -and !$claimed -and (Get-Variable -Name executionEnabled -ValueOnly -ErrorAction SilentlyContinue) -and (Test-Path -LiteralPath (Get-IssueTechnicalHoldPath $locks $name $item.number))){
+                $resumed=Try-ReleaseIssueTechnicalHold $name $item.number $locks $executionRoot $labels @($cfg.owners)
+                if($resumed){$item=$resumed;$priority=Get-IssuePriority @($item.labels.name);$settledThisRun.Remove($key)}
+            }
             $kind = if ($active.ContainsKey($key)) { $active[$key].Item.Kind }
                 elseif (!$claimed) { Get-JobKind $item $name }
                 elseif ($DryRun) {
@@ -196,6 +200,7 @@ function Get-Queue($FinishedItems) {
                 }
             $reason = if ($priority -eq 'conflict') { 'conflicting priority-high and priority-low labels' }
                 elseif ($claimed) { 'already claimed' }
+                elseif(@($item.labels|ForEach-Object name) -contains (Get-TechnicalHoldLabel $labels) -or (Test-Path -LiteralPath (Get-IssueTechnicalHoldPath $locks $name $item.number))){'technical hold'}
                 elseif (!$kind) { 'workflow state, retry or safety checks prevent scheduling' }
                 elseif (!(Test-JobMode $kind $Mode)) { "excluded by $Mode mode or configuration" }
                 elseif ($kind -ne 'closed' -and (Test-Blocked $item $name)) { 'open dependencies' }
@@ -301,6 +306,12 @@ try {
                     Register-IssueRefresh $followOn $entry.Item; $reconsider=$true
                 }
             }
+            if($entry.Execution -and (Test-Path -LiteralPath (Get-IssueTechnicalHoldPath $locks $entry.Item.Repo $entry.Item.Number))){
+                try{
+                    $hold=Read-IssueTechnicalHold $locks $entry.Item.Repo $entry.Item.Number
+                    if(Test-IssueTechnicalHoldTask $hold $entry.Execution.context){$attemptOutcome='deferred';$reconsider=$false}
+                }catch{Write-Warning 'Technical hold could not be reconciled; retained local scope stays blocked.'}
+            }
             if(!$reconsider){
                 $settledThisRun[$entry.Item.Key]=@{Item=$entry.Item;Outcome=$attemptOutcome;RetryAfter=[datetime]::UtcNow.AddSeconds([Math]::Max(5,[int]$cfg.pollSeconds))}
             }
@@ -320,7 +331,13 @@ try {
                         Register-IssueRefresh $followOn $entry.Item
                         $deferred=$true
                     }
-                    $null=Close-IssueExecutionAttempt $executionRoot $entry.Execution $attemptOutcome $milestone
+                    $closed=Close-IssueExecutionAttempt $executionRoot $entry.Execution $attemptOutcome $milestone
+                    try{
+                        $finishedTask=Get-IssueExecutionTask $closed $entry.Execution.context.task
+                        if($finishedTask.status -ceq 'technical-blocked'){
+                            Publish-ExhaustedTechnicalHold $entry.Item.Repo $entry.Item.Number $locks $executionRoot $finishedTask $labels (Split-Path -Leaf $entry.Dir)
+                        }
+                    }catch{Write-Warning 'Exhausted technical retry is retained; technical label reconciliation failed.'}
                 }
                 catch {
                     $failed++; Write-Warning "Local execution state could not record $id : $_"
@@ -379,10 +396,10 @@ try {
         $pause = if (!$DryRun -and !$signals) { Get-BlockingUsagePause }
         $pauseAllModelWork = $pause -and $selectedProvider -eq 'Codex'
         if ($pause) {
-            if (!$lastPause -and $allowAutoMerge) { $nextScan = [datetime]::UtcNow }
+            if (!$lastPause) { $nextScan = [datetime]::UtcNow }
             if ($pauseAllModelWork) { $deferred = $true }
             $notice = if (Test-UsageProbe $pause) { 'Waiting for the single quota recovery probe.' }
-                else { "Codex paused until $([DateTimeOffset]::FromUnixTimeSeconds($pause.resumeAt).ToLocalTime().ToString('f'))." }
+                else { Get-UsagePauseNotice $pause }
             if ($notice -ne $lastPause) { Write-Host $notice; $lastPause = $notice }
         } elseif ($lastPause) {
             Write-Host 'Codex quota pause elapsed; resuming pending work.'
@@ -394,7 +411,7 @@ try {
             $lastPause = $null
         }
         if (!$signals -and [datetime]::UtcNow -ge $scanNotBefore -and ((!$pauseAllModelWork -and ($deferred -or [datetime]::UtcNow -ge $nextScan)) -or
-            ($pauseAllModelWork -and $allowAutoMerge -and [datetime]::UtcNow -ge $nextScan))) {
+            ($pauseAllModelWork -and [datetime]::UtcNow -ge $nextScan))) {
             try {
                 $candidates = @(Get-Queue @($followOn.Values))
                 $followOn.Clear()

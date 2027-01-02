@@ -155,7 +155,7 @@ if ($id -in '28','29','31') {
 if ($id -eq '24') {
     if ($args -notcontains '--oss' -or $args -contains 'read-only') { throw 'Shared-state human review must not launch cloud fallback or review' }
     'Ollama/implementation' | Add-Content "$env:FIXTURE/codex24"
-    'REVIEW','The fixture requires shared mutable state; immutable values and single ownership cannot meet the stated contract. May I use the proposed shared cache with explicit synchronization?' | Set-Content $file
+    'REVIEW','OWNER_DECISION: May I use the proposed shared cache with explicit synchronization because immutable values and single ownership cannot meet the fixture contract?' | Set-Content $file
     exit 0
 }
 # Exercise the real dispatcher/worker error path without contacting Codex.
@@ -257,7 +257,7 @@ if ($args -contains 'read-only') {
     if ((Get-Content "$env:FIXTURE/$id") -ne 'agent-review') {exit 3}
     if ($id -eq 4) { 'CHANGES_REQUESTED' | Set-Content $file } else { 'APPROVED' | Set-Content $file }
 } elseif ($id -eq 2) {
-    'REVIEW','Please clarify.' | Set-Content $file
+    'REVIEW','OWNER_DECISION: Which fixture contract should be implemented?' | Set-Content $file
 } else {
     if ($id -ne 1) { "task $id" | Set-Content "file$id" }
     'COMPLETE' | Set-Content $file

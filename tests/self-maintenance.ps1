@@ -1,3 +1,4 @@
+. (Join-Path $PSScriptRoot '../technical-hold.ps1')
 $ErrorActionPreference='Stop'
 Set-StrictMode -Version Latest
 . (Join-Path $PSScriptRoot '../native.ps1')
@@ -376,16 +377,16 @@ try {
         $workerAst=[System.Management.Automation.Language.Parser]::ParseFile((Join-Path $PSScriptRoot '../worker.ps1'),[ref]$tokens,[ref]$errors)
         $conflict=$workerAst.Find({param($node) $node -is [System.Management.Automation.Language.IfStatementAst] -and $node.Extent.Text.StartsWith("if (`$kind -eq 'merge-conflict')")},$true)
         $conflictCatch=$workerAst.Find({param($node) $node -is [System.Management.Automation.Language.CatchClauseAst] -and $node.Body.Extent.Text.Contains('if (Test-SelfMaintenanceIsolationError $failure)')},$true)
-        $requestHuman=$workerAst.Find({param($node) $node -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -eq 'Request-Human'},$true)
+        $requestHuman=$workerAst.Find({param($node) $node -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -eq 'Request-TechnicalHold'},$true)
         if(!$conflict -or !$conflictCatch -or !$requestHuman){throw 'Missing terminal conflict disposition'}
         & {
             $kind='merge-conflict';$selfMaintenance=$true;$selfMaintenanceRoot=$null;$worktree=$null
             $AllowErrorTriage=$true;$Mode='Pipeline';$claimed=$true;$repo='xania/IssuePilot';$n=11;$runDir=$run
-            $labels=@{human='human-review';error='error'}
+            $labels=@{human='human-review';technical='technical-hold';error='error'};$stage='branch integration';$executionTask=$null
             . ([scriptblock]::Create($requestHuman.Extent.Text))
             function Complete-AgentHandoffs($State) {if($State -ne 'blocked'){throw 'Unexpected handoff'}}
             function Set-IssueStatus($Label,$Color) {
-                if($Label -ne 'human-review'){throw 'Conflict hold reached automatic recovery'}
+                if($Label -ne 'technical-hold'){throw 'Conflict hold reached automatic recovery'}
                 $Label|Set-Content (Join-Path $run 'conflict-label')
             }
             function Invoke-Checked($Command,$Arguments) {
@@ -398,13 +399,13 @@ try {
             $failed=$false
             try { . ([scriptblock]::Create('try { '+$conflict.Extent.Text+' } '+$conflictCatch.Extent.Text)) }
             catch {if($_.Exception.Message -notmatch 'Fixture comment failure'){throw};$failed=$true}
-            if(!$failed -or (Get-Content (Join-Path $run 'conflict-label') -Raw).Trim() -ne 'human-review' -or (Test-Path (Join-Path $run 'pipeline-next'))){throw 'Notification failure escaped terminal isolation hold'}
+            if(!$failed -or (Get-Content (Join-Path $run 'conflict-label') -Raw).Trim() -ne 'technical-hold' -or (Test-Path (Join-Path $run 'pipeline-next'))){throw 'Notification failure escaped terminal isolation hold'}
         }
-        if((Get-Content (Join-Path $run 'conflict-hold') -Raw) -notmatch 'no conflict agent was started'){throw 'Self-maintenance conflict route did not defer'}
+        if((Get-Content (Join-Path $run 'conflict-hold') -Raw) -notmatch 'Candidate isolation could not be verified'){throw 'Self-maintenance conflict route did not defer'}
         & {
             $kind='merge-conflict';$selfMaintenance=$true;$selfMaintenanceRoot=$null;$worktree=$null
-            $AllowErrorTriage=$true;$Mode='Pipeline';$claimed=$true
-            $labels=@{inProgress='in-progress';human='human-review';error='error'}
+            $AllowErrorTriage=$true;$Mode='Pipeline';$claimed=$true;$repo='xania/IssuePilot';$n=11;$runDir=$run
+            $labels=@{inProgress='in-progress';human='human-review';technical='technical-hold';error='error'};$stage='branch integration';$executionTask=$null
             . ([scriptblock]::Create($requestHuman.Extent.Text))
             function Complete-AgentHandoffs($State) {}
             function Set-IssueStatus {throw 'Fixture label update failed before mutation'}
@@ -464,7 +465,7 @@ try {
         if(!$handler){throw 'Worker isolation error branch missing'}
         & {
             function Complete-AgentHandoffs($State) {'blocked'|Set-Content (Join-Path $run 'handoff-disposition')}
-            function Request-Human($Message) {if($worktree){throw 'Rejected worktree still eligible for cleanup'};$Message|Set-Content (Join-Path $run 'human-disposition')}
+            function Request-TechnicalHold($Code,$Message) {if($worktree){throw 'Rejected worktree still eligible for cleanup'};$Message|Set-Content (Join-Path $run 'human-disposition')}
             $worktree=$candidate
             try {throw (New-SelfMaintenanceIsolationError)} catch {$failure=$_}
             . ([scriptblock]::Create($handler.Extent.Text))
@@ -489,7 +490,7 @@ try {
             Assert-Rejected {Assert-SelfMaintenanceAttemptResult $selfMaintenanceRoot $Sandbox $OutputFile}
             "REVIEW`nMXC denied the worker.ps1 write."|Set-Content $OutputFile
             function Complete-AgentHandoffs($State) {if($State -ne 'blocked'){throw 'Wrong handoff'}}
-            function Request-Human($Message) {if($worktree){throw 'Rejected worktree still eligible for cleanup'};$Message|Set-Content (Join-Path $run 'denial-human')}
+            function Request-TechnicalHold($Code,$Message) {if($worktree){throw 'Rejected worktree still eligible for cleanup'};$Message|Set-Content (Join-Path $run 'denial-human')}
             function Test-UsagePauseError {throw 'Boundary failure was not terminal'}
             function Set-IssueStatus {throw 'Boundary failure reached automatic error triage'}
             . ([scriptblock]::Create('try { Assert-SelfMaintenanceAttemptResult $selfMaintenanceRoot $Sandbox $OutputFile } '+$catchClause.Extent.Text))
@@ -513,7 +514,7 @@ try {
                 throw $e
             }
             function Complete-AgentHandoffs($State) {if($State -ne 'blocked'){throw 'Wrong handoff'}}
-            function Request-Human($Message) {if($worktree){throw 'Rejected worktree still eligible for cleanup'};$Message|Set-Content (Join-Path $run 'quota-denial-human')}
+            function Request-TechnicalHold($Code,$Message) {if($worktree){throw 'Rejected worktree still eligible for cleanup'};$Message|Set-Content (Join-Path $run 'quota-denial-human')}
             function Test-UsagePauseError {throw 'Boundary denial reached quota recovery'}
             function Set-IssueStatus {throw 'Boundary denial reached automatic error triage'}
             . ([scriptblock]::Create('try { Invoke-Codex @{} "fixture" $Sandbox $OutputFile } '+$catchClause.Extent.Text))
@@ -562,7 +563,7 @@ try {
             $cfg=$config;$repo='xania/IssuePilot';$n=11;$local=$live;$worktree=$candidate;$runDir=$run;$selfMaintenanceRoot=$verified
             function Test-UsagePauseError {return $true}
             function Set-RunStage {}
-            function Request-Human {throw 'Valid candidate was incorrectly held'}
+            function Request-TechnicalHold {throw 'Valid candidate was incorrectly held'}
             . ([scriptblock]::Create('$PSScriptRoot=$live; try { throw "Fixture quota pause" } '+$catchClause.Extent.Text))
             if((Get-Content (Join-Path $run 'paused') -Raw).Trim() -ne 'codex-usage'){throw 'Valid candidate did not preserve quota pause'}
         }
@@ -573,7 +574,7 @@ try {
             $cfg=$config;$repo='xania/IssuePilot';$n=11;$local=$live;$worktree=$candidate;$runDir=$run;$selfMaintenanceRoot=$verified
             $AllowErrorTriage=$true;$Mode='Pipeline';$kind='implement';$claimed=$true;$stage='implementation'
             function Complete-AgentHandoffs($State) {if($State -ne 'blocked'){throw 'Wrong handoff disposition'}}
-            function Request-Human($Message) {
+            function Request-TechnicalHold($Code,$Message) {
                 if($worktree){throw 'Unsafe candidate retained as cleanup target'}
                 $Message|Set-Content (Join-Path $run 'failed-attempt-human')
             }

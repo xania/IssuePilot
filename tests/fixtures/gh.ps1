@@ -70,7 +70,7 @@ if ($args[0] -eq 'api') {
         $items=@($ids | ForEach-Object {Get-Sample $_})
         ConvertTo-Json -InputObject @(@{total_count=$items.Count;incomplete_results=$false;items=$items}) -Depth 9 -Compress
     } elseif ($args[1] -match '/issues/(\d+)$') { Get-Sample $Matches[1] | ConvertTo-Json -Depth 6 -Compress }
-    else { 'implement','in-progress','agent-review','human-review','error','changes-requested','agent-approved' }
+    else { 'implement','in-progress','agent-review','human-review','technical-hold','error','changes-requested','agent-approved' }
 } elseif ($args[0] -eq 'repo') { 'main' }
 elseif ($args[0] -eq 'issue') {
     $id = $args[2]

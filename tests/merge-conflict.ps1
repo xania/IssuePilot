@@ -1,3 +1,4 @@
+. (Join-Path $PSScriptRoot '../technical-hold.ps1')
 # Real isolated Git remotes/worktrees, deterministic mock of GitHub and model.
 $ErrorActionPreference='Stop'
 $env:GIT_AUTHOR_NAME=$env:GIT_COMMITTER_NAME='Test'
@@ -7,8 +8,11 @@ $null=New-Item -ItemType Directory $dir
 $ConfigPath=Join-Path $dir 'config.json'
 $testCfg=Get-Content "$PSScriptRoot/../implement.example.json" -Raw | ConvertFrom-Json
 $testCfg.provider='Codex';$testCfg.owners=@('fixture');$testCfg.cloneRoot="$dir/clones";$testCfg.stateDirectory="$dir/state"
+# The quota fixture resolves the configured executable; hosted CI has no Codex CLI.
+$testCfg.codex.executable=(Resolve-Path -LiteralPath (Join-Path $PSScriptRoot 'fixtures/agent-mock.ps1')).ProviderPath
 $testCfg|ConvertTo-Json -Depth 9|Set-Content $ConfigPath
 . "$PSScriptRoot/../common.ps1"
+. "$PSScriptRoot/fixtures/quota-source.ps1"
 . "$PSScriptRoot/../workspace.ps1"
 . "$PSScriptRoot/../cloud-fallback.ps1"
 . "$PSScriptRoot/../merge-conflict.ps1"
@@ -21,6 +25,9 @@ $repo='fixture/project';$n=1;$key=Get-Key $repo $n
 $managedPath=Join-Path $dir 'managed'
 $codingStandards='Test standards';$AllowErrorTriage=$true
 function Assert-True($condition,[string]$message) { if (!$condition) { throw $message } }
+# Fail immediately rather than entering a production-style quota wait if the mock is misconfigured.
+Assert-True ((Get-QuotaContext $cfg).executable -ceq $testCfg.codex.executable) 'Quota context did not resolve the mock executable'
+Assert-True (!(Get-BlockingUsagePause)) 'Healthy fixture quota unavailable before conflict scenarios'
 function Test-Cancellation {}
 
 function Test-RecordedProcess($Path) { return $false }
@@ -65,6 +72,9 @@ function Get-ConflictPR($Url) {
 function Get-Issue($Number) { [pscustomobject]@{number=$Number;state='OPEN';labels=@([pscustomobject]@{name=$script:status})} }
 function Set-IssueStatus($Label,$Color) { $script:status=$Label }
 function Request-Human($Reason) { $script:status=$labels.human; $script:humanReason=$Reason }
+function Request-TechnicalHold($Code,$Reason) { $script:status='technical-hold'; $script:humanReason=$Reason }
+$workerAst=[Management.Automation.Language.Parser]::ParseFile((Join-Path $PSScriptRoot '../worker.ps1'),[ref]$null,[ref]$null)
+. ([scriptblock]::Create($workerAst.Find({param($node)$node -is [Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -ceq 'Request-OwnerDecisionOrTechnicalHold'},$true).Extent.Text))
 function Test-Blocked($Item,$Name) { return $false }
 function Sync-Repository { $null=Invoke-Checked git @('-C',$script:clone,'fetch','origin'); return $script:clone }
 function Get-GitHubRepository($Url) { if ([IO.Path]::GetFullPath($Url) -eq $script:remote) { return 'fixture/project' } }
@@ -188,7 +198,9 @@ function Invoke-Codex($Settings,$PromptText,$Sandbox,$OutputFile) {
     }
     Assert-True ($Sandbox -eq 'workspace-write') 'Incorrect sandbox'
     Assert-True ($PromptText -match 'conflict.txt') 'Missing conflict context'
-    if ($script:scenario -eq 'human') { 'REVIEW'|Set-Content $OutputFile; return }
+    if ($script:scenario -eq 'human') { @('REVIEW','OWNER_DECISION: Which public API should be retained?')|Set-Content $OutputFile; return }
+    if ($script:scenario -eq 'review-blank') { 'REVIEW'|Set-Content $OutputFile; return }
+    if ($script:scenario -eq 'review-technical') { @('REVIEW','Verification evidence is unavailable.')|Set-Content $OutputFile; return }
     "base and topic"|Set-Content "$worktree/conflict.txt"
     if ($script:scenario -eq 'out-of-scope') { 'bad'|Set-Content "$worktree/unrelated.txt" }
     if (!$omitTurn -and $script:scenario -notin 'cloud-incomplete-turn','cloud-quota-incomplete-turn-final') {
@@ -305,7 +317,7 @@ try {
     foreach ($scenario in 'cloud-quota-unverified','cloud-quota-pwsh-unverified','cloud-quota-pwsh-command-unverified','cloud-quota-pwsh-quoted-unverified','cloud-quota-custom-unverified','cloud-quota-truncated-unverified','cloud-quota-capture-unverified','cloud-quota-missing-unverified','cloud-quota-unfinished-unverified','cloud-quota-malformed-unverified','cloud-quota-bool-unverified','cloud-quota-array-unverified','cloud-quota-empty-final','cloud-quota-whitespace-final','cloud-quota-incomplete-turn-final') {
         $remote=New-Scenario $scenario
         Invoke-MergeConflictRepair
-        Assert-True ($script:agentCalls -eq 2 -and $script:status -eq $labels.human) "$scenario previous failed test was lost across quota retries"
+        Assert-True ($script:agentCalls -eq 2 -and $script:status -eq 'technical-hold') "$scenario previous failed test was lost across quota retries"
         Assert-True ((Invoke-Checked git @('-C',$remote,'rev-parse','refs/heads/readypilot/issue-1')) -eq $prFixture.headRefOid) "$scenario unverified quota retry published"
         Assert-True (Test-Path (Join-Path $locks "$key.merge-conflict.json")) "$scenario failed quota verification lost retained attempt"
         Assert-True (Test-Path (Join-Path $runDir 'merge-conflict-tree/.git')) "$scenario lost retained worktree"
@@ -322,7 +334,7 @@ try {
     foreach ($scenario in 'cloud-failed-verification','cloud-null-verification','cloud-bool-verification','cloud-array-verification','cloud-empty-log','cloud-whitespace-log','cloud-incomplete-turn','cloud-cancelled') {
         $remote=New-Scenario $scenario
         Invoke-MergeConflictRepair
-        Assert-True ($script:agentCalls -eq 1 -and $script:status -eq $labels.human) "$scenario did not stop safely"
+        Assert-True ($script:agentCalls -eq 1 -and $script:status -eq 'technical-hold') "$scenario did not stop safely"
         Assert-True ((Invoke-Checked git @('-C',$remote,'rev-parse','refs/heads/readypilot/issue-1')) -eq $prFixture.headRefOid) "$scenario incorrectly published"
         Assert-True (Test-Path "$runDir/merge-conflict-tree/.git") "$scenario lost retained work"
     }
@@ -412,7 +424,7 @@ try {
         Invoke-MergeConflictRepair
         $actual=Invoke-Checked git @('-C',$remote,'for-each-ref','--format=%(objectname)',$ref)
         Assert-True ([string]$actual -ceq [string]$expected) "$scenario resurrected or overwrote the remote head"
-        Assert-True ($script:agentCalls -eq 0 -and $script:status -eq $labels.human) "$scenario did not stop safely"
+        Assert-True ($script:agentCalls -eq 0 -and $script:status -eq 'technical-hold') "$scenario did not stop safely"
         Assert-True (Test-Path "$runDir/merge-conflict-tree/.git") "$scenario lost unpublished integration"
         if (Test-Path (Join-Path $locks "$key.integration-hold")) {
             $trustHolds++
@@ -451,17 +463,17 @@ try {
     Invoke-MergeConflictRepair
     Assert-True ($script:agentCalls -eq 1 -and $script:status -eq $labels.implement) 'Default local repair lost pending implementation'
     Assert-True ((Invoke-Checked git @('-C',$remote,'show','readypilot/issue-1:conflict.txt')) -eq 'base and topic') 'Default local repair failed'
-    foreach ($scenario in 'out-of-scope','human') {
+    foreach ($scenario in 'out-of-scope','human','review-blank','review-technical') {
         $remote=New-Scenario $scenario
         Invoke-MergeConflictRepair
-        Assert-True ($script:status -eq $labels.human -and $script:agentCalls -eq 1) "$scenario must escalate"
+        Assert-True ($script:status -eq $(if($scenario -eq 'human'){$labels.human}else{'technical-hold'}) -and $script:agentCalls -eq 1) "$scenario must escalate"
         Assert-True ((Invoke-Checked git @('-C',$remote,'rev-parse','readypilot/issue-1')) -eq $prFixture.headRefOid) "$scenario incorrectly published"
         Assert-True (Test-Path "$runDir/merge-conflict-tree/.git") 'Lost retained work'
         $record=Join-Path $locks "$key.merge-conflict.json"
         $attempt=Get-Content $record -Raw
         $script:status=$labels.review
         Invoke-MergeConflictRepair
-        Assert-True ($script:status -eq $labels.human -and $script:agentCalls -eq 1) 'Unchanged failure retried'
+        Assert-True ($script:status -eq 'technical-hold' -and $script:agentCalls -eq 1) 'Unchanged failure retried'
         Assert-True ((Get-Content $record -Raw) -ceq $attempt) 'Unresolved attempt was overwritten'
     }
     'PASS: confirmed conflict priority, real Git clean/conflicting merges, selected local/cloud provider, scope restrictions, retained work and bounded retry.'

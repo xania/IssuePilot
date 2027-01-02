@@ -77,6 +77,10 @@ function Get-LiveBranchCommit($Repository,$Name) {
 }
 function Get-OpenPR($Repo,$Number) { return $pr }
 function Request-Human($Message) { $script:disposition='human-review'; $script:reason=$Message }
+function Request-TechnicalHold($Code,$Message) { $script:disposition='technical-hold'; $script:reason=$Message }
+$ownerDecisionAst=[Management.Automation.Language.Parser]::ParseFile((Join-Path $PSScriptRoot '../worker.ps1'),[ref]$null,[ref]$null)
+$ownerDecision=$ownerDecisionAst.Find({param($node)$node -is [Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -ceq 'Request-OwnerDecisionOrTechnicalHold'},$true)
+. ([scriptblock]::Create($ownerDecision.Extent.Text))
 function Request-TechnicalReviewRetry($Message) { $script:disposition='technical-retry'; $script:reason=$Message }
 function Set-IssueStatus($Label,$Color) { $script:disposition=$Label }
 function Set-ClosedPRStatus($Pull) { throw 'Unexpected closed PR' }
@@ -486,7 +490,7 @@ try {
     if (($calls -join ',') -ne 'Ollama/read-only,Codex/read-only' -or $disposition -ne 'implement' -or !(Test-Path (Join-Path $runDir 'pipeline-next')) -or $merges) {throw 'Correction dispatch incorrect'}
     if ((Get-LocalCorrectionPrompt (Get-LocalCorrectionHandoff)) -notmatch 'BEGIN FINDINGS') {throw 'Correction findings missing'}
     $calls=@();Invoke-HybridReview ("Review this fixture." + [Environment]::NewLine + (Get-CodingStandards)) 'head' 'base'
-    if($calls.Count -or $disposition -ne 'human-review'){throw 'Unchanged correction caused another model call'}
+    if($calls.Count -or $disposition -ne 'technical-hold'){throw 'Unchanged correction caused another model call'}
     & {
         $locks=(New-Item -ItemType Directory (Join-Path $root 'phase-locks')).FullName
         $cfg=[pscustomobject]@{codex=$cfg.codex;knowledgePilot='retrieve'}
@@ -496,7 +500,7 @@ try {
         $script:paidReview='CHANGES_REQUESTED'
         $script:diagnostic="Fix fixture source.`nPHASE_SUMMARY_JSON: {""approach"":""private fixture detail""}"
         Invoke-HybridReview ("Review fixture." + [Environment]::NewLine + (Get-CodingStandards)) 'head' 'base' -CloudOnly
-        if($disposition -cne 'human-review' -or $comment -notmatch 'Fix fixture source' -or $comment -match 'private fixture detail|PHASE_SUMMARY_JSON'){
+        if($disposition -cne 'technical-hold' -or $comment -notmatch 'Fix fixture source' -or $comment -match 'private fixture detail|PHASE_SUMMARY_JSON'){
             throw 'Correction-limit escalation did not preserve only the public findings'
         }
         Reset-Test 'phase-multiline-private'
@@ -531,7 +535,7 @@ try {
         if($script:recordedFollowups -ne 1 -or @($calls).Count -ne 1){throw 'Follow-up forced another review or was not recorded'}
         if($v -ceq 'APPROVED' -and $merges -ne 1){throw 'Optional review finding blocked verified approval'}
         if($v -ceq 'CHANGES_REQUESTED' -and ($merges -or $disposition -ne 'implement' -or $script:mockHandoffText -match 'FOLLOW_UPS_JSON|Clarify names')){throw 'Optional review finding leaked into blocking correction'}
-        if($v -ceq 'HUMAN_REVIEW' -and ($merges -or $disposition -ne 'human-review')){throw 'Optional review finding weakened hard-rule verdict'}
+        if($v -ceq 'HUMAN_REVIEW' -and ($merges -or $disposition -ne 'technical-hold')){throw 'Optional review finding weakened hard-rule verdict'}
     }
     Reset-Test 'review-malformed-followup';$diagnostic='FOLLOW_UPS_JSON: [{"code":"CRITICAL","location":"src/File.cs","message":"Actual security defect."}]'
     Invoke-HybridReview ("Review fixture." + [Environment]::NewLine + (Get-CodingStandards)) 'head' 'base' -CloudOnly
@@ -645,18 +649,18 @@ try {
         "44:$exactHead"|Set-Content -LiteralPath (Join-Path $locks "$key.approved")
         if(Read-CiReviewApproval $key){throw 'Malformed derived receipt accepted by exact approval reader'}
         Invoke-HybridAutoMerge $exactHead $exactBase
-        if($merges -or $disposition -cne 'human-review'){throw 'Malformed derived exact-current receipt permitted merge'}
+        if($merges -or $disposition -cne 'technical-hold'){throw 'Malformed derived exact-current receipt permitted merge'}
     }
     Reset-Test 'stale-approval'
     '44:previous-head' | Set-Content (Join-Path $locks "$key.approved")
     Invoke-HybridAutoMerge 'head' 'base'
-    if ($merges -or $disposition -ne 'human-review') {throw 'Previous-head approval permitted a merge'}
+    if ($merges -or $disposition -ne 'technical-hold') {throw 'Previous-head approval permitted a merge'}
     Reset-Test 'hard-rule-review';$paidReview='HUMAN_REVIEW';Invoke-HybridReview ("Review this fixture." + [Environment]::NewLine + (Get-CodingStandards)) 'head' 'base'
-    if ($merges -or $disposition -ne 'human-review' -or (Test-Path (Join-Path $runDir 'pipeline-next'))) {throw 'Confirmed hard-rule violation permitted automatic merge or correction'}
+    if ($merges -or $disposition -ne 'technical-hold' -or (Test-Path (Join-Path $runDir 'pipeline-next'))) {throw 'Confirmed hard-rule violation permitted automatic merge or correction'}
     Reset-Test 'no-ci';$checks='missing';Invoke-HybridReview ("Review this fixture." + [Environment]::NewLine + (Get-CodingStandards)) 'head' 'base'
     if($merges -or $disposition -ne 'agent-approved'){throw 'Missing CI merged or prematurely invalidated code approval'}
     Invoke-HybridAutoMerge 'head' 'base' -Wait
-    if ($merges -or $disposition -ne 'human-review' -or $calls.Count -ne 2) {throw 'Persistent missing CI permitted merge or another model'}
+    if ($merges -or $disposition -ne 'agent-approved' -or $calls.Count -ne 2) {throw 'Persistent missing CI permitted merge or another model'}
     Reset-Test 'failed-ci';$checks='failed';Invoke-HybridReview ("Review this fixture." + [Environment]::NewLine + (Get-CodingStandards)) 'head' 'base'
     if ($merges -or $disposition -ne 'error') {throw 'Failed CI permitted merge'}
     Reset-Test 'review-before-ci';$checks='pending'
@@ -704,7 +708,7 @@ try {
     Invoke-HybridReview ("Review fixture." + [Environment]::NewLine + (Get-CodingStandards)) 'head' 'base' -CloudOnly
     $checks='passed'
     Invoke-HybridAutoMerge 'head' 'base' -Wait
-    if($merges -or $disposition -ne 'human-review' -or $reason -cne 'Repository fixture/project; branch readypilot/issue-36. Fixture foreign pin' -or !(Test-Path (Join-Path $locks "$key.integration-hold")) -or ($calls -join ',') -ne 'Codex/read-only'){throw 'Resumed CI gate bypassed submodule trust hold'}
+    if($merges -or $disposition -ne 'technical-hold' -or $reason -cne 'Repository fixture/project; branch readypilot/issue-36. Fixture foreign pin' -or !(Test-Path (Join-Path $locks "$key.integration-hold")) -or ($calls -join ',') -ne 'Codex/read-only'){throw 'Resumed CI gate bypassed submodule trust hold'}
     Reset-Test 'submodule-unmerged';$checks='passed'
     & {
         $dependencyMerged=$false
@@ -730,7 +734,7 @@ try {
     Invoke-HybridReview ("Review fixture." + [Environment]::NewLine + (Get-CodingStandards)) 'head' 'base' -CloudOnly
     if($merges -or $disposition -ne 'agent-approved'){throw 'Stale CI evidence permitted merge or discarded code review'}
     Invoke-HybridAutoMerge 'head' 'base' -Wait
-    if($merges -or $disposition -ne 'human-review' -or ($calls -join ',') -ne 'Codex/read-only'){throw 'Stale check evidence permitted merge or another reviewer'}
+    if($merges -or $disposition -ne 'agent-approved' -or ($calls -join ',') -ne 'Codex/read-only'){throw 'Stale check evidence permitted merge or another reviewer'}
     # Capture exact-head Actions results, never a stale run or an arbitrary URL.
     & {
         $actual='a'*40
@@ -813,7 +817,7 @@ try {
                 & $invokeFixture $File $Arguments
             }
             Invoke-HybridReview ("Historical issue CI failed. " + (Get-CodingStandards)) $actual 'base' -CloudOnly:($case -cne 'hybrid')
-            if($calls -notcontains 'Codex/read-only' -or $disposition -ne 'human-review' -or $merges){throw 'Exact-head evidence case did not invoke the independent reviewer'}
+            if($calls -notcontains 'Codex/read-only' -or $disposition -ne 'technical-hold' -or $merges){throw 'Exact-head evidence case did not invoke the independent reviewer'}
         }
     }
     Reset-Test 'ci-evidence-stale'
@@ -845,7 +849,7 @@ try {
         Invoke-HybridReview ("Review this fixture." + [Environment]::NewLine + (Get-CodingStandards)) 'head' 'base' -CloudOnly
         if (($calls -join ',') -ne 'Codex/read-only' -or $merges -or $disposition -ne 'agent-approved') { throw "Direct review ignored pending CI for $provider" }
         Invoke-HybridAutoMerge 'head' 'base' -Wait
-        if ($merges -or $disposition -ne 'human-review' -or $calls.Count -ne 1) { throw "Direct review ignored persistent missing CI for $provider" }
+        if ($merges -or $disposition -ne 'agent-approved' -or $calls.Count -ne 1) { throw "Direct review ignored persistent missing CI for $provider" }
     }
     'PASS: fallback, quota recovery, privacy override, local/cloud reviews, direct paid review for both providers, correction loop, exact-head CI merge gate'
 } finally {

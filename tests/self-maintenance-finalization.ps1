@@ -2,10 +2,20 @@ $ErrorActionPreference='Stop'
 Set-StrictMode -Version Latest
 . (Join-Path $PSScriptRoot '../native.ps1')
 . (Join-Path $PSScriptRoot '../workspace.ps1')
+. (Join-Path $PSScriptRoot 'fixtures/quota-source.ps1')
 $commonAst=[Management.Automation.Language.Parser]::ParseFile((Join-Path $PSScriptRoot '../common.ps1'),[ref]$null,[ref]$null)
 foreach($name in 'Get-ConfiguredWindowsSandbox','Get-GitHubRepository','Get-Key','New-UsagePauseError','Test-UsagePauseError'){
     $fn=$commonAst.Find({param($node) $node -is [Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -eq $name},$true)
     . ([scriptblock]::Create($fn.Extent.Text))
+}
+# The production transport now binds its quota reservation to a resolved
+# context before entering the real guarded checkout gate. This fixture uses
+# the same deterministic mock as other dispatcher tests; never a real model.
+function Assert-FinalizationFixtureQuotaContext($Context) {
+    if(!$Context -or $Context.scope -cne 'fixture-only' -or
+        $Context.executable -cne (Get-Command $cfg.codex.executable -ErrorAction Stop).Source -or
+        !$Context.home){throw 'Unexpected fixture quota reservation context'}
+    $script:fixtureQuotaReservations++
 }
 function Invoke-Checked($Command,$Arguments) {
     if($Command -ne 'git'){throw 'Unexpected nonfixture operation'}
@@ -80,13 +90,15 @@ try {
         function Get-AgentArguments {return @('-NoProfile','-NonInteractive')}
         function Set-LocalAgentEnvironment {}
         function Enter-UsageLock {[IO.MemoryStream]::new()}
-        function Reserve-UsageProbe {throw (New-UsagePauseError)}
+        $script:fixtureQuotaReservations=0
+        function Reserve-UsageProbe($Context) {Assert-FinalizationFixtureQuotaContext $Context;throw (New-UsagePauseError)}
         function Complete-UsageProbe($Probe) {if($Probe){throw 'Unexpected paid probe'}}
         $output=Join-Path $root 'prelaunch-quota'
         $paused=$false
         try {Invoke-Codex @{} 'fixture' 'workspace-write' $output}
         catch {if(!(Test-UsagePauseError $_) -or !$_.Exception.Data['IssuePilotPrelaunchQuotaPause']){throw};$paused=$true}
-        if(!$paused -or (Get-Item -LiteralPath "$output.jsonl").Length -ne 0 -or (Test-Path -LiteralPath "$output.jsonl.incomplete") -or (Test-Path -LiteralPath (Join-Path $locks "$key.agent"))){throw 'Before-launch quota was not preserved'}
+        if(!$paused -or $script:fixtureQuotaReservations -ne 1 -or (Get-Item -LiteralPath "$output.jsonl").Length -ne 0 -or (Test-Path -LiteralPath "$output.jsonl.incomplete") -or (Test-Path -LiteralPath (Join-Path $locks "$key.agent"))){throw 'Before-launch quota was not preserved'}
+        'PASS: actual protected transport quota denial reached exactly one contextual reservation; no process or output marker'
     }
     # The model process waits for a provider lock. A changed HEAD after
     # authorization but before that lock returns must prevent actual process creation.
@@ -117,12 +129,13 @@ try {
             $null=Invoke-Checked git @('-C',$candidate,'update-ref','HEAD',$second)
             [IO.MemoryStream]::new()
         }
-        function Reserve-UsageProbe {return $null}
+        $script:fixtureQuotaReservations=0
+        function Reserve-UsageProbe($Context) {Assert-FinalizationFixtureQuotaContext $Context;return $null}
         function Complete-UsageProbe {}
         $out=Join-Path $root 'lock-race-result'
         $held=$false
         try {Invoke-CodexProcess @{} 'fixture' 'read-only' $out $agentCheckoutAuthorization} catch {$held=Test-SubmoduleInfrastructureError $_}
-        if(!$held -or (Test-Path (Join-Path $root 'unexpected-agent-start')) -or
+        if(!$held -or $script:fixtureQuotaReservations -ne 1 -or (Test-Path (Join-Path $root 'unexpected-agent-start')) -or
             (Get-Item -LiteralPath "$out.jsonl").Length -or (Test-Path (Join-Path $locks "$key.agent"))){
             throw 'Checkout changed while waiting for provider capacity but process was not prevented'
         }
@@ -154,12 +167,13 @@ try {
             $null=Invoke-Checked git @('-C',$candidate,'config','core.fsmonitor','true')
             [IO.MemoryStream]::new()
         }
-        function Reserve-UsageProbe {return $null}
+        $script:fixtureQuotaReservations=0
+        function Reserve-UsageProbe($Context) {Assert-FinalizationFixtureQuotaContext $Context;return $null}
         function Complete-UsageProbe {}
         $out=Join-Path $root 'protected-lock-race-result'
         $held=$false
         try {Invoke-CodexProcess @{} 'fixture' 'workspace-write' $out $agentCheckoutAuthorization} catch {$held=Test-SelfMaintenanceIsolationError $_}
-        if(!$held -or (Test-Path (Join-Path $root 'unexpected-agent-start')) -or
+        if(!$held -or $script:fixtureQuotaReservations -ne 1 -or (Test-Path (Join-Path $root 'unexpected-agent-start')) -or
             (Get-Item -LiteralPath "$out.jsonl").Length -or (Test-Path (Join-Path $locks "$key.agent"))){
             throw 'Protected checkout configured executable monitor while waiting but process was not prevented'
         }

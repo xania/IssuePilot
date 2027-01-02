@@ -29,7 +29,7 @@ $worker = Join-Path $PSScriptRoot '../worker.ps1'
 $tokenList = $null; $parseErrors = $null
 $ast = [System.Management.Automation.Language.Parser]::ParseFile($worker,[ref]$tokenList,[ref]$parseErrors)
 if ($parseErrors.Count) { throw ($parseErrors | Out-String) }
-foreach($name in 'Invoke-Review','Request-TechnicalReviewRetry'){
+foreach($name in 'Invoke-Review','Request-TechnicalReviewRetry','Request-OwnerDecisionOrTechnicalHold'){
     $def=$ast.Find({param($node) $node -is [Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -eq $name},$true)
     if(!$def){throw "Worker function missing: $name"}
     . ([scriptblock]::Create($def.Extent.Text))
@@ -59,6 +59,7 @@ function New-AgentCheckoutAuthorization($Tree,$Head) {return [pscustomobject]@{T
 function Test-UsagePauseError($ErrorRecord) { return $false }
 function Set-ClosedPRStatus($Pull) { throw 'Unexpected closed PR' }
 function Request-Human($Message) { $script:status = 'human-review'; $script:reason = $Message }
+function Request-TechnicalHold($Code,$Message) { $script:status = 'technical-hold'; $script:reason = $Message }
 function Set-IssueStatus($Label,$Color) { $script:status = $Label }
 function Get-Issue($Number){return @{state='open';labels=@(@{name='agent-review'})}}
 function Write-HybridRecord($Suffix,$Record) {
@@ -148,7 +149,7 @@ try {
         @{provider='Ollama';response='CHANGES_REQUESTED';expected='changes-requested'},
         @{provider='Ollama';response='APPROVED';expected='agent-approved'},
         @{provider='Codex';response='APPROVED';expected='agent-approved'},
-        @{provider='Codex';response='HUMAN_REVIEW';expected='human-review'}
+        @{provider='Codex';response='HUMAN_REVIEW';expected='technical-hold'}
     )) {
         $selectedProvider=$c.provider; $script:case=$c.response
         $runDir=Join-Path $root ([guid]::NewGuid().ToString('N'))
@@ -170,7 +171,7 @@ try {
         $script:case="$v`nConcrete review evidence.`nFOLLOW_UPS_JSON: [{`"code`":`"NAMING`",`"location`":`"src/File.cs`",`"message`":`"Clarify names.`"}]"
         $runDir=Join-Path $root ([guid]::NewGuid().ToString('N'));$null=New-Item -ItemType Directory -Path $runDir
         Invoke-Review
-        $expected=@{APPROVED='agent-approved';CHANGES_REQUESTED='changes-requested';HUMAN_REVIEW='human-review'}[$v]
+        $expected=@{APPROVED='agent-approved';CHANGES_REQUESTED='changes-requested';HUMAN_REVIEW='technical-hold'}[$v]
         if($script:status -cne $expected -or $script:directFollowups -ne 1){throw "Direct optional follow-up changed $v disposition"}
     }
     $script:case="APPROVED`nFOLLOW_UPS_JSON: [{`"code`":`"CRITICAL`",`"location`":`"src/File.cs`",`"message`":`"Security defect.`"}]"
@@ -220,7 +221,7 @@ try {
     $script:liveHead='advanced'
     $script:case='FAIL';$script:posted='';$script:status=''
     Invoke-Review
-    if($script:status -cne 'human-review' -or $script:posted -or $script:reason -notmatch 'pull ref could not be verified'){
+    if($script:status -cne 'technical-hold' -or $script:posted -or $script:reason -notmatch 'pull ref could not be verified'){
         throw 'Unverified fork was not rejected before independent review'
     }
     $script:liveHead=$pr.headRefOid
@@ -250,7 +251,7 @@ try {
     foreach($pr in @($missing,[pscustomobject]$missing)) {
         $script:case='FAIL';$script:posted='';$script:status=''
         Invoke-Review
-        if($script:status -cne 'human-review' -or $script:posted -or $script:reason -notmatch 'base identity unavailable'){throw 'Missing base identity did not fail closed'}
+        if($script:status -cne 'technical-hold' -or $script:posted -or $script:reason -notmatch 'base identity unavailable'){throw 'Missing base identity did not fail closed'}
     }
     $pr=$savedPR
     $script:failCleanup=$true

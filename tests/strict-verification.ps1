@@ -136,7 +136,8 @@ function Invoke-Checked($File,$Arguments){$base}
 function Open-GuardedDetachedWorktree($Local,$Tree,$Head,$Config){}
 function New-AgentCheckoutAuthorization($Tree,$Head){@{head=$Head}}
 function Set-RunStage($Stage){$script:stageNames.Add($Stage)}
-function Request-Human($Reason){$script:humans++}
+function Request-Human($Reason){throw 'Technical verification failure escalated to human'}
+function Request-TechnicalHold($Code,$Reason){$script:humans++}
 function Get-HybridPR {$pr}
 function Test-ReviewCheckSnapshot($Current,$Sha,$BaseSha,[switch]$ReadOnly){$true}
 function Remove-WorktreeSafely($Local,$Tree){}
