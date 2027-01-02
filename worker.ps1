@@ -657,6 +657,9 @@ try {
         if (!$pr) { Request-TechnicalHold 'review-pr-missing' 'No matching open pull request found for this review task. Existing work requires technical reconciliation.'; return }
     }
     if (Test-Path $reason) { Remove-Item -LiteralPath $reason }
+    if ($kind -in 'implement','recover','repair','repair-recover') {
+        Assert-OrdinaryRepositoryValidatorRegistration $cfg $repo @($root,$state,$PSScriptRoot,$locks)
+    }
     $stage = 'preparing'
     Set-RunStage $stage
     $base = if ($cfg.baseBranch) { $cfg.baseBranch } else {
@@ -731,6 +734,7 @@ try {
             if ((Test-SelfMaintenanceIsolationError $_) -or (Test-SubmoduleInfrastructureError $_)) { throw }
             throw (New-ImplementationIntegrationError $_.Exception.Message)
         }
+        Invoke-OrdinaryRepositoryValidationPhase $cfg $repo $worktree $baseSha $implementationStartHead 'before-agent' $selectedProvider @($root,$local,$state,$PSScriptRoot,$locks)
         # The approved issue is the plan; no separate model call.
         $phaseRoot=Join-Path (Split-Path $locks -Parent) 'knowledge-v1'
         $phaseGoal=Get-KnowledgeHash "$($issue.title)|$($issue.body)"
@@ -805,6 +809,7 @@ try {
             $headBeforePublish=Assert-ImplementationCandidate $worktree $local $branch $initialRefs.Head
             if($headBeforePublish -cne $verifiedHead){throw 'Verified candidate head changed.'}
             Prepare-WorktreeSubmodules $worktree $cfg $verifiedHead -VerifyOnly
+            Invoke-OrdinaryRepositoryValidationPhase $cfg $repo $worktree $baseSha $verifiedHead 'before-publish' $selectedProvider @($root,$local,$state,$PSScriptRoot,$locks)
             $measurement=Get-RepositoryMeasurementEvidence $cfg $repo $worktree $baseSha $verifiedHead $selectedProvider @($local,$state,$PSScriptRoot) -CanonicalExcludedRoots @($locks)
             try{Write-HybridRecord "measurement-$verifiedHead" $measurement}catch{Write-Warning 'Advisory measurement record could not be saved.'}
             Test-Cancellation

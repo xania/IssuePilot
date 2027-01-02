@@ -163,6 +163,23 @@ function Invoke-RepositoryValidationPhase($Config,[string]$Repository,[string]$T
         throw (New-SelfMaintenanceIsolationError 'Registered repository validator failed; retain candidate for human verification.')
     }
 }
+# Additive ordinary implementation only. The installation's self-maintenance
+# gates are not extension points and must not be changed by this pilot.
+function Assert-OrdinaryRepositoryValidatorRegistration($Config,[string]$Repository,[string[]]$ExcludedRoots) {
+    if($Repository -ieq 'xania/IssuePilot'){return}
+    try{
+        $policy=Get-RepositoryProviderPolicy $Config $Repository 'validationAdapters'
+        if(!$policy){return}
+        if(!$IsWindows -or (Get-ConfiguredWindowsSandbox $Config) -cne 'mxc'){throw 'Registered validator requires strict MXC.'}
+        $null=Assert-TrustedVerificationScript $policy $ExcludedRoots
+    }catch{
+        throw (New-SelfMaintenanceIsolationError 'Registered ordinary repository validator preflight failed; retain candidate without paid recovery.')
+    }
+}
+function Invoke-OrdinaryRepositoryValidationPhase($Config,[string]$Repository,[string]$Tree,[string]$Base,[string]$Head,[ValidateSet('before-agent','before-publish')][string]$Phase,[string]$ProviderName,[string[]]$ExcludedRoots) {
+    if($Repository -ieq 'xania/IssuePilot'){return}
+    Invoke-RepositoryValidationPhase $Config $Repository $Tree $Base $Head $Phase $ProviderName $ExcludedRoots
+}
 function Get-RepositoryMeasurementReviewPrompt($Record,[string]$Repository,[string]$Base,[string]$Head,$Config=$null) {
     if(!$Record -or $Record.version -notin 1,2 -or $Record.repository -cne $Repository.ToLowerInvariant() -or $Record.base -cne $Base -or $Record.head -cne $Head){return 'Advisory metrics: not measured for this exact head/base.'}
     if($Config -and ((Test-CanonicalMeasurementEnrollment $Config $Repository) -ne ($Record.version -eq 2))){return 'Advisory metrics: no evidence for the currently enrolled source mode.'}

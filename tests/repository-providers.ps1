@@ -95,6 +95,44 @@ try{
         Add-Content -LiteralPath $validator '# changed'
         Assert-Rejected {Invoke-RepositoryValidationPhase $validationCfg 'fixture/validator' $tree $base $head 'before-agent' 'Codex' @()}
     }
+    # The actual ordinary wrapper must not touch unrelated or IssuePilot
+    # configuration, and must fail before a model on bad registration.
+    $ordinaryBad=[pscustomobject]@{validationAdapters=[pscustomobject]@{'fixture/invalid'='invalid';'xania/IssuePilot'='invalid'}}
+    Assert-OrdinaryRepositoryValidatorRegistration $ordinaryBad 'fixture/unrelated' @($tree)
+    Assert-OrdinaryRepositoryValidatorRegistration $ordinaryBad 'xania/IssuePilot' @($tree)
+    Invoke-OrdinaryRepositoryValidationPhase $ordinaryBad 'fixture/unrelated' $tree $base $head 'before-agent' 'Codex' @($tree)
+    Invoke-OrdinaryRepositoryValidationPhase $ordinaryBad 'xania/IssuePilot' $tree $base $head 'before-publish' 'Codex' @($tree)
+    Assert-Rejected {Assert-OrdinaryRepositoryValidatorRegistration $ordinaryBad 'fixture/invalid' @($tree)}
+    if($IsWindows){
+        $validator=(Copy-Item -LiteralPath "$PSScriptRoot/fixtures/validation-provider.ps1" -Destination "$root/ordinary-validator.ps1" -PassThru).FullName
+        $ordinary=[pscustomobject]@{codex=[pscustomobject]@{profile=$null};validationAdapters=[pscustomobject]@{'fixture/ordinary'=[pscustomobject]@{script=$validator;sha256=(Get-FileHash $validator).Hash.ToLowerInvariant();phases=@('before-agent','before-publish')}}}
+        Assert-OrdinaryRepositoryValidatorRegistration $ordinary 'fixture/ordinary' @($tree)
+        Assert-Rejected {Assert-OrdinaryRepositoryValidatorRegistration $ordinary 'fixture/ordinary' @($root)}
+        Invoke-OrdinaryRepositoryValidationPhase $ordinary 'fixture/ordinary' $tree $base $head 'before-agent' 'Codex' @($tree)
+        $held=$false
+        try{Invoke-OrdinaryRepositoryValidationPhase $ordinary 'fixture/ordinary' $tree $base $head 'before-publish' 'Codex' @($tree)}catch{$held=Test-SelfMaintenanceIsolationError $_}
+        if(!$held){throw 'Ordinary validator denial lacks terminal technical hold classification'}
+        $passValidator=Join-Path $root 'ordinary-pass-validator.ps1'
+        $providerText=[IO.File]::ReadAllText("$PSScriptRoot/fixtures/validation-provider.ps1")
+        $providerText.Replace('$status=if($r.phase -ceq ''before-publish''){''hold''}else{''pass''}','$status=''pass''')|Set-Content -LiteralPath $passValidator
+        $ordinary.validationAdapters.'fixture/ordinary'=[pscustomobject]@{script=$passValidator;sha256=(Get-FileHash $passValidator).Hash.ToLowerInvariant();phases=@('before-agent','before-publish')}
+        Assert-OrdinaryRepositoryValidatorRegistration $ordinary 'fixture/ordinary' @($tree)
+        Invoke-OrdinaryRepositoryValidationPhase $ordinary 'fixture/ordinary' $tree $base $head 'before-publish' 'Codex' @($tree)
+        $ordinary.validationAdapters.'fixture/ordinary'=[pscustomobject]@{script=$validator;sha256=(Get-FileHash $validator).Hash.ToLowerInvariant();phases=@('before-agent','before-publish')}
+        Add-Content -LiteralPath $validator '# tampered'
+        Assert-Rejected {Assert-OrdinaryRepositoryValidatorRegistration $ordinary 'fixture/ordinary' @($tree)}
+    }
+    # Actual worker call sites are ordered before checkout/model/publication;
+    # do not run worker startup or any protected self-maintenance operation.
+    $worker=[IO.File]::ReadAllText((Join-Path "$PSScriptRoot/.." 'worker.ps1'))
+    $registration=$worker.IndexOf('Assert-OrdinaryRepositoryValidatorRegistration $cfg $repo')
+    $checkout=$worker.IndexOf('$local=Sync-Repository')
+    $beforeAgent=$worker.IndexOf("Invoke-OrdinaryRepositoryValidationPhase "+'$cfg $repo $worktree $baseSha $implementationStartHead'+" 'before-agent'")
+    $model=$worker.IndexOf('. "$PSScriptRoot/implementation.ps1"')
+    $beforePublish=$worker.IndexOf("Invoke-OrdinaryRepositoryValidationPhase "+'$cfg $repo $worktree $baseSha $verifiedHead'+" 'before-publish'")
+    $publish=$worker.IndexOf('Publish-VerifiedImplementation $worktree')
+    if($registration -lt 0 -or $checkout -lt $registration -or $beforeAgent -lt $checkout -or $model -lt $beforeAgent -or $beforePublish -lt $model -or $publish -lt $beforePublish){throw 'Ordinary worker validator phases are not ordered'}
+    'PASS: ordinary validator registration/phase routing, unrelated no-op, tamper/hold classification and worker source ordering.'
     $reportPath=Join-Path $root "fixture!missing!1.measurement-$head.json"
     $missing|ConvertTo-Json -Depth 8|Set-Content -LiteralPath $reportPath
     $report=@(Get-RepositoryMeasurementReport $root)
